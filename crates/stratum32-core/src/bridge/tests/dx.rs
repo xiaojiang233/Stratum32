@@ -1,0 +1,402 @@
+use super::*;
+
+// Use guest addresses for every indirect call, including the IUnknown prefix.
+fn dispatch(m: &mut Machine, addr: u32, args: &[u32]) -> u32 {
+    let sp = m.cpu.regs[ESP];
+    for &v in args.iter().rev() {
+        m.cpu.push(&mut m.memory, v).unwrap();
+    }
+    m.cpu.push(&mut m.memory, 0x11223344).unwrap();
+    m.cpu.eip = addr;
+    m.step().unwrap();
+    assert_eq!(m.cpu.eip, 0x11223344);
+    assert_eq!(m.cpu.regs[ESP], sp);
+    m.cpu.regs[EAX]
+}
+fn factory(m: &mut Machine, dll: &str, name: &str, args: &[u32]) -> u32 {
+    let addr = m.imports.bind(dll, name).unwrap();
+    dispatch(m, addr, args)
+}
+fn method(m: &mut Machine, h: u32, slot: u32, args: &[u32]) -> u32 {
+    let v = m.memory.read_u32(h).unwrap();
+    let addr = m.memory.read_u32(v + slot * 4).unwrap();
+    assert!(addr >= THUNK_BASE);
+    let mut params = vec![h];
+    params.extend(args);
+    dispatch(m, addr, &params)
+}
+fn page(m: &mut Machine) -> u32 {
+    call(m, "VirtualAlloc", &[0, 4096, 0x3000, 4])
+}
+
+#[test]
+fn acquire_copy_state_and_unacquire() {
+    let mut m = machine();
+    let p = page(&mut m);
+    m.memory
+        .write(p, &0x308079bf3a48a24daa995d64ed369700u128.to_be_bytes())
+        .unwrap();
+    assert_eq!(
+        factory(
+            &mut m,
+            "dinput8.dll",
+            "DirectInput8Create",
+            &[0, 0x800, p, p + 16, 0]
+        ),
+        0
+    );
+    let input = m.memory.read_u32(p + 16).unwrap();
+    m.memory
+        .write(p, &0x612b1d6fa0d5cf11bfc7444553540000u128.to_be_bytes())
+        .unwrap();
+    assert_eq!(method(&mut m, input, 3, &[p, p + 20, 0]), 0);
+    let kb = m.memory.read_u32(p + 20).unwrap();
+    m.memory.write_u32(p + 12, 256).unwrap();
+    assert_eq!(method(&mut m, kb, 11, &[p]), 0);
+    assert_eq!(method(&mut m, kb, 13, &[1, 6]), 0);
+    assert_eq!(method(&mut m, kb, 7, &[]), 0);
+    for down in [true, false] {
+        m.set_key(90, 44, down);
+        assert_eq!(method(&mut m, kb, 9, &[256, p + 32]), 0);
+        assert_eq!(
+            m.memory.read_u8(p + 32 + 44).unwrap(),
+            if down { 128 } else { 0 }
+        );
+    }
+    assert_eq!(method(&mut m, kb, 8, &[]), 0);
+    assert_ne!(method(&mut m, kb, 9, &[256, p + 32]), 0);
+    assert_eq!(method(&mut m, kb, 2, &[]), 0);
+}
+
+#[test]
+fn directsound_lock_and_play_pcm() {
+    let mut m = machine();
+    m.enable_gpu();
+    let p = page(&mut m);
+    assert_eq!(factory(&mut m, "dsound.dll", "#11", &[0, p, 0]), 0);
+    let ds = m.memory.read_u32(p).unwrap();
+    for (i, v) in [20, 0, 16, 0, p + 40].iter().enumerate() {
+        m.memory.write_u32(p + 8 + i as u32 * 4, *v).unwrap();
+    }
+    for (i, v) in [0x10001, 8000, 8000, 0x80001].iter().enumerate() {
+        m.memory.write_u32(p + 40 + i as u32 * 4, *v).unwrap();
+    }
+    assert_eq!(method(&mut m, ds, 3, &[p + 8, p + 4, 0]), 0);
+    let b = m.memory.read_u32(p + 4).unwrap();
+    assert_eq!(method(&mut m, b, 11, &[0, 16, p + 64, p + 68, 0, 0, 0]), 0);
+    let data = m.memory.read_u32(p + 64).unwrap();
+    m.memory.write(data, &[128; 16]).unwrap();
+    assert_eq!(method(&mut m, b, 19, &[data, 16, 0, 0]), 0);
+    assert_eq!(method(&mut m, b, 12, &[0, 0, 0]), 0);
+    let events = m.take_audio();
+    assert_eq!(events[..5], [1, b, 8000, 1, 8]);
+    assert_eq!(&events[10..], &[0x80808080; 4]);
+}
+
+#[test]
+fn create_device_via_vtable_and_present() {
+    let mut m = machine();
+    m.enable_gpu();
+    let p = page(&mut m);
+    let d = factory(&mut m, "d3d8.dll", "Direct3DCreate8", &[220]);
+    assert_eq!(method(&mut m, d, 4, &[]), 1);
+    assert_eq!(method(&mut m, d, 1, &[]), 2);
+    assert_eq!(method(&mut m, d, 2, &[]), 1);
+    assert_eq!(method(&mut m, d, 15, &[0, 1, 0, 32, p, p + 64]), 0);
+    let device = m.memory.read_u32(p + 64).unwrap();
+    assert_eq!(method(&mut m, device, 15, &[0, 0, 0, 0]), 0);
+    assert_eq!(m.frame_count(), 1);
+    assert_eq!(m.take_gpu(), [1, 640, 480, 3]);
+}
+
+#[test]
+fn surface_lock_dma_texture_transform_and_quad_batch() {
+    let mut m = machine();
+    m.enable_gpu();
+    let p = page(&mut m);
+    let d = factory(&mut m, "d3d8.dll", "Direct3DCreate8", &[220]);
+    assert_eq!(method(&mut m, d, 15, &[0, 1, 0, 32, p, p + 64]), 0);
+    let dev = m.memory.read_u32(p + 64).unwrap();
+    assert_eq!(method(&mut m, dev, 20, &[2, 2, 1, 0, 21, 1, p + 68]), 0);
+    let tex = m.memory.read_u32(p + 68).unwrap();
+    assert_eq!(method(&mut m, tex, 15, &[0, p + 72]), 0);
+    let surf = m.memory.read_u32(p + 72).unwrap();
+    assert_eq!(method(&mut m, surf, 9, &[p + 76, 0, 0]), 0);
+    assert_eq!(m.memory.read_u32(p + 76).unwrap(), 8);
+    let base = m.memory.read_u32(p + 80).unwrap();
+    m.memory.write_u32(base, 0x88112233).unwrap();
+    assert_eq!(method(&mut m, surf, 10, &[]), 0);
+    assert_eq!(method(&mut m, surf, 2, &[]), 0);
+    assert_eq!(method(&mut m, dev, 61, &[0, tex]), 0);
+    assert_eq!(method(&mut m, dev, 76, &[0x102]), 0);
+    for (offset, value) in [(0, 0.5f32), (5, 0.5), (8, 0.25), (9, 0.125)] {
+        m.memory
+            .write_u32(p + 100 + 4 * offset, value.to_bits())
+            .unwrap();
+    }
+    assert_eq!(method(&mut m, dev, 37, &[16, p + 100]), 0);
+    assert_eq!(method(&mut m, dev, 63, &[0, 24, 2]), 0);
+    m.memory.write_u32(p + 212, 1.0f32.to_bits()).unwrap();
+    for _ in 0..2 {
+        assert_eq!(method(&mut m, dev, 72, &[5, 2, p + 200, 20]), 0);
+    }
+    let data = m.take_gpu();
+    assert_eq!(data[..8], [1, 640, 480, 4, tex, 2, 2, 0x88332211]);
+    let cmd = &data[11..];
+    assert_eq!(cmd[..4], [7, 4, 12, tex]);
+    assert_eq!(cmd.len(), 41 + 9 * 12);
+    assert_eq!(&cmd[46..48], &[0.75f32.to_bits(), 0.125f32.to_bits()]);
+}
+
+#[test]
+fn viewport_depth_range_in_draw_command() {
+    let mut m = machine();
+    m.enable_gpu();
+    let p = page(&mut m);
+    let d = factory(&mut m, "d3d8.dll", "Direct3DCreate8", &[220]);
+    assert_eq!(method(&mut m, d, 15, &[0, 1, 0, 32, p, p + 64]), 0);
+    let dev = m.memory.read_u32(p + 64).unwrap();
+    assert_eq!(method(&mut m, dev, 76, &[0x102]), 0);
+    let write_vp = |m: &mut Machine, min_z: f32, max_z: f32| {
+        for (i, v) in [32u32, 16, 384, 448, min_z.to_bits(), max_z.to_bits()]
+            .iter()
+            .enumerate()
+        {
+            m.memory.write_u32(p + 100 + i as u32 * 4, *v).unwrap();
+        }
+        assert_eq!(method(m, dev, 40, &[p + 100]), 0);
+    };
+    write_vp(&mut m, 0.5, 1.0);
+    assert_eq!(method(&mut m, dev, 72, &[5, 2, p + 200, 20]), 0);
+    write_vp(&mut m, 0.0, 0.5);
+    assert_eq!(method(&mut m, dev, 72, &[5, 2, p + 200, 20]), 0);
+    let data = m.take_gpu();
+    assert_eq!(&data[..3], &[1, 640, 480]);
+    let c1 = &data[3..];
+    assert_eq!(&c1[..4], &[7, 4, 6, 0]);
+    assert_eq!(
+        &c1[4..10],
+        &[32, 16, 384, 448, 0.5f32.to_bits(), 1.0f32.to_bits()]
+    );
+    let c2 = &c1[41 + 6 * 9..];
+    assert_eq!(&c2[..4], &[7, 4, 6, 0]);
+    assert_eq!(
+        &c2[4..10],
+        &[32, 16, 384, 448, 0.0f32.to_bits(), 0.5f32.to_bits()]
+    );
+}
+
+#[test]
+fn mmio_riff_wave_streaming_and_seek() {
+    let mut m = machine();
+    let p = page(&mut m);
+    let mut wav = Vec::new();
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&44u32.to_le_bytes());
+    wav.extend_from_slice(b"WAVE");
+    wav.extend_from_slice(b"fmt ");
+    wav.extend_from_slice(&16u32.to_le_bytes());
+    wav.extend_from_slice(&[1, 0, 2, 0]);
+    wav.extend_from_slice(&44100u32.to_le_bytes());
+    wav.extend_from_slice(&176400u32.to_le_bytes());
+    wav.extend_from_slice(&[4, 0, 16, 0]);
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&8u32.to_le_bytes());
+    wav.extend_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
+    m.vfs.cwd = "C:/game".into();
+    m.vfs.mount("C:/game/bgm/test.wav", wav);
+    m.memory.write(p, b"bgm/test.wav\0").unwrap();
+    let mm = |m: &mut Machine, name: &str, args: &[u32]| {
+        let addr = m.imports.bind("winmm.dll", name).unwrap();
+        dispatch(m, addr, args)
+    };
+    let h = mm(&mut m, "mmioOpenA", &[p, p + 64, 0x10000]);
+    assert_ne!(h, 0);
+    let ck_parent = p + 160;
+    assert_eq!(mm(&mut m, "mmioDescend", &[h, ck_parent, 0, 0]), 0);
+    assert_eq!(m.memory.bytes(ck_parent, 4).unwrap(), b"RIFF");
+    assert_eq!(m.memory.bytes(ck_parent + 8, 4).unwrap(), b"WAVE");
+    let ck_sub = p + 192;
+    m.memory.write(ck_sub, b"fmt ").unwrap();
+    assert_eq!(mm(&mut m, "mmioDescend", &[h, ck_sub, ck_parent, 0x10]), 0);
+    assert_eq!(mm(&mut m, "mmioRead", &[h, p + 224, 16]), 16);
+    assert_eq!(m.memory.read_u16(p + 224).unwrap(), 1);
+    assert_eq!(m.memory.read_u32(p + 228).unwrap(), 44100);
+    assert_eq!(mm(&mut m, "mmioAscend", &[h, ck_sub, 0]), 0);
+    m.memory.write(ck_sub, b"data").unwrap();
+    assert_eq!(mm(&mut m, "mmioDescend", &[h, ck_sub, ck_parent, 0x10]), 0);
+    assert_eq!(m.memory.read_u32(ck_sub + 4).unwrap(), 8);
+    assert_eq!(m.memory.read_u32(ck_sub + 12).unwrap(), 44);
+    assert_eq!(mm(&mut m, "mmioGetInfo", &[h, p + 64, 0]), 0);
+    assert_eq!(mm(&mut m, "mmioAdvance", &[h, p + 64, 0]), 0);
+    let next = m.memory.read_u32(p + 64 + 0x1c).unwrap();
+    let end = m.memory.read_u32(p + 64 + 0x20).unwrap();
+    assert_eq!(end - next, 8);
+    assert_eq!(m.memory.bytes(next, 8).unwrap(), &[1, 2, 3, 4, 5, 6, 7, 8]);
+    assert_eq!(mm(&mut m, "mmioSeek", &[h, 44, 0]), 44);
+    assert_eq!(mm(&mut m, "mmioClose", &[h, 0]), 0);
+    assert_eq!(mm(&mut m, "mmioClose", &[h, 0]), 5);
+}
+
+#[test]
+fn cooperative_thread_msgwait_and_directsound_notify_stream() {
+    let mut m = machine();
+    m.enable_gpu();
+    let p = page(&mut m);
+    let ds_out = p;
+    assert_eq!(factory(&mut m, "dsound.dll", "#11", &[0, ds_out, 0]), 0);
+    let ds = m.memory.read_u32(ds_out).unwrap();
+    // 1000 Hz, mono, 8-bit, buffer 100 bytes (100 ms full lap)
+    for (i, v) in [20, 0x100, 100, 0, p + 40].iter().enumerate() {
+        m.memory.write_u32(p + 8 + i as u32 * 4, *v).unwrap();
+    }
+    for (i, v) in [0x10001, 1000, 1000, 0x80001].iter().enumerate() {
+        m.memory.write_u32(p + 40 + i as u32 * 4, *v).unwrap();
+    }
+    assert_eq!(method(&mut m, ds, 3, &[p + 8, p + 4, 0]), 0);
+    let buf = m.memory.read_u32(p + 4).unwrap();
+    m.memory
+        .write(
+            p + 80,
+            &0x830721b0cd89d011af0800a0c925cd16u128.to_be_bytes(),
+        )
+        .unwrap();
+    assert_eq!(method(&mut m, buf, 0, &[p + 80, p + 96]), 0);
+    let notify = m.memory.read_u32(p + 96).unwrap();
+    let ev = call(&mut m, "CreateEventA", &[0, 0, 0, 0]);
+    m.memory.write_u32(p + 100, 50).unwrap();
+    m.memory.write_u32(p + 104, ev).unwrap();
+    assert_eq!(method(&mut m, notify, 3, &[1, p + 100]), 0);
+    assert_eq!(method(&mut m, notify, 2, &[]), 0);
+    // Lock/fill/play
+    assert_eq!(
+        method(&mut m, buf, 11, &[0, 100, p + 120, p + 124, 0, 0, 0]),
+        0
+    );
+    let ptr = m.memory.read_u32(p + 120).unwrap();
+    m.memory.write(ptr, &[128; 100]).unwrap();
+    assert_eq!(method(&mut m, buf, 19, &[ptr, 100, 0, 0]), 0);
+    assert_eq!(method(&mut m, buf, 12, &[0, 0, 1]), 0);
+    let play_ev = m.take_audio();
+    assert_eq!(play_ev[0], 1);
+    assert_eq!(play_ev[7], 3); // looped | streaming
+                               // Unlock while playing emits op=2 patch
+    assert_eq!(
+        method(&mut m, buf, 11, &[0, 8, p + 120, p + 124, 0, 0, 0]),
+        0
+    );
+    m.memory.write(ptr, &[200; 8]).unwrap();
+    assert_eq!(method(&mut m, buf, 19, &[ptr, 8, 0, 0]), 0);
+    let patch_ev = m.take_audio();
+    assert_eq!(&patch_ev[..4], &[2, buf, 0, 8]);
+    assert_eq!(&patch_ev[4..], &[0xc8c8c8c8, 0xc8c8c8c8]);
+    // Spawn worker thread: calls MsgWaitForMultipleObjects(1, [ev], 0, INFINITE, 0xbf),
+    // writes result to [p+200], then exits via ret 4.
+    let code = call(&mut m, "VirtualAlloc", &[0, 4096, 0x3000, 0x40]);
+    let msg_wait = m
+        .imports
+        .bind("user32.dll", "MsgWaitForMultipleObjects")
+        .unwrap();
+    m.memory.write_u32(p + 160, ev).unwrap();
+    let mut seq = Vec::new();
+    seq.extend([0x68, 0xbf, 0x00, 0x00, 0x00]); // push 0xbf
+    seq.extend([0x6a, 0xff]); // push -1
+    seq.extend([0x6a, 0x00]); // push 0
+    seq.push(0x68);
+    seq.extend((p + 160).to_le_bytes()); // push &ev
+    seq.extend([0x6a, 0x01]); // push 1
+    seq.push(0xb8);
+    seq.extend(msg_wait.to_le_bytes());
+    seq.extend([0xff, 0xd0]); // call eax
+    seq.push(0xa3);
+    seq.extend((p + 200).to_le_bytes()); // mov [p+200], eax
+    seq.extend([0x31, 0xc0, 0xc2, 0x04, 0x00]); // xor eax,eax; ret 4
+    m.memory.write(code, &seq).unwrap();
+    let th = call(&mut m, "CreateThread", &[0, 0, code, 0, 0, p + 164]);
+    assert_ne!(th, 0);
+    // Advance audio past 50ms notify offset to wake the worker thread.
+    m.advance_audio(60);
+    // WaitForSingleObject on worker thread completes with WAIT_OBJECT_0.
+    let wfso = m
+        .imports
+        .bind("kernel32.dll", "WaitForSingleObject")
+        .unwrap();
+    m.cpu.push(&mut m.memory, u32::MAX).unwrap();
+    m.cpu.push(&mut m.memory, th).unwrap();
+    m.cpu.push(&mut m.memory, 0x1234).unwrap();
+    m.cpu.eip = wfso;
+    for _ in 0..20 {
+        m.step().unwrap();
+        if m.cpu.eip == 0x1234 {
+            break;
+        }
+    }
+    assert_eq!(m.cpu.eip, 0x1234);
+    assert_eq!(m.cpu.regs[EAX], 0);
+    assert_eq!(m.memory.read_u32(p + 200).unwrap(), 0);
+    assert_eq!(call(&mut m, "CloseHandle", &[th]), 1);
+    assert_eq!(call(&mut m, "CloseHandle", &[ev]), 1);
+    m.advance_audio(10);
+    assert_eq!(method(&mut m, buf, 18, &[]), 0);
+}
+
+#[test]
+fn ddraw_v1_and_dsound_caps_and_format() {
+    let mut m = machine();
+    let p = page(&mut m);
+    // DirectDrawCreate returns IDirectDraw (v1) with 4-arg SetDisplayMode and 108-byte DDSURFACEDESC.
+    assert_eq!(
+        factory(&mut m, "ddraw.dll", "DirectDrawCreate", &[0, p, 0]),
+        0
+    );
+    let dd = m.memory.read_u32(p).unwrap();
+    assert_eq!(method(&mut m, dd, 20, &[0, 0x11]), 0);
+    assert_eq!(method(&mut m, dd, 21, &[320, 200, 16]), 0);
+    let desc = p + 64;
+    m.memory.bytes_mut(desc, 124).unwrap().fill(0);
+    m.memory.write_u32(desc, 108).unwrap();
+    m.memory.write_u32(desc + 4, 1).unwrap(); // DDSD_CAPS
+    m.memory.write_u32(desc + 104, 0x200).unwrap(); // DDSCAPS_PRIMARYSURFACE
+    m.memory.write_u32(desc + 108, 0xdead_beef).unwrap();
+    m.memory.write_u32(desc + 120, 0xcafe_babe).unwrap();
+    assert_eq!(method(&mut m, dd, 6, &[desc, p + 4, 0]), 0);
+    let surf = m.memory.read_u32(p + 4).unwrap();
+    assert_eq!(method(&mut m, surf, 22, &[desc]), 0);
+    assert_eq!(m.memory.read_u32(desc).unwrap(), 108);
+    assert_eq!(m.memory.read_u32(desc + 12).unwrap(), 320);
+    assert_eq!(m.memory.read_u32(desc + 8).unwrap(), 200);
+    assert_eq!(m.memory.read_u32(desc + 108).unwrap(), 0xdead_beef);
+    assert_eq!(m.memory.read_u32(desc + 120).unwrap(), 0xcafe_babe);
+
+    // IDirectSound8::GetCaps / GetSpeakerConfig and IDirectSoundBuffer8::GetCaps / GetFormat.
+    assert_eq!(factory(&mut m, "dsound.dll", "#1", &[0, p + 8, 0]), 0);
+    let ds = m.memory.read_u32(p + 8).unwrap();
+    let dscaps = p + 256;
+    m.memory.write_u32(dscaps, 96).unwrap();
+    assert_eq!(method(&mut m, ds, 4, &[dscaps]), 0);
+    assert_eq!(m.memory.read_u32(dscaps + 4).unwrap(), 0x0f1f);
+    assert_eq!(m.memory.read_u32(dscaps + 16).unwrap(), 1);
+    assert_eq!(method(&mut m, ds, 8, &[p + 12]), 0);
+    assert_eq!(m.memory.read_u32(p + 12).unwrap(), 2);
+
+    let bdesc = p + 384;
+    let wfx = p + 416;
+    m.memory.write_u32(bdesc, 20).unwrap();
+    m.memory.write_u32(bdesc + 4, 0x80).unwrap();
+    m.memory.write_u32(bdesc + 8, 128).unwrap();
+    m.memory.write_u32(bdesc + 16, wfx).unwrap();
+    m.memory.write_u16(wfx, 1).unwrap();
+    m.memory.write_u16(wfx + 2, 2).unwrap();
+    m.memory.write_u32(wfx + 4, 22050).unwrap();
+    m.memory.write_u16(wfx + 14, 16).unwrap();
+    assert_eq!(method(&mut m, ds, 3, &[bdesc, p + 16, 0]), 0);
+    let buf = m.memory.read_u32(p + 16).unwrap();
+    let bcaps = p + 464;
+    m.memory.write_u32(bcaps, 20).unwrap();
+    assert_eq!(method(&mut m, buf, 3, &[bcaps]), 0);
+    assert_eq!(m.memory.read_u32(bcaps + 8).unwrap(), 128);
+    assert_eq!(method(&mut m, buf, 5, &[p + 512, 18, p + 540]), 0);
+    assert_eq!(m.memory.read_u32(p + 540).unwrap(), 18);
+    assert_eq!(m.memory.read_u32(p + 512 + 4).unwrap(), 22050);
+    assert_eq!(m.memory.read_u16(p + 512 + 12).unwrap(), 4);
+}

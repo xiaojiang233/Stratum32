@@ -1,0 +1,1998 @@
+//! Basic-block micro-op interpreter with code-generation invalidation,
+//! direct block linking, lazy arithmetic flags, and bulk REP string ops.
+use super::{alu::*, Cpu, CpuBackend, EAX, EBP, ECX, EDI, EDX, ESI, ESP};
+use crate::{memory::Memory, Result};
+use iced_x86::{ConditionCode, Decoder, DecoderOptions, Instruction, Mnemonic, OpKind, Register};
+
+const MAX_BLOCK_OPS: usize = 64;
+const MAX_BLOCKS: usize = 16_384;
+const TABLE_LEN: usize = 32_768; // power of 2, <= 50% load factor
+const UNLINKED: u32 = u32::MAX;
+const NO_REG: u8 = 8;
+
+#[inline(always)]
+fn width_code(w: usize) -> u8 {
+    match w {
+        1 => 0,
+        2 => 1,
+        _ => 2,
+    }
+}
+#[inline(always)]
+fn code_width(wc: u8) -> usize {
+    1usize << wc
+}
+#[inline(always)]
+fn width_mask(w: usize) -> u32 {
+    u32::MAX >> (32 - w * 8)
+}
+#[inline(always)]
+fn sign_bit(w: usize) -> u32 {
+    1u32 << (w * 8 - 1)
+}
+#[inline(always)]
+fn read_gpr(regs: &[u32; 8], r: usize, w: usize) -> u32 {
+    regs[r] & width_mask(w)
+}
+#[inline(always)]
+fn write_gpr(regs: &mut [u32; 8], r: usize, w: usize, v: u32) {
+    if w == 4 {
+        regs[r] = v;
+    } else {
+        let m = width_mask(w);
+        regs[r] = (regs[r] & !m) | (v & m);
+    }
+}
+#[inline(always)]
+fn load_w(mem: &Memory, addr: u32, w: usize) -> Result<u32> {
+    match w {
+        1 => Ok(mem.read_u8(addr)? as u32),
+        2 => Ok(mem.read_u16(addr)? as u32),
+        _ => mem.read_u32(addr),
+    }
+}
+#[inline(always)]
+fn store_w(mem: &mut Memory, addr: u32, w: usize, v: u32) -> Result<()> {
+    match w {
+        1 => mem.write_u8(addr, v as u8),
+        2 => mem.write_u16(addr, v as u16),
+        _ => mem.write_u32(addr, v),
+    }
+}
+
+#[derive(Clone, Copy)]
+enum FlagOp {
+    None,
+    Add,
+    Sub,
+    Logic,
+    Inc,
+    Dec,
+}
+
+#[derive(Clone, Copy)]
+struct LazyFlags {
+    op: FlagOp,
+    width: u8,
+    saved_cf: bool,
+    lhs: u32,
+    rhs: u32,
+    res: u32,
+}
+
+impl LazyFlags {
+    #[inline(always)]
+    fn empty() -> Self {
+        Self {
+            op: FlagOp::None,
+            width: 4,
+            saved_cf: false,
+            lhs: 0,
+            rhs: 0,
+            res: 0,
+        }
+    }
+    #[inline(always)]
+    fn cf(&self, eflags: u32) -> bool {
+        match self.op {
+            FlagOp::None => eflags & CF != 0,
+            FlagOp::Add => self.res < self.lhs,
+            FlagOp::Sub => self.lhs < self.rhs,
+            FlagOp::Logic => false,
+            FlagOp::Inc | FlagOp::Dec => self.saved_cf,
+        }
+    }
+    #[inline(always)]
+    fn of(&self, eflags: u32) -> bool {
+        let s = sign_bit(self.width as usize);
+        match self.op {
+            FlagOp::None => eflags & OF != 0,
+            FlagOp::Add | FlagOp::Inc => (!(self.lhs ^ self.rhs) & (self.lhs ^ self.res) & s) != 0,
+            FlagOp::Sub | FlagOp::Dec => ((self.lhs ^ self.rhs) & (self.lhs ^ self.res) & s) != 0,
+            FlagOp::Logic => false,
+        }
+    }
+    #[inline(always)]
+    fn sf(&self, eflags: u32) -> bool {
+        match self.op {
+            FlagOp::None => eflags & SF != 0,
+            _ => (self.res & sign_bit(self.width as usize)) != 0,
+        }
+    }
+    #[inline(always)]
+    fn zf(&self, eflags: u32) -> bool {
+        match self.op {
+            FlagOp::None => eflags & ZF != 0,
+            _ => self.res == 0,
+        }
+    }
+    #[inline(always)]
+    fn pf(&self, eflags: u32) -> bool {
+        match self.op {
+            FlagOp::None => eflags & PF != 0,
+            _ => (self.res as u8).count_ones() & 1 == 0,
+        }
+    }
+    #[inline(always)]
+    fn cond(&self, eflags: u32, cc: u8) -> bool {
+        match cc {
+            0 => self.of(eflags),
+            1 => !self.of(eflags),
+            2 => self.cf(eflags),
+            3 => !self.cf(eflags),
+            4 => self.zf(eflags),
+            5 => !self.zf(eflags),
+            6 => self.cf(eflags) || self.zf(eflags),
+            7 => !self.cf(eflags) && !self.zf(eflags),
+            8 => self.sf(eflags),
+            9 => !self.sf(eflags),
+            10 => self.pf(eflags),
+            11 => !self.pf(eflags),
+            12 => match self.op {
+                FlagOp::Sub => {
+                    let w = self.width as usize;
+                    signed(self.lhs, w) < signed(self.rhs, w)
+                }
+                _ => self.sf(eflags) != self.of(eflags),
+            },
+            13 => match self.op {
+                FlagOp::Sub => {
+                    let w = self.width as usize;
+                    signed(self.lhs, w) >= signed(self.rhs, w)
+                }
+                _ => self.sf(eflags) == self.of(eflags),
+            },
+            14 => match self.op {
+                FlagOp::Sub => {
+                    let w = self.width as usize;
+                    signed(self.lhs, w) <= signed(self.rhs, w)
+                }
+                _ => self.zf(eflags) || self.sf(eflags) != self.of(eflags),
+            },
+            _ => match self.op {
+                FlagOp::Sub => {
+                    let w = self.width as usize;
+                    signed(self.lhs, w) > signed(self.rhs, w)
+                }
+                _ => !self.zf(eflags) && self.sf(eflags) == self.of(eflags),
+            },
+        }
+    }
+    #[inline(always)]
+    fn flush(&mut self, eflags: &mut u32) {
+        let op = self.op;
+        if matches!(op, FlagOp::None) {
+            return;
+        }
+        let mut clear = CF | PF | ZF | SF | OF;
+        if !matches!(op, FlagOp::Logic) {
+            clear |= AF;
+        }
+        let mut f = *eflags & !clear;
+        if self.cf(*eflags) {
+            f |= CF;
+        }
+        if self.of(*eflags) {
+            f |= OF;
+        }
+        if self.sf(*eflags) {
+            f |= SF;
+        }
+        if self.res == 0 {
+            f |= ZF;
+        }
+        if (self.res as u8).count_ones() & 1 == 0 {
+            f |= PF;
+        }
+        if !matches!(op, FlagOp::Logic) && ((self.lhs ^ self.rhs ^ self.res) & 16 != 0) {
+            f |= AF;
+        }
+        *eflags = f;
+        self.op = FlagOp::None;
+    }
+    #[inline(always)]
+    fn record_alu(&mut self, sub: u8, w: usize, a: u32, b: u32) -> u32 {
+        let m = width_mask(w);
+        let a = a & m;
+        let b = b & m;
+        match sub {
+            0 => {
+                let res = a.wrapping_add(b) & m;
+                *self = Self {
+                    op: FlagOp::Add,
+                    width: w as u8,
+                    saved_cf: false,
+                    lhs: a,
+                    rhs: b,
+                    res,
+                };
+                res
+            }
+            1 | 2 => {
+                let res = a.wrapping_sub(b) & m;
+                *self = Self {
+                    op: FlagOp::Sub,
+                    width: w as u8,
+                    saved_cf: false,
+                    lhs: a,
+                    rhs: b,
+                    res,
+                };
+                res
+            }
+            3 | 6 => {
+                let res = a & b;
+                *self = Self {
+                    op: FlagOp::Logic,
+                    width: w as u8,
+                    saved_cf: false,
+                    lhs: a,
+                    rhs: b,
+                    res,
+                };
+                res
+            }
+            4 => {
+                let res = a | b;
+                *self = Self {
+                    op: FlagOp::Logic,
+                    width: w as u8,
+                    saved_cf: false,
+                    lhs: a,
+                    rhs: b,
+                    res,
+                };
+                res
+            }
+            _ => {
+                let res = a ^ b;
+                *self = Self {
+                    op: FlagOp::Logic,
+                    width: w as u8,
+                    saved_cf: false,
+                    lhs: a,
+                    rhs: b,
+                    res,
+                };
+                res
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+#[repr(u8)]
+enum Kind {
+    Nop,
+    MovRR,
+    MovRI,
+    MovRM,
+    MovMR,
+    MovMI,
+    MovzxRR,
+    MovzxRM,
+    MovsxRR,
+    MovsxRM,
+    Lea,
+    PushR,
+    PushI,
+    PushM,
+    PopR,
+    PopM,
+    Leave,
+    AluRR,
+    AluRI,
+    AluRM,
+    AluMR,
+    AluMI,
+    IncR,
+    DecR,
+    IncM,
+    DecM,
+    ShiftRI,
+    ShiftRC,
+    ShiftMI,
+    ImulRR,
+    ImulRM,
+    ImulRRI,
+    NegR,
+    NotR,
+    Cdq,
+    SetccR,
+    CmovRR,
+    CmovRM,
+    FldM32,
+    FldM64,
+    FldSt,
+    Fldz,
+    Fld1,
+    FildM32,
+    FildM64,
+    FstM32,
+    FstpM32,
+    FstpM64,
+    FstSt,
+    FstpSt,
+    FopM32,
+    FopSt,
+    FcomM32,
+    FnstswAx,
+    // Terminators (always the final op of a block):
+    JmpRel,
+    JmpInd,
+    JccRel,
+    CallRel,
+    CallInd,
+    Ret,
+    RepMovs,
+    RepStos,
+    BlockEnd,
+    Fallback,
+    FallbackTerm,
+}
+
+#[derive(Clone, Copy)]
+struct Op {
+    k: Kind,
+    r: u8,
+    b: u8, // base (0..7 or 8=none) | (index << 4), or src_reg for RR ops
+    s: u8, // scale_shift (0..3) | (seg_fs << 2) | (width_code << 3) | (sub << 5)
+    disp: u32,
+    imm: u32,
+}
+
+impl Op {
+    #[inline(always)]
+    fn ea(&self, regs: &[u32; 8], fs_base: u32) -> u32 {
+        let mut addr = self.disp;
+        let base = (self.b & 15) as usize;
+        let index = (self.b >> 4) as usize;
+        if base < 8 {
+            addr = addr.wrapping_add(regs[base]);
+        }
+        if index < 8 {
+            addr = addr.wrapping_add(regs[index] << (self.s & 3));
+        }
+        if self.s & 4 != 0 {
+            addr = addr.wrapping_add(fs_base);
+        }
+        addr
+    }
+    #[inline(always)]
+    fn w(&self) -> usize {
+        code_width((self.s >> 3) & 3)
+    }
+    #[inline(always)]
+    fn sub(&self) -> u8 {
+        self.s >> 5
+    }
+}
+
+struct FallbackEntry {
+    bytes: [u8; 15],
+    ins: Instruction,
+    is_float: bool,
+}
+
+struct Block {
+    ops: Vec<Op>,
+    ips: Vec<u32>, // length == ops.len() + 1; ips[ops.len()] == fallthrough ip
+    taken_link: u32,
+    fall_link: u32,
+}
+
+pub struct BlockInterpreter {
+    blocks: Vec<Block>,
+    table: Vec<(u32, u32)>, // (ip, block_id) or (_, UNLINKED)
+    fallbacks: Vec<FallbackEntry>,
+    code_gen: u64,
+}
+
+impl Default for BlockInterpreter {
+    fn default() -> Self {
+        Self {
+            blocks: Vec::new(),
+            table: vec![(0, UNLINKED); TABLE_LEN],
+            fallbacks: Vec::new(),
+            code_gen: 0,
+        }
+    }
+}
+
+#[inline(always)]
+fn cond_code(c: ConditionCode) -> Option<u8> {
+    Some(match c {
+        ConditionCode::o => 0,
+        ConditionCode::no => 1,
+        ConditionCode::b => 2,
+        ConditionCode::ae => 3,
+        ConditionCode::e => 4,
+        ConditionCode::ne => 5,
+        ConditionCode::be => 6,
+        ConditionCode::a => 7,
+        ConditionCode::s => 8,
+        ConditionCode::ns => 9,
+        ConditionCode::p => 10,
+        ConditionCode::np => 11,
+        ConditionCode::l => 12,
+        ConditionCode::ge => 13,
+        ConditionCode::le => 14,
+        ConditionCode::g => 15,
+        ConditionCode::None => return None,
+    })
+}
+
+fn alu_sub(op: Mnemonic) -> Option<u8> {
+    Some(match op {
+        Mnemonic::Add => 0,
+        Mnemonic::Sub => 1,
+        Mnemonic::Cmp => 2,
+        Mnemonic::And => 3,
+        Mnemonic::Or => 4,
+        Mnemonic::Xor => 5,
+        Mnemonic::Test => 6,
+        _ => return None,
+    })
+}
+
+fn gpr_low(reg: Register) -> Option<(u8, usize)> {
+    if !reg.is_gpr() {
+        return None;
+    }
+    let idx = reg.full_register32().number();
+    if idx >= 8 || reg.size() > 4 {
+        return None;
+    }
+    if matches!(
+        reg,
+        Register::AH | Register::BH | Register::CH | Register::DH
+    ) {
+        return None;
+    }
+    Some((idx as u8, reg.size()))
+}
+
+fn encode_mem(ins: &Instruction, ignore_seg: bool) -> Option<(u8, u8, u32)> {
+    let base = ins.memory_base();
+    let index = ins.memory_index();
+    let b = if base == Register::None {
+        NO_REG
+    } else if base.is_gpr32() && base.number() < 8 {
+        base.number() as u8
+    } else {
+        return None;
+    };
+    let i = if index == Register::None {
+        NO_REG
+    } else if index.is_gpr32() && index.number() < 8 {
+        index.number() as u8
+    } else {
+        return None;
+    };
+    let scale_shift = match ins.memory_index_scale() {
+        1 => 0u8,
+        2 => 1,
+        4 => 2,
+        8 => 3,
+        _ => return None,
+    };
+    let seg_fs = match ins.segment_prefix() {
+        Register::None | Register::DS | Register::SS | Register::CS | Register::ES => false,
+        Register::FS => !ignore_seg,
+        _ => return None,
+    };
+    Some((
+        b | (i << 4),
+        scale_shift | if seg_fs { 4 } else { 0 },
+        ins.memory_displacement32(),
+    ))
+}
+
+fn mem_width(ins: &Instruction) -> Option<usize> {
+    let sz = ins.memory_size().size();
+    matches!(sz, 1 | 2 | 4).then_some(sz)
+}
+
+fn is_imm_kind(k: OpKind) -> bool {
+    matches!(
+        k,
+        OpKind::Immediate8
+            | OpKind::Immediate16
+            | OpKind::Immediate32
+            | OpKind::Immediate8to32
+            | OpKind::Immediate8to16
+    )
+}
+
+fn pack_s(mem_s: u8, w: usize, sub: u8) -> u8 {
+    mem_s | (width_code(w) << 3) | (sub << 5)
+}
+
+fn is_term_mnemonic(ins: &Instruction) -> bool {
+    use Mnemonic::*;
+    ins.is_jcc_short_or_near()
+        || ins.is_string_instruction()
+        || matches!(
+            ins.mnemonic(),
+            Jmp | Call | Ret | Loop | Loope | Loopne | Jecxz | Popfd
+        )
+}
+
+fn lower_fast(ins: &Instruction, data: &[u8]) -> Option<(Op, bool)> {
+    use Mnemonic::*;
+    if (0xd8..=0xdf).contains(&data[0]) {
+        return lower_x87(ins);
+    }
+    if ins.is_string_instruction() {
+        let seg = ins.segment_prefix();
+        if !ins.has_rep_prefix()
+            || ins.has_repne_prefix()
+            || !matches!(seg, Register::None | Register::DS | Register::ES)
+            || ins
+                .op_kinds()
+                .any(|k| matches!(k, OpKind::MemorySegSI | OpKind::MemoryESDI))
+        {
+            return None;
+        }
+        let (k, w) = match ins.mnemonic() {
+            Movsb => (Kind::RepMovs, 1),
+            Movsw => (Kind::RepMovs, 2),
+            Movsd => (Kind::RepMovs, 4),
+            Stosb => (Kind::RepStos, 1),
+            Stosw => (Kind::RepStos, 2),
+            Stosd => (Kind::RepStos, 4),
+            _ => return None,
+        };
+        return Some((
+            Op {
+                k,
+                r: 0,
+                b: 0,
+                s: width_code(w) << 3,
+                disp: 0,
+                imm: 0,
+            },
+            true,
+        ));
+    }
+    if ins.is_jcc_short_or_near() && ins.op0_kind() == OpKind::NearBranch32 {
+        let cc = cond_code(ins.condition_code())?;
+        return Some((
+            Op {
+                k: Kind::JccRel,
+                r: cc,
+                b: 0,
+                s: 0,
+                disp: ins.near_branch32(),
+                imm: 0,
+            },
+            true,
+        ));
+    }
+    let op = ins.mnemonic();
+    let k0 = ins.op0_kind();
+    let k1 = ins.op1_kind();
+    let make = |k, r, b, s, disp, imm| Op {
+        k,
+        r,
+        b,
+        s,
+        disp,
+        imm,
+    };
+    match op {
+        Nop => return Some((make(Kind::Nop, 0, 0, 0, 0, 0), false)),
+        Leave if ins.code() == iced_x86::Code::Leaved => {
+            return Some((make(Kind::Leave, 0, 0, 0, 0, 0), false))
+        }
+        Cdq => return Some((make(Kind::Cdq, 0, 0, 0, 0, 0), false)),
+        Mov => {
+            if k0 == OpKind::Register && k1 == OpKind::Register {
+                let (r0, w0) = gpr_low(ins.op0_register())?;
+                let (r1, w1) = gpr_low(ins.op1_register())?;
+                if w0 == w1 {
+                    return Some((make(Kind::MovRR, r0, r1, width_code(w0) << 3, 0, 0), false));
+                }
+            } else if k0 == OpKind::Register && is_imm_kind(k1) {
+                let (r0, w0) = gpr_low(ins.op0_register())?;
+                return Some((
+                    make(
+                        Kind::MovRI,
+                        r0,
+                        0,
+                        width_code(w0) << 3,
+                        0,
+                        ins.immediate(1) as u32,
+                    ),
+                    false,
+                ));
+            } else if k0 == OpKind::Register && k1 == OpKind::Memory {
+                let (r0, w0) = gpr_low(ins.op0_register())?;
+                let (b, ms, disp) = encode_mem(ins, false)?;
+                if mem_width(ins)? == w0 {
+                    return Some((make(Kind::MovRM, r0, b, pack_s(ms, w0, 0), disp, 0), false));
+                }
+            } else if k0 == OpKind::Memory && k1 == OpKind::Register {
+                let (r1, w1) = gpr_low(ins.op1_register())?;
+                let (b, ms, disp) = encode_mem(ins, false)?;
+                if mem_width(ins)? == w1 {
+                    return Some((make(Kind::MovMR, r1, b, pack_s(ms, w1, 0), disp, 0), false));
+                }
+            } else if k0 == OpKind::Memory && is_imm_kind(k1) {
+                let w = mem_width(ins)?;
+                let (b, ms, disp) = encode_mem(ins, false)?;
+                return Some((
+                    make(
+                        Kind::MovMI,
+                        0,
+                        b,
+                        pack_s(ms, w, 0),
+                        disp,
+                        ins.immediate(1) as u32,
+                    ),
+                    false,
+                ));
+            }
+        }
+        Movzx | Movsx => {
+            let (r0, w0) = gpr_low(ins.op0_register())?;
+            if w0 != 4 {
+                return None;
+            }
+            if k1 == OpKind::Register {
+                let (r1, w1) = gpr_low(ins.op1_register())?;
+                if matches!(w1, 1 | 2) {
+                    let kind = if op == Movzx {
+                        Kind::MovzxRR
+                    } else {
+                        Kind::MovsxRR
+                    };
+                    return Some((make(kind, r0, r1, width_code(w1) << 3, 0, 0), false));
+                }
+            } else if k1 == OpKind::Memory {
+                let w1 = mem_width(ins)?;
+                if matches!(w1, 1 | 2) {
+                    let (b, ms, disp) = encode_mem(ins, false)?;
+                    let kind = if op == Movzx {
+                        Kind::MovzxRM
+                    } else {
+                        Kind::MovsxRM
+                    };
+                    return Some((make(kind, r0, b, pack_s(ms, w1, 0), disp, 0), false));
+                }
+            }
+        }
+        Lea => {
+            let (r0, w0) = gpr_low(ins.op0_register())?;
+            if w0 == 4 && k1 == OpKind::Memory {
+                let (b, ms, disp) = encode_mem(ins, true)?;
+                return Some((make(Kind::Lea, r0, b, ms, disp, 0), false));
+            }
+        }
+        Push if ins.stack_pointer_increment() == -4 => {
+            if k0 == OpKind::Register {
+                let (r0, w0) = gpr_low(ins.op0_register())?;
+                if w0 == 4 {
+                    return Some((make(Kind::PushR, r0, 0, 0, 0, 0), false));
+                }
+            } else if is_imm_kind(k0) {
+                return Some((
+                    make(Kind::PushI, 0, 0, 0, 0, ins.immediate(0) as u32),
+                    false,
+                ));
+            } else if k0 == OpKind::Memory && mem_width(ins)? == 4 {
+                let (b, ms, disp) = encode_mem(ins, false)?;
+                return Some((make(Kind::PushM, 0, b, ms, disp, 0), false));
+            }
+        }
+        Pop if ins.stack_pointer_increment() == 4 => {
+            if k0 == OpKind::Register {
+                let (r0, w0) = gpr_low(ins.op0_register())?;
+                if w0 == 4 {
+                    return Some((make(Kind::PopR, r0, 0, 0, 0, 0), false));
+                }
+            } else if k0 == OpKind::Memory && mem_width(ins)? == 4 {
+                let (b, ms, disp) = encode_mem(ins, false)?;
+                return Some((make(Kind::PopM, 0, b, ms, disp, 0), false));
+            }
+        }
+        Inc | Dec => {
+            let kind_r = if op == Inc { Kind::IncR } else { Kind::DecR };
+            let kind_m = if op == Inc { Kind::IncM } else { Kind::DecM };
+            if k0 == OpKind::Register {
+                let (r0, w0) = gpr_low(ins.op0_register())?;
+                return Some((make(kind_r, r0, 0, width_code(w0) << 3, 0, 0), false));
+            } else if k0 == OpKind::Memory {
+                let w = mem_width(ins)?;
+                let (b, ms, disp) = encode_mem(ins, false)?;
+                return Some((make(kind_m, 0, b, pack_s(ms, w, 0), disp, 0), false));
+            }
+        }
+        Neg | Not => {
+            if k0 == OpKind::Register {
+                let (r0, w0) = gpr_low(ins.op0_register())?;
+                let kind = if op == Neg { Kind::NegR } else { Kind::NotR };
+                return Some((make(kind, r0, 0, width_code(w0) << 3, 0, 0), false));
+            }
+        }
+        Shl | Shr | Sar => {
+            let sub = match op {
+                Shl => 0,
+                Shr => 1,
+                _ => 2,
+            };
+            if k0 == OpKind::Register && is_imm_kind(k1) {
+                let (r0, w0) = gpr_low(ins.op0_register())?;
+                return Some((
+                    make(
+                        Kind::ShiftRI,
+                        r0,
+                        0,
+                        pack_s(0, w0, sub),
+                        0,
+                        ins.immediate(1) as u32,
+                    ),
+                    false,
+                ));
+            } else if k0 == OpKind::Register
+                && k1 == OpKind::Register
+                && ins.op1_register() == Register::CL
+            {
+                let (r0, w0) = gpr_low(ins.op0_register())?;
+                return Some((make(Kind::ShiftRC, r0, 0, pack_s(0, w0, sub), 0, 0), false));
+            } else if k0 == OpKind::Memory && is_imm_kind(k1) {
+                let w = mem_width(ins)?;
+                let (b, ms, disp) = encode_mem(ins, false)?;
+                return Some((
+                    make(
+                        Kind::ShiftMI,
+                        0,
+                        b,
+                        pack_s(ms, w, sub),
+                        disp,
+                        ins.immediate(1) as u32,
+                    ),
+                    false,
+                ));
+            }
+        }
+        Imul if ins.op_count() >= 2 => {
+            let (r0, w0) = gpr_low(ins.op0_register())?;
+            if w0 != 4 {
+                return None;
+            }
+            if ins.op_count() == 2 && k1 == OpKind::Register {
+                let (r1, w1) = gpr_low(ins.op1_register())?;
+                if w1 == 4 {
+                    return Some((make(Kind::ImulRR, r0, r1, 0, 0, 0), false));
+                }
+            } else if ins.op_count() == 2 && k1 == OpKind::Memory && mem_width(ins)? == 4 {
+                let (b, ms, disp) = encode_mem(ins, false)?;
+                return Some((make(Kind::ImulRM, r0, b, ms, disp, 0), false));
+            } else if ins.op_count() == 3 && k1 == OpKind::Register && is_imm_kind(ins.op2_kind()) {
+                let (r1, w1) = gpr_low(ins.op1_register())?;
+                if w1 == 4 {
+                    return Some((
+                        make(Kind::ImulRRI, r0, r1, 0, 0, ins.immediate(2) as u32),
+                        false,
+                    ));
+                }
+            }
+        }
+        Seto | Setno | Setb | Setae | Sete | Setne | Setbe | Seta | Sets | Setns | Setp | Setnp
+        | Setl | Setge | Setle | Setg => {
+            if k0 == OpKind::Register {
+                let (r0, w0) = gpr_low(ins.op0_register())?;
+                if w0 == 1 {
+                    let cc = cond_code(ins.condition_code())?;
+                    return Some((make(Kind::SetccR, r0, 0, 0, 0, cc as u32), false));
+                }
+            }
+        }
+        Cmovo | Cmovno | Cmovb | Cmovae | Cmove | Cmovne | Cmovbe | Cmova | Cmovs | Cmovns
+        | Cmovp | Cmovnp | Cmovl | Cmovge | Cmovle | Cmovg => {
+            let (r0, w0) = gpr_low(ins.op0_register())?;
+            let cc = cond_code(ins.condition_code())?;
+            if w0 == 4 && k1 == OpKind::Register {
+                let (r1, w1) = gpr_low(ins.op1_register())?;
+                if w1 == 4 {
+                    return Some((make(Kind::CmovRR, r0, r1, 0, 0, cc as u32), false));
+                }
+            } else if w0 == 4 && k1 == OpKind::Memory && mem_width(ins)? == 4 {
+                let (b, ms, disp) = encode_mem(ins, false)?;
+                return Some((make(Kind::CmovRM, r0, b, ms, disp, cc as u32), false));
+            }
+        }
+        Jmp if !ins.is_jmp_far() && !ins.is_jmp_far_indirect() => {
+            if k0 == OpKind::NearBranch32 {
+                return Some((make(Kind::JmpRel, 0, 0, 0, ins.near_branch32(), 0), true));
+            } else if k0 == OpKind::Register {
+                let (r0, w0) = gpr_low(ins.op0_register())?;
+                if w0 == 4 {
+                    return Some((make(Kind::JmpInd, r0, NO_REG, 0, 0, 0), true));
+                }
+            } else if k0 == OpKind::Memory && mem_width(ins)? == 4 {
+                let (b, ms, disp) = encode_mem(ins, false)?;
+                return Some((make(Kind::JmpInd, NO_REG, b, ms, disp, 0), true));
+            }
+        }
+        Call if ins.stack_pointer_increment() == -4
+            && !ins.is_call_far()
+            && !ins.is_call_far_indirect() =>
+        {
+            if k0 == OpKind::NearBranch32 {
+                return Some((make(Kind::CallRel, 0, 0, 0, ins.near_branch32(), 0), true));
+            } else if k0 == OpKind::Register {
+                let (r0, w0) = gpr_low(ins.op0_register())?;
+                if w0 == 4 {
+                    return Some((make(Kind::CallInd, r0, NO_REG, 0, 0, 0), true));
+                }
+            } else if k0 == OpKind::Memory && mem_width(ins)? == 4 {
+                let (b, ms, disp) = encode_mem(ins, false)?;
+                return Some((make(Kind::CallInd, NO_REG, b, ms, disp, 0), true));
+            }
+        }
+        Ret if matches!(
+            ins.code(),
+            iced_x86::Code::Retnd | iced_x86::Code::Retnd_imm16
+        ) =>
+        {
+            let imm = if ins.op_count() == 1 {
+                ins.immediate16() as u32
+            } else {
+                0
+            };
+            return Some((make(Kind::Ret, 0, 0, 0, 0, imm), true));
+        }
+        _ => {
+            if let Some(sub) = alu_sub(op) {
+                if k0 == OpKind::Register && k1 == OpKind::Register {
+                    let (r0, w0) = gpr_low(ins.op0_register())?;
+                    let (r1, w1) = gpr_low(ins.op1_register())?;
+                    if w0 == w1 {
+                        return Some((make(Kind::AluRR, r0, r1, pack_s(0, w0, sub), 0, 0), false));
+                    }
+                } else if k0 == OpKind::Register && is_imm_kind(k1) {
+                    let (r0, w0) = gpr_low(ins.op0_register())?;
+                    return Some((
+                        make(
+                            Kind::AluRI,
+                            r0,
+                            0,
+                            pack_s(0, w0, sub),
+                            0,
+                            ins.immediate(1) as u32,
+                        ),
+                        false,
+                    ));
+                } else if k0 == OpKind::Register && k1 == OpKind::Memory {
+                    let (r0, w0) = gpr_low(ins.op0_register())?;
+                    let (b, ms, disp) = encode_mem(ins, false)?;
+                    if mem_width(ins)? == w0 {
+                        return Some((
+                            make(Kind::AluRM, r0, b, pack_s(ms, w0, sub), disp, 0),
+                            false,
+                        ));
+                    }
+                } else if k0 == OpKind::Memory && k1 == OpKind::Register {
+                    let (r1, w1) = gpr_low(ins.op1_register())?;
+                    let (b, ms, disp) = encode_mem(ins, false)?;
+                    if mem_width(ins)? == w1 {
+                        return Some((
+                            make(Kind::AluMR, r1, b, pack_s(ms, w1, sub), disp, 0),
+                            false,
+                        ));
+                    }
+                } else if k0 == OpKind::Memory && is_imm_kind(k1) {
+                    let w = mem_width(ins)?;
+                    let (b, ms, disp) = encode_mem(ins, false)?;
+                    return Some((
+                        make(
+                            Kind::AluMI,
+                            0,
+                            b,
+                            pack_s(ms, w, sub),
+                            disp,
+                            ins.immediate(1) as u32,
+                        ),
+                        false,
+                    ));
+                }
+            }
+        }
+    }
+    None
+}
+
+fn lower_x87(ins: &Instruction) -> Option<(Op, bool)> {
+    use Mnemonic::*;
+    let op = ins.mnemonic();
+    let k0 = ins.op0_kind();
+    let size = ins.memory_size().size();
+    let make = |k, r, b, s, disp, imm| Op {
+        k,
+        r,
+        b,
+        s,
+        disp,
+        imm,
+    };
+    match op {
+        Fldz => Some((make(Kind::Fldz, 0, 0, 0, 0, 0), false)),
+        Fld1 => Some((make(Kind::Fld1, 0, 0, 0, 0, 0), false)),
+        Fnstsw if k0 == OpKind::Register && ins.op0_register() == Register::AX => {
+            Some((make(Kind::FnstswAx, 0, 0, 0, 0, 0), false))
+        }
+        Fld if k0 == OpKind::Memory && matches!(size, 4 | 8) => {
+            let (b, ms, disp) = encode_mem(ins, false)?;
+            let k = if size == 4 {
+                Kind::FldM32
+            } else {
+                Kind::FldM64
+            };
+            Some((make(k, 0, b, ms, disp, 0), false))
+        }
+        Fld if k0 == OpKind::Register => Some((
+            make(Kind::FldSt, ins.op0_register().number() as u8, 0, 0, 0, 0),
+            false,
+        )),
+        Fild if k0 == OpKind::Memory && matches!(size, 4 | 8) => {
+            let (b, ms, disp) = encode_mem(ins, false)?;
+            let k = if size == 4 {
+                Kind::FildM32
+            } else {
+                Kind::FildM64
+            };
+            Some((make(k, 0, b, ms, disp, 0), false))
+        }
+        Fst | Fstp if k0 == OpKind::Memory && (size == 4 || (op == Fstp && size == 8)) => {
+            let (b, ms, disp) = encode_mem(ins, false)?;
+            let k = if size == 8 {
+                Kind::FstpM64
+            } else if op == Fstp {
+                Kind::FstpM32
+            } else {
+                Kind::FstM32
+            };
+            Some((make(k, 0, b, ms, disp, 0), false))
+        }
+        Fst | Fstp if k0 == OpKind::Register => {
+            let k = if op == Fstp {
+                Kind::FstpSt
+            } else {
+                Kind::FstSt
+            };
+            Some((
+                make(k, ins.op0_register().number() as u8, 0, 0, 0, 0),
+                false,
+            ))
+        }
+        Fcom | Fcomp if k0 == OpKind::Memory && size == 4 => {
+            let (b, ms, disp) = encode_mem(ins, false)?;
+            let pop = u8::from(op == Fcomp);
+            Some((make(Kind::FcomM32, pop, b, ms, disp, 0), false))
+        }
+        Fadd | Fsub | Fmul | Fdiv if k0 == OpKind::Memory && size == 4 => {
+            let (b, ms, disp) = encode_mem(ins, false)?;
+            let sub = match op {
+                Fadd => 0,
+                Fsub => 1,
+                Fmul => 2,
+                _ => 3,
+            };
+            Some((make(Kind::FopM32, 0, b, pack_s(ms, 4, sub), disp, 0), false))
+        }
+        Fadd | Faddp | Fsub | Fsubp | Fmul | Fmulp | Fdiv | Fdivp if k0 == OpKind::Register => {
+            let (sub, pop) = match op {
+                Fadd => (0, 0),
+                Faddp => (0, 1),
+                Fsub => (1, 0),
+                Fsubp => (1, 1),
+                Fmul => (2, 0),
+                Fmulp => (2, 1),
+                Fdiv => (3, 0),
+                _ => (3, 1),
+            };
+            let dest = ins.op0_register().number() as u8;
+            let src = ins.op_register(ins.op_count().saturating_sub(1)).number() as u8;
+            Some((
+                make(Kind::FopSt, dest, src, pack_s(pop, 4, sub), 0, 0),
+                false,
+            ))
+        }
+        _ => None,
+    }
+}
+
+#[inline(always)]
+fn hash_ip(ip: u32) -> usize {
+    (ip.wrapping_mul(0x9e37_79b1) >> 17) as usize & (TABLE_LEN - 1)
+}
+
+impl BlockInterpreter {
+    fn reset_cache(&mut self, code_gen: u64) {
+        self.blocks.clear();
+        self.fallbacks.clear();
+        self.table.fill((0, UNLINKED));
+        self.code_gen = code_gen;
+    }
+
+    #[inline(always)]
+    fn lookup(&self, ip: u32) -> Option<usize> {
+        let mut idx = hash_ip(ip);
+        loop {
+            let (k, v) = self.table[idx];
+            if v == UNLINKED {
+                return None;
+            }
+            if k == ip {
+                return Some(v as usize);
+            }
+            idx = (idx + 1) & (TABLE_LEN - 1);
+        }
+    }
+
+    fn insert(&mut self, ip: u32, block_id: usize) {
+        let mut idx = hash_ip(ip);
+        while self.table[idx].1 != UNLINKED {
+            idx = (idx + 1) & (TABLE_LEN - 1);
+        }
+        self.table[idx] = (ip, block_id as u32);
+    }
+
+    fn compile(&mut self, mem: &Memory, start_ip: u32, thunk_limit: u32) -> Result<(usize, bool)> {
+        let mut did_reset = false;
+        if self.blocks.len() >= MAX_BLOCKS {
+            self.reset_cache(mem.code_gen());
+            did_reset = true;
+        }
+        let mut ops = Vec::with_capacity(16);
+        let mut ips = Vec::with_capacity(17);
+        let mut ip = start_ip;
+        let page = start_ip >> 12;
+        while ops.len() < MAX_BLOCK_OPS {
+            if ip >= thunk_limit {
+                break;
+            }
+            let data = match mem.fetch(ip) {
+                Ok(d) => d,
+                Err(e) => {
+                    if ops.is_empty() {
+                        return Err(format!("EIP={ip:#010x}: {e}"));
+                    }
+                    break;
+                }
+            };
+            let ins = Decoder::with_ip(32, data, ip as u64, DecoderOptions::NONE).decode();
+            ips.push(ip);
+            let next_ip = ins.next_ip32();
+            if let Some((op, term)) = lower_fast(&ins, data) {
+                ops.push(op);
+                ip = next_ip;
+                if term {
+                    break;
+                }
+            } else {
+                let mut bytes = [0u8; 15];
+                let copy = data.len().min(15);
+                bytes[..copy].copy_from_slice(&data[..copy]);
+                let is_float = (0xd8..=0xdf).contains(&bytes[0]);
+                let fb_idx = self.fallbacks.len() as u32;
+                self.fallbacks.push(FallbackEntry {
+                    bytes,
+                    ins,
+                    is_float,
+                });
+                let term = is_term_mnemonic(&ins);
+                ops.push(Op {
+                    k: if term {
+                        Kind::FallbackTerm
+                    } else {
+                        Kind::Fallback
+                    },
+                    r: 0,
+                    b: 0,
+                    s: 0,
+                    disp: 0,
+                    imm: fb_idx,
+                });
+                ip = next_ip;
+                if term {
+                    break;
+                }
+            }
+            if (ip >> 12) != page {
+                break;
+            }
+        }
+        ips.push(ip);
+        if let Some(last) = ops.last() {
+            if !matches!(
+                last.k,
+                Kind::JmpRel
+                    | Kind::JmpInd
+                    | Kind::JccRel
+                    | Kind::CallRel
+                    | Kind::CallInd
+                    | Kind::Ret
+                    | Kind::RepMovs
+                    | Kind::RepStos
+                    | Kind::FallbackTerm
+            ) {
+                ips.push(ip);
+                ops.push(Op {
+                    k: Kind::BlockEnd,
+                    r: 0,
+                    b: 0,
+                    s: 0,
+                    disp: ip,
+                    imm: 0,
+                });
+            }
+        }
+        let id = self.blocks.len();
+        self.blocks.push(Block {
+            ops,
+            ips,
+            taken_link: UNLINKED,
+            fall_link: UNLINKED,
+        });
+        self.insert(start_ip, id);
+        Ok((id, did_reset))
+    }
+
+    #[inline(always)]
+    fn get_or_compile(&mut self, mem: &Memory, ip: u32, thunk_limit: u32) -> Result<(usize, bool)> {
+        if let Some(id) = self.lookup(ip) {
+            return Ok((id, false));
+        }
+        self.compile(mem, ip, thunk_limit)
+    }
+}
+
+impl CpuBackend for BlockInterpreter {
+    fn step(&mut self, cpu: &mut Cpu, mem: &mut Memory) -> Result<()> {
+        // Exact single-instruction path (breakpoints / --trace-from / single-step UI).
+        let ip = cpu.eip;
+        let data = mem.fetch(ip).map_err(|e| format!("EIP={ip:#010x}: {e}"))?;
+        let ins = Decoder::with_ip(32, data, ip as u64, DecoderOptions::NONE).decode();
+        let len = ins.len().max(1).min(data.len());
+        let mut bytes = [0u8; 15];
+        bytes[..len].copy_from_slice(&data[..len]);
+        let result = if (0xd8..=0xdf).contains(&bytes[0]) {
+            cpu.eip = ins.next_ip32();
+            cpu.float(mem, &ins)
+        } else {
+            cpu.execute(mem, &ins)
+        };
+        match result {
+            Ok(()) => Ok(()),
+            Err(err) => {
+                cpu.eip = ip;
+                Err(format!(
+                    "EIP={ip:#010x} {:02X?} {:?}: {err}",
+                    &bytes[..len],
+                    ins.code()
+                ))
+            }
+        }
+    }
+
+    fn run_blocks(
+        &mut self,
+        cpu: &mut Cpu,
+        mem: &mut Memory,
+        budget: u32,
+        thunk_limit: u32,
+    ) -> Result<u32> {
+        if budget == 0 {
+            return Ok(0);
+        }
+        if mem.code_gen() != self.code_gen {
+            self.reset_cache(mem.code_gen());
+        }
+        let mut ran = 0u32;
+        let mut lflags = LazyFlags::empty();
+        let (mut cur, _) = self.get_or_compile(mem, cpu.eip, thunk_limit)?;
+        let mut gen = self.code_gen;
+        'outer: while ran < budget {
+            let max_ops = (budget - ran) as usize;
+            let ops_len = self.blocks[cur].ops.len();
+            let count = max_ops.min(ops_len);
+            let mut next_cur: Option<usize> = None;
+            let mut link_taken = false;
+            let mut link_fall = false;
+            let mut finished_early = count < ops_len;
+            let mut stop_outer = false;
+
+            for idx in 0..count {
+                let op = self.blocks[cur].ops[idx];
+                let ip = self.blocks[cur].ips[idx];
+                let next_ip = self.blocks[cur].ips[idx + 1];
+                let mut wrote_mem = false;
+                let res: Result<()> = match op.k {
+                    Kind::Nop => Ok(()),
+                    Kind::MovRR => {
+                        let w = op.w();
+                        let v = read_gpr(&cpu.regs, op.b as usize, w);
+                        write_gpr(&mut cpu.regs, op.r as usize, w, v);
+                        Ok(())
+                    }
+                    Kind::MovRI => {
+                        write_gpr(&mut cpu.regs, op.r as usize, op.w(), op.imm);
+                        Ok(())
+                    }
+                    Kind::MovRM => {
+                        let w = op.w();
+                        let ea = op.ea(&cpu.regs, cpu.fs_base);
+                        load_w(mem, ea, w).map(|v| write_gpr(&mut cpu.regs, op.r as usize, w, v))
+                    }
+                    Kind::MovMR => {
+                        wrote_mem = true;
+                        let w = op.w();
+                        let ea = op.ea(&cpu.regs, cpu.fs_base);
+                        let v = read_gpr(&cpu.regs, op.r as usize, w);
+                        store_w(mem, ea, w, v)
+                    }
+                    Kind::MovMI => {
+                        wrote_mem = true;
+                        let w = op.w();
+                        let ea = op.ea(&cpu.regs, cpu.fs_base);
+                        store_w(mem, ea, w, op.imm)
+                    }
+                    Kind::MovzxRR => {
+                        cpu.regs[op.r as usize] = read_gpr(&cpu.regs, op.b as usize, op.w());
+                        Ok(())
+                    }
+                    Kind::MovzxRM => {
+                        let ea = op.ea(&cpu.regs, cpu.fs_base);
+                        load_w(mem, ea, op.w()).map(|v| cpu.regs[op.r as usize] = v)
+                    }
+                    Kind::MovsxRR => {
+                        let w = op.w();
+                        cpu.regs[op.r as usize] =
+                            signed(read_gpr(&cpu.regs, op.b as usize, w), w) as u32;
+                        Ok(())
+                    }
+                    Kind::MovsxRM => {
+                        let w = op.w();
+                        let ea = op.ea(&cpu.regs, cpu.fs_base);
+                        load_w(mem, ea, w).map(|v| cpu.regs[op.r as usize] = signed(v, w) as u32)
+                    }
+                    Kind::Lea => {
+                        cpu.regs[op.r as usize] = op.ea(&cpu.regs, 0);
+                        Ok(())
+                    }
+                    Kind::PushR => {
+                        wrote_mem = true;
+                        let v = cpu.regs[op.r as usize];
+                        let sp = cpu.regs[ESP].wrapping_sub(4);
+                        mem.write_u32(sp, v).inspect(|()| cpu.regs[ESP] = sp)
+                    }
+                    Kind::PushI => {
+                        wrote_mem = true;
+                        let sp = cpu.regs[ESP].wrapping_sub(4);
+                        mem.write_u32(sp, op.imm).inspect(|()| cpu.regs[ESP] = sp)
+                    }
+                    Kind::PushM => {
+                        wrote_mem = true;
+                        let ea = op.ea(&cpu.regs, cpu.fs_base);
+                        mem.read_u32(ea).and_then(|v| {
+                            let sp = cpu.regs[ESP].wrapping_sub(4);
+                            mem.write_u32(sp, v).inspect(|()| cpu.regs[ESP] = sp)
+                        })
+                    }
+                    Kind::PopR => mem.read_u32(cpu.regs[ESP]).map(|v| {
+                        cpu.regs[ESP] = cpu.regs[ESP].wrapping_add(4);
+                        cpu.regs[op.r as usize] = v;
+                    }),
+                    Kind::PopM => {
+                        wrote_mem = true;
+                        mem.read_u32(cpu.regs[ESP]).and_then(|v| {
+                            cpu.regs[ESP] = cpu.regs[ESP].wrapping_add(4);
+                            let ea = op.ea(&cpu.regs, cpu.fs_base);
+                            mem.write_u32(ea, v)
+                        })
+                    }
+                    Kind::Leave => {
+                        let bp = cpu.regs[EBP];
+                        mem.read_u32(bp).map(|saved| {
+                            cpu.regs[ESP] = bp.wrapping_add(4);
+                            cpu.regs[EBP] = saved;
+                        })
+                    }
+                    Kind::AluRR => {
+                        let w = op.w();
+                        let sub = op.sub();
+                        let a = read_gpr(&cpu.regs, op.r as usize, w);
+                        let b = read_gpr(&cpu.regs, op.b as usize, w);
+                        let v = lflags.record_alu(sub, w, a, b);
+                        if sub != 2 && sub != 6 {
+                            write_gpr(&mut cpu.regs, op.r as usize, w, v);
+                        }
+                        Ok(())
+                    }
+                    Kind::AluRI => {
+                        let w = op.w();
+                        let sub = op.sub();
+                        let a = read_gpr(&cpu.regs, op.r as usize, w);
+                        let v = lflags.record_alu(sub, w, a, op.imm);
+                        if sub != 2 && sub != 6 {
+                            write_gpr(&mut cpu.regs, op.r as usize, w, v);
+                        }
+                        Ok(())
+                    }
+                    Kind::AluRM => {
+                        let w = op.w();
+                        let sub = op.sub();
+                        let a = read_gpr(&cpu.regs, op.r as usize, w);
+                        let ea = op.ea(&cpu.regs, cpu.fs_base);
+                        load_w(mem, ea, w).map(|b| {
+                            let v = lflags.record_alu(sub, w, a, b);
+                            if sub != 2 && sub != 6 {
+                                write_gpr(&mut cpu.regs, op.r as usize, w, v);
+                            }
+                        })
+                    }
+                    Kind::AluMR => {
+                        wrote_mem = true;
+                        let w = op.w();
+                        let sub = op.sub();
+                        let ea = op.ea(&cpu.regs, cpu.fs_base);
+                        load_w(mem, ea, w).and_then(|a| {
+                            let b = read_gpr(&cpu.regs, op.r as usize, w);
+                            let v = lflags.record_alu(sub, w, a, b);
+                            if sub != 2 && sub != 6 {
+                                store_w(mem, ea, w, v)
+                            } else {
+                                Ok(())
+                            }
+                        })
+                    }
+                    Kind::AluMI => {
+                        wrote_mem = true;
+                        let w = op.w();
+                        let sub = op.sub();
+                        let ea = op.ea(&cpu.regs, cpu.fs_base);
+                        load_w(mem, ea, w).and_then(|a| {
+                            let v = lflags.record_alu(sub, w, a, op.imm);
+                            if sub != 2 && sub != 6 {
+                                store_w(mem, ea, w, v)
+                            } else {
+                                Ok(())
+                            }
+                        })
+                    }
+                    Kind::IncR | Kind::DecR => {
+                        let w = op.w();
+                        let m = width_mask(w);
+                        let a = read_gpr(&cpu.regs, op.r as usize, w);
+                        let saved_cf = lflags.cf(cpu.eflags);
+                        let res = if matches!(op.k, Kind::IncR) {
+                            a.wrapping_add(1) & m
+                        } else {
+                            a.wrapping_sub(1) & m
+                        };
+                        lflags = LazyFlags {
+                            op: if matches!(op.k, Kind::IncR) {
+                                FlagOp::Inc
+                            } else {
+                                FlagOp::Dec
+                            },
+                            width: w as u8,
+                            saved_cf,
+                            lhs: a,
+                            rhs: 1,
+                            res,
+                        };
+                        write_gpr(&mut cpu.regs, op.r as usize, w, res);
+                        Ok(())
+                    }
+                    Kind::IncM | Kind::DecM => {
+                        wrote_mem = true;
+                        let w = op.w();
+                        let m = width_mask(w);
+                        let ea = op.ea(&cpu.regs, cpu.fs_base);
+                        load_w(mem, ea, w).and_then(|a| {
+                            let saved_cf = lflags.cf(cpu.eflags);
+                            let inc = matches!(op.k, Kind::IncM);
+                            let res = if inc {
+                                a.wrapping_add(1) & m
+                            } else {
+                                a.wrapping_sub(1) & m
+                            };
+                            lflags = LazyFlags {
+                                op: if inc { FlagOp::Inc } else { FlagOp::Dec },
+                                width: w as u8,
+                                saved_cf,
+                                lhs: a,
+                                rhs: 1,
+                                res,
+                            };
+                            store_w(mem, ea, w, res)
+                        })
+                    }
+                    Kind::ShiftRI | Kind::ShiftRC => {
+                        let w = op.w();
+                        let n = if matches!(op.k, Kind::ShiftRI) {
+                            op.imm
+                        } else {
+                            cpu.regs[ECX]
+                        };
+                        if n & 31 != 0 {
+                            lflags.flush(&mut cpu.eflags);
+                            let a = read_gpr(&cpu.regs, op.r as usize, w);
+                            let v = shift_fast(&mut cpu.eflags, op.sub(), w, a, n);
+                            write_gpr(&mut cpu.regs, op.r as usize, w, v);
+                        }
+                        Ok(())
+                    }
+                    Kind::ShiftMI => {
+                        wrote_mem = true;
+                        let w = op.w();
+                        if op.imm & 31 != 0 {
+                            lflags.flush(&mut cpu.eflags);
+                            let ea = op.ea(&cpu.regs, cpu.fs_base);
+                            load_w(mem, ea, w).and_then(|a| {
+                                let v = shift_fast(&mut cpu.eflags, op.sub(), w, a, op.imm);
+                                store_w(mem, ea, w, v)
+                            })
+                        } else {
+                            Ok(())
+                        }
+                    }
+                    Kind::ImulRR | Kind::ImulRM | Kind::ImulRRI => {
+                        lflags.flush(&mut cpu.eflags);
+                        let pair: Result<(u32, u32)> = match op.k {
+                            Kind::ImulRR => Ok((cpu.regs[op.r as usize], cpu.regs[op.b as usize])),
+                            Kind::ImulRRI => Ok((cpu.regs[op.b as usize], op.imm)),
+                            _ => {
+                                let ea = op.ea(&cpu.regs, cpu.fs_base);
+                                mem.read_u32(ea).map(|b| (cpu.regs[op.r as usize], b))
+                            }
+                        };
+                        pair.map(|(a, b)| cpu.regs[op.r as usize] = cpu.imul(a, b, 4))
+                    }
+                    Kind::NegR => {
+                        let w = op.w();
+                        let a = read_gpr(&cpu.regs, op.r as usize, w);
+                        let v = lflags.record_alu(1, w, 0, a);
+                        write_gpr(&mut cpu.regs, op.r as usize, w, v);
+                        Ok(())
+                    }
+                    Kind::NotR => {
+                        let w = op.w();
+                        let v = !read_gpr(&cpu.regs, op.r as usize, w);
+                        write_gpr(&mut cpu.regs, op.r as usize, w, v);
+                        Ok(())
+                    }
+                    Kind::Cdq => {
+                        cpu.regs[EDX] = ((cpu.regs[EAX] as i32) >> 31) as u32;
+                        Ok(())
+                    }
+                    Kind::SetccR => {
+                        let v = lflags.cond(cpu.eflags, op.imm as u8) as u32;
+                        write_gpr(&mut cpu.regs, op.r as usize, 1, v);
+                        Ok(())
+                    }
+                    Kind::CmovRR => {
+                        let v = cpu.regs[op.b as usize];
+                        if lflags.cond(cpu.eflags, op.imm as u8) {
+                            cpu.regs[op.r as usize] = v;
+                        }
+                        Ok(())
+                    }
+                    Kind::CmovRM => {
+                        let ea = op.ea(&cpu.regs, cpu.fs_base);
+                        mem.read_u32(ea).map(|v| {
+                            if lflags.cond(cpu.eflags, op.imm as u8) {
+                                cpu.regs[op.r as usize] = v;
+                            }
+                        })
+                    }
+                    Kind::FldM32 => {
+                        let ea = op.ea(&cpu.regs, cpu.fs_base);
+                        mem.read_u32(ea)
+                            .and_then(|bits| cpu.fpu.push(f32::from_bits(bits) as f64))
+                    }
+                    Kind::FldM64 => {
+                        let ea = op.ea(&cpu.regs, cpu.fs_base);
+                        mem.bytes(ea, 8)
+                            .and_then(|b| cpu.fpu.push(f64::from_le_bytes(b.try_into().unwrap())))
+                    }
+                    Kind::FldSt => cpu.fpu.get(op.r as usize).and_then(|v| cpu.fpu.push(v)),
+                    Kind::Fldz => cpu.fpu.push(0.0),
+                    Kind::Fld1 => cpu.fpu.push(1.0),
+                    Kind::FildM32 => {
+                        let ea = op.ea(&cpu.regs, cpu.fs_base);
+                        mem.read_u32(ea).and_then(|v| cpu.fpu.push(v as i32 as f64))
+                    }
+                    Kind::FildM64 => {
+                        let ea = op.ea(&cpu.regs, cpu.fs_base);
+                        mem.bytes(ea, 8).and_then(|b| {
+                            cpu.fpu
+                                .push(i64::from_le_bytes(b.try_into().unwrap()) as f64)
+                        })
+                    }
+                    Kind::FstM32 | Kind::FstpM32 => {
+                        wrote_mem = true;
+                        let ea = op.ea(&cpu.regs, cpu.fs_base);
+                        cpu.fpu.get(0).and_then(|v| {
+                            mem.write_u32(ea, (v as f32).to_bits()).inspect(|()| {
+                                if matches!(op.k, Kind::FstpM32) {
+                                    cpu.fpu.pop();
+                                }
+                            })
+                        })
+                    }
+                    Kind::FstpM64 => {
+                        wrote_mem = true;
+                        let ea = op.ea(&cpu.regs, cpu.fs_base);
+                        cpu.fpu.get(0).and_then(|v| {
+                            mem.write(ea, &v.to_le_bytes()).inspect(|()| cpu.fpu.pop())
+                        })
+                    }
+                    Kind::FstSt | Kind::FstpSt => cpu.fpu.get(0).map(|v| {
+                        cpu.fpu.set(op.r as usize, v);
+                        if matches!(op.k, Kind::FstpSt) {
+                            cpu.fpu.pop();
+                        }
+                    }),
+                    Kind::FopM32 => {
+                        let ea = op.ea(&cpu.regs, cpu.fs_base);
+                        cpu.fpu.get(0).and_then(|a| {
+                            mem.read_u32(ea).map(|bits| {
+                                let b = f32::from_bits(bits) as f64;
+                                cpu.fpu.set(
+                                    0,
+                                    match op.sub() {
+                                        0 => a + b,
+                                        1 => a - b,
+                                        2 => a * b,
+                                        _ => a / b,
+                                    },
+                                );
+                            })
+                        })
+                    }
+                    Kind::FopSt => {
+                        let dest = op.r as usize;
+                        cpu.fpu.get(dest).and_then(|a| {
+                            cpu.fpu.get(op.b as usize).map(|b| {
+                                cpu.fpu.set(
+                                    dest,
+                                    match op.sub() {
+                                        0 => a + b,
+                                        1 => a - b,
+                                        2 => a * b,
+                                        _ => a / b,
+                                    },
+                                );
+                                if op.s & 1 != 0 {
+                                    cpu.fpu.pop();
+                                }
+                            })
+                        })
+                    }
+                    Kind::FcomM32 => {
+                        let ea = op.ea(&cpu.regs, cpu.fs_base);
+                        cpu.fpu.get(0).and_then(|a| {
+                            mem.read_u32(ea).map(|bits| {
+                                let b = f32::from_bits(bits) as f64;
+                                cpu.fpu.status = (cpu.fpu.status & !0x4700)
+                                    | if a.is_nan() || b.is_nan() {
+                                        0x4500
+                                    } else if a == b {
+                                        0x4000
+                                    } else if a < b {
+                                        0x100
+                                    } else {
+                                        0
+                                    };
+                                if op.r != 0 {
+                                    cpu.fpu.pop();
+                                }
+                            })
+                        })
+                    }
+                    Kind::FnstswAx => {
+                        cpu.regs[EAX] = (cpu.regs[EAX] & !0xffff) | cpu.fpu.status as u32;
+                        Ok(())
+                    }
+                    Kind::Fallback | Kind::FallbackTerm => {
+                        wrote_mem = true;
+                        lflags.flush(&mut cpu.eflags);
+                        let fb = &self.fallbacks[op.imm as usize];
+                        let r = if fb.is_float {
+                            cpu.eip = fb.ins.next_ip32();
+                            cpu.float(mem, &fb.ins)
+                        } else {
+                            cpu.eip = ip;
+                            cpu.execute(mem, &fb.ins)
+                        };
+                        if matches!(op.k, Kind::FallbackTerm) {
+                            finished_early = false;
+                            if cpu.eip >= thunk_limit {
+                                stop_outer = true;
+                            }
+                        }
+                        r
+                    }
+                    Kind::JmpRel => {
+                        cpu.eip = op.disp;
+                        let link = self.blocks[cur].taken_link;
+                        if link != UNLINKED {
+                            next_cur = Some(link as usize);
+                        } else {
+                            link_taken = true;
+                        }
+                        Ok(())
+                    }
+                    Kind::JmpInd => {
+                        if op.r < 8 {
+                            cpu.eip = cpu.regs[op.r as usize];
+                            Ok(())
+                        } else {
+                            let ea = op.ea(&cpu.regs, cpu.fs_base);
+                            mem.read_u32(ea).map(|d| cpu.eip = d)
+                        }
+                    }
+                    Kind::JccRel => {
+                        if lflags.cond(cpu.eflags, op.r) {
+                            cpu.eip = op.disp;
+                            let link = self.blocks[cur].taken_link;
+                            if link != UNLINKED {
+                                next_cur = Some(link as usize);
+                            } else {
+                                link_taken = true;
+                            }
+                        } else {
+                            cpu.eip = next_ip;
+                            let link = self.blocks[cur].fall_link;
+                            if link != UNLINKED {
+                                next_cur = Some(link as usize);
+                            } else {
+                                link_fall = true;
+                            }
+                        }
+                        Ok(())
+                    }
+                    Kind::CallRel => {
+                        wrote_mem = true;
+                        let sp = cpu.regs[ESP].wrapping_sub(4);
+                        mem.write_u32(sp, next_ip).map(|()| {
+                            cpu.regs[ESP] = sp;
+                            cpu.eip = op.disp;
+                            let link = self.blocks[cur].taken_link;
+                            if link != UNLINKED {
+                                next_cur = Some(link as usize);
+                            } else {
+                                link_taken = true;
+                            }
+                        })
+                    }
+                    Kind::CallInd => {
+                        wrote_mem = true;
+                        let dest_res = if op.r < 8 {
+                            Ok(cpu.regs[op.r as usize])
+                        } else {
+                            let ea = op.ea(&cpu.regs, cpu.fs_base);
+                            mem.read_u32(ea)
+                        };
+                        dest_res.and_then(|dest| {
+                            let sp = cpu.regs[ESP].wrapping_sub(4);
+                            mem.write_u32(sp, next_ip).map(|()| {
+                                cpu.regs[ESP] = sp;
+                                cpu.eip = dest;
+                            })
+                        })
+                    }
+                    Kind::Ret => mem.read_u32(cpu.regs[ESP]).map(|dest| {
+                        cpu.regs[ESP] = cpu.regs[ESP].wrapping_add(4 + op.imm);
+                        cpu.eip = dest;
+                    }),
+                    Kind::BlockEnd => {
+                        cpu.eip = op.disp;
+                        let link = self.blocks[cur].fall_link;
+                        if link != UNLINKED {
+                            next_cur = Some(link as usize);
+                        } else {
+                            link_fall = true;
+                        }
+                        Ok(())
+                    }
+                    Kind::RepMovs | Kind::RepStos => {
+                        wrote_mem = true;
+                        stop_outer = true;
+                        let w = op.w();
+                        let ecx = cpu.regs[ECX];
+                        if ecx == 0 {
+                            cpu.eip = next_ip;
+                            ran += 1;
+                            Ok(())
+                        } else if cpu.eflags & DF == 0 {
+                            let chunk = ecx.min((budget - ran).max(1)).min(65536);
+                            let bytes = chunk as usize * w;
+                            let res = if matches!(op.k, Kind::RepMovs) {
+                                mem.rep_movs(cpu.regs[ESI], cpu.regs[EDI], bytes)
+                            } else {
+                                mem.rep_stos(cpu.regs[EDI], w, chunk as usize, cpu.regs[EAX])
+                            };
+                            res.and_then(|ok| {
+                                if ok {
+                                    if matches!(op.k, Kind::RepMovs) {
+                                        cpu.regs[ESI] = cpu.regs[ESI].wrapping_add(bytes as u32);
+                                    }
+                                    cpu.regs[EDI] = cpu.regs[EDI].wrapping_add(bytes as u32);
+                                    cpu.regs[ECX] -= chunk;
+                                    ran += chunk;
+                                    cpu.eip = if cpu.regs[ECX] == 0 { next_ip } else { ip };
+                                    Ok(())
+                                } else {
+                                    let data = mem.fetch(ip)?;
+                                    let ins =
+                                        Decoder::with_ip(32, data, ip as u64, DecoderOptions::NONE)
+                                            .decode();
+                                    lflags.flush(&mut cpu.eflags);
+                                    cpu.eip = ip;
+                                    ran += 1;
+                                    cpu.execute(mem, &ins)
+                                }
+                            })
+                        } else {
+                            let ins = mem.fetch(ip).map(|data| {
+                                Decoder::with_ip(32, data, ip as u64, DecoderOptions::NONE).decode()
+                            });
+                            ins.and_then(|ins| {
+                                lflags.flush(&mut cpu.eflags);
+                                cpu.eip = ip;
+                                ran += 1;
+                                cpu.execute(mem, &ins)
+                            })
+                        }
+                    }
+                };
+
+                if let Err(err) = res {
+                    lflags.flush(&mut cpu.eflags);
+                    cpu.eip = ip;
+                    if matches!(op.k, Kind::Fallback | Kind::FallbackTerm) {
+                        let fb = &self.fallbacks[op.imm as usize];
+                        let len = fb.ins.len().max(1);
+                        return Err(format!(
+                            "EIP={ip:#010x} {:02X?} {:?}: {err}",
+                            &fb.bytes[..len],
+                            fb.ins.code()
+                        ));
+                    }
+                    return Err(format!("EIP={ip:#010x}: {err}"));
+                }
+
+                if !matches!(op.k, Kind::RepMovs | Kind::RepStos | Kind::BlockEnd) {
+                    ran += 1;
+                }
+
+                if wrote_mem && mem.code_gen() != gen {
+                    if !matches!(
+                        op.k,
+                        Kind::FallbackTerm
+                            | Kind::JmpRel
+                            | Kind::JmpInd
+                            | Kind::JccRel
+                            | Kind::CallRel
+                            | Kind::CallInd
+                            | Kind::Ret
+                            | Kind::BlockEnd
+                            | Kind::RepMovs
+                            | Kind::RepStos
+                    ) {
+                        cpu.eip = next_ip;
+                    }
+                    lflags.flush(&mut cpu.eflags);
+                    self.reset_cache(mem.code_gen());
+                    gen = self.code_gen;
+                    if stop_outer || ran >= budget || cpu.eip >= thunk_limit {
+                        break 'outer;
+                    }
+                    cur = self.get_or_compile(mem, cpu.eip, thunk_limit)?.0;
+                    continue 'outer;
+                }
+
+                if stop_outer {
+                    break 'outer;
+                }
+            }
+
+            if finished_early {
+                cpu.eip = self.blocks[cur].ips[count];
+                break 'outer;
+            }
+            if cpu.eip >= thunk_limit || ran >= budget {
+                break 'outer;
+            }
+            if let Some(target_id) = next_cur {
+                cur = target_id;
+            } else {
+                let target_ip = cpu.eip;
+                let (target_id, did_reset) = self.get_or_compile(mem, target_ip, thunk_limit)?;
+                if !did_reset {
+                    if link_taken && self.blocks[cur].taken_link == UNLINKED {
+                        self.blocks[cur].taken_link = target_id as u32;
+                    } else if link_fall {
+                        self.blocks[cur].fall_link = target_id as u32;
+                    }
+                }
+                cur = target_id;
+            }
+        }
+        lflags.flush(&mut cpu.eflags);
+        Ok(ran)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cpu::Interpreter;
+
+    fn run_both(code: &[u8], setup: impl Fn(&mut Cpu, &mut Memory), budget: u32) -> (Cpu, Memory) {
+        let mut m1 = Memory::new(8192).unwrap();
+        let mut m2 = Memory::new(8192).unwrap();
+        m1.protect(0, 8192, 7).unwrap();
+        m2.protect(0, 8192, 7).unwrap();
+        m1.write(0, code).unwrap();
+        m2.write(0, code).unwrap();
+        let mut c1 = Cpu::default();
+        let mut c2 = Cpu::default();
+        c1.regs[ESP] = 4096;
+        c2.regs[ESP] = 4096;
+        setup(&mut c1, &mut m1);
+        setup(&mut c2, &mut m2);
+        let mut block = BlockInterpreter::default();
+        let mut ref_it = Interpreter;
+        let ran = block
+            .run_blocks(&mut c1, &mut m1, budget, 0x7eff_0000)
+            .unwrap();
+        for _ in 0..ran {
+            if c2.eip >= code.len() as u32 {
+                break;
+            }
+            ref_it.step(&mut c2, &mut m2).unwrap();
+        }
+        assert_eq!(c1.regs, c2.regs, "regs mismatch");
+        assert_eq!(c1.eflags, c2.eflags, "eflags mismatch");
+        assert_eq!(c1.eip, c2.eip, "eip mismatch");
+        (c1, m1)
+    }
+
+    #[test]
+    fn lazy_flags_and_inc_preserve_cf() {
+        // add al, 0x80 (sets CF=1, OF=1, SF=0, ZF=1); inc eax (must preserve CF=1);
+        // setb bl; cmp eax, 2; jge +2; mov ecx, 99; hlt->jmp end
+        let code = [
+            0xb0, 0x80, // mov al, 0x80
+            0x04, 0x80, // add al, 0x80 -> al=0, CF=1, ZF=1, OF=1
+            0x40, // inc eax -> eax=1, CF still 1
+            0x0f, 0x92, 0xc3, // setb bl -> bl=1
+            0x83, 0xf8, 0x02, // cmp eax, 2
+            0x7d, 0x05, // jge end
+            0xb9, 0x63, 0x00, 0x00, 0x00, // mov ecx, 99
+            0xe9, 0x00, 0x10, 0x00, 0x00, // jmp 0x1017
+        ];
+        let (c, _) = run_both(&code, |_, _| {}, 8);
+        assert_eq!(c.regs[0], 1);
+        assert_eq!(c.regs[3] & 0xff, 1);
+        assert_eq!(c.regs[1], 99);
+        assert_eq!(c.eflags & CF, CF);
+    }
+
+    #[test]
+    fn fallback_repne_scasb_keeps_own_eip() {
+        // push ebp; mov ebp, esp; xor eax, eax; mov ecx, -1; repne scasb; jmp 0x7eff_0000
+        let code = [
+            0x55, // push ebp
+            0x89, 0xe5, // mov ebp, esp
+            0x31, 0xc0, // xor eax, eax
+            0xb9, 0xff, 0xff, 0xff, 0xff, // mov ecx, -1
+            0xf2, 0xae, // repne scasb
+            0xeb, 0x00, // jmp +0 (next)
+        ];
+        let (c, _) = run_both(
+            &code,
+            |cpu, mem| {
+                cpu.regs[EDI] = 2048;
+                mem.write(2048, b"abc\0").unwrap();
+            },
+            9,
+        );
+        assert_eq!(c.regs[EDI], 2052);
+        assert_eq!(c.regs[ECX], 0xffff_fffb);
+        assert_eq!(c.regs[ESP], 4092);
+    }
+
+    #[test]
+    fn bulk_rep_movs_stos_and_overlap_fallback() {
+        // rep movsd then rep stosd
+        let code = [
+            0xf3, 0xa5, // rep movsd
+            0xf3, 0xab, // rep stosd
+        ];
+        let mut m = Memory::new(8192).unwrap();
+        m.protect(0, 8192, 7).unwrap();
+        m.write(0, &code).unwrap();
+        m.write(1024, &[1, 2, 3, 4, 5, 6, 7, 8]).unwrap();
+        let mut c = Cpu::default();
+        c.regs[ESI] = 1024;
+        c.regs[EDI] = 1536;
+        c.regs[ECX] = 2;
+        let mut b = BlockInterpreter::default();
+        assert_eq!(b.run_blocks(&mut c, &mut m, 2, 0x7eff_0000).unwrap(), 2);
+        assert_eq!(m.bytes(1536, 8).unwrap(), &[1, 2, 3, 4, 5, 6, 7, 8]);
+        // Forward-clobbering overlap falls back to sequential iteration.
+        c.eip = 0;
+        c.regs[ESI] = 1024;
+        c.regs[EDI] = 1028;
+        c.regs[ECX] = 2;
+        let mut ran = 0;
+        while c.regs[ECX] > 0 {
+            ran += b.run_blocks(&mut c, &mut m, 2 - ran, 0x7eff_0000).unwrap();
+        }
+        assert_eq!(ran, 2);
+        assert_eq!(m.bytes(1028, 8).unwrap(), &[1, 2, 3, 4, 1, 2, 3, 4]);
+        // Bulk rep stosd
+        c.eip = 2;
+        c.regs[EAX] = 0xdead_beef;
+        c.regs[EDI] = 2048;
+        c.regs[ECX] = 4;
+        assert_eq!(b.run_blocks(&mut c, &mut m, 4, 0x7eff_0000).unwrap(), 4);
+        for off in [2048u32, 2052, 2056, 2060] {
+            assert_eq!(m.read_u32(off).unwrap(), 0xdead_beef);
+        }
+    }
+
+    #[test]
+    fn self_modifying_block_invalidates_immediately() {
+        // Patch next instruction from `mov eax, 1` to `mov eax, 2`.
+        let code = [
+            0xc6, 0x05, 0x08, 0x00, 0x00, 0x00, 0x02, // mov byte [8], 2
+            0xb8, 0x01, 0x00, 0x00, 0x00, // mov eax, 1 (patched to 2)
+        ];
+        let (c, _) = run_both(&code, |_, _| {}, 2);
+        assert_eq!(c.regs[EAX], 2);
+    }
+
+    #[test]
+    fn linked_loop_matches_interpreter() {
+        // Sum 1..=10 in eax
+        let code = [
+            0x31, 0xc0, // xor eax, eax
+            0xb9, 0x0a, 0x00, 0x00, 0x00, // mov ecx, 10
+            0x01, 0xc8, // add eax, ecx
+            0x49, // dec ecx
+            0x75, 0xfb, // jne -5 (to add eax, ecx)
+        ];
+        let (c, _) = run_both(&code, |_, _| {}, 32);
+        assert_eq!(c.regs[EAX], 55);
+        assert_eq!(c.regs[ECX], 0);
+    }
+}

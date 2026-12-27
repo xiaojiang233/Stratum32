@@ -1,0 +1,8 @@
+[package]
+name = "stratum32-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+stratum32-core.workspace = true

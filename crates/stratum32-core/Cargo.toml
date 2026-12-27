@@ -1,0 +1,10 @@
+[package]
+name = "stratum32-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+encoding_rs = "0.8"
+font8x8 = "0.3.1"
+iced-x86 = { version = "1.21", default-features = false, features = ["std", "decoder", "instr_info"] }

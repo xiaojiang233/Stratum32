@@ -1,0 +1,24 @@
+[workspace]
+resolver = "2"
+members = ["crates/stratum32-core", "crates/stratum32-cli", "crates/stratum32-wasm"]
+default-members = ["crates/stratum32-core", "crates/stratum32-cli", "crates/stratum32-wasm"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[workspace.dependencies]
+stratum32-core = { path = "crates/stratum32-core" }
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+opt-level = 3
+
+[profile.play]
+inherits = "dev"
+opt-level = 3
+debug = 0
+debug-assertions = false
+overflow-checks = false

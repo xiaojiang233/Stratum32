@@ -1,0 +1,492 @@
+use super::*;
+#[derive(Default)]
+pub(crate) struct Render {
+    pub(super) resources: BTreeMap<u32, resources::Resource>,
+    pub(super) back: u32,
+    pub(super) format: u32,
+    pub frames: u64,
+    last_present_us: u64,
+    pub commands: Vec<u32>,
+    last_gpu: Vec<u32>,
+    pub(super) batch: Option<(usize, usize)>,
+    pub enabled: bool,
+    root: u32,
+    device: u32,
+    pub width: u32,
+    pub height: u32,
+    states: BTreeMap<u32, u32>,
+    stages: BTreeMap<(u32, u32), u32>,
+    matrices: BTreeMap<u32, [f32; 16]>,
+    viewport: [u32; 6],
+    fvf: u32,
+    stream: (u32, u32),
+    indices: (u32, u32),
+    textures: [u32; 2],
+    pub(super) render_target: u32,
+    pub(super) depth_stencil: u32,
+    scene: bool,
+}
+impl Machine {
+    pub fn enable_gpu(&mut self) {
+        self.dx.render.enabled = true;
+    }
+    pub fn take_gpu(&mut self) -> Vec<u32> {
+        self.dx.render.batch = None;
+        std::mem::take(&mut self.dx.render.commands)
+    }
+    pub fn take_gpu_slice(&mut self) -> &[u32] {
+        self.dx.render.batch = None;
+        self.dx.render.last_gpu.clear();
+        std::mem::swap(&mut self.dx.render.last_gpu, &mut self.dx.render.commands);
+        &self.dx.render.last_gpu
+    }
+}
+pub(super) fn words(m: &mut Machine, p: u32, x: &[u32]) -> Result<()> {
+    let out = m.memory.bytes_mut(p, x.len() * 4)?;
+    for (src, dst) in x.iter().zip(out.chunks_exact_mut(4)) {
+        dst.copy_from_slice(&src.to_le_bytes());
+    }
+    Ok(())
+}
+fn caps(m: &mut Machine, p: u32) -> Result<()> {
+    let mut c = [0u32; 53];
+    c[0] = 1;
+    c[3] = 0x20000000;
+    c[5] = 0x80000001;
+    c[7] = 0x19000;
+    c[8] = 0x7f;
+    c[9] = 0x10111;
+    c[10] = 255;
+    c[11] = 0x7ff;
+    c[12] = 0x7ff;
+    c[13] = 255;
+    c[14] = 0x84208;
+    c[15] = 5;
+    c[16] = 0x30300 | 3;
+    c[19] = 7;
+    c[22] = 4096;
+    c[23] = 4096;
+    c[25] = 4096;
+    c[26] = 4096;
+    c[27] = 1;
+    c[28] = 1f32.to_bits();
+    c[35] = 8;
+    c[36] = 0x3ff;
+    c[37] = 2;
+    c[38] = 2;
+    c[40] = 8;
+    c[41] = 6;
+    c[42] = 1;
+    c[44] = 1f32.to_bits();
+    c[45] = 65535;
+    c[46] = 65535;
+    c[47] = 1;
+    c[48] = 256;
+    words(m, p, &c)
+}
+fn reset(m: &mut Machine, p: u32) -> Result<()> {
+    m.memory.bytes(p, 52)?;
+    let w = m.memory.read_u32(p)?;
+    let h = m.memory.read_u32(p + 4)?;
+    let (cw, ch) = m.gui.window.as_ref().map_or((640, 480), |win| {
+        (win.bounds.w() as u32, win.bounds.h() as u32)
+    });
+    let w = if w == 0 { cw } else { w };
+    let h = if h == 0 { ch } else { h };
+    if !(1..=4096).contains(&w) || !(1..=4096).contains(&h) {
+        return Err(format!("invalid backbuffer {w}x{h}"));
+    }
+    m.memory.write_u32(p, w)?;
+    m.memory.write_u32(p + 4, h)?;
+    let old = std::mem::take(&mut m.dx.render.back);
+    if old != 0 {
+        m.release(old)?;
+    }
+    let r = &mut m.dx.render;
+    r.format = match m.memory.read_u32(p + 8)? {
+        0 => 22,
+        f => f,
+    };
+    r.width = w;
+    r.height = h;
+    r.viewport = [0, 0, w, h, 0, 1f32.to_bits()];
+    if r.enabled {
+        r.commands.extend([1, w, h]);
+    }
+    r.states.clear();
+    r.stages.clear();
+    r.matrices.clear();
+    r.textures = [0, 0];
+    r.render_target = 0;
+    r.depth_stencil = 0;
+    r.states.extend([
+        (14, 1),
+        (19, 2),
+        (20, 1),
+        (23, 4),
+        (25, 8),
+        (60, u32::MAX),
+        (137, 1),
+        (168, 15),
+        (171, 1),
+    ]);
+    r.stages.extend([
+        ((0, 1), 4),
+        ((0, 2), 2),
+        ((0, 3), 1),
+        ((0, 4), 2),
+        ((0, 5), 2),
+        ((0, 6), 1),
+    ]);
+    if m.trace {
+        m.output.push(crate::Output::Trace(format!(
+            "backbuffer {w}x{h} fmt={} windowed={}",
+            m.memory.read_u32(p + 8)?,
+            m.memory.read_u32(p + 28)?
+        )))
+    }
+    Ok(())
+}
+pub(super) fn invoke(m: &mut Machine, kind: Interface, n: &str, a: &[u32]) -> Result<u32> {
+    let h = a[0];
+    let r = &mut m.dx.render;
+    match (kind, n) {
+        (Device, "Clear") => {
+            if a[1] != 0 {
+                return Err("partial clear not yet supported".into());
+            }
+            if r.enabled {
+                r.commands.extend([2, a[3], a[4], a[5]]);
+                r.commands.extend(&r.viewport[..4]);
+            }
+        }
+        (Device, "Present") => {
+            if r.enabled {
+                r.commands.push(3);
+            }
+            r.frames += 1;
+            m.clock_us = m.clock_us.max(r.last_present_us + 16667);
+            r.last_present_us = m.clock_us;
+            m.state = crate::State::Yield(crate::Yield::Poll);
+        }
+        (D3d, "GetAdapterCount" | "GetAdapterModeCount") => return Ok(1),
+        (D3d, "GetAdapterIdentifier") => {
+            let p = a[3];
+            m.memory.bytes_mut(p, 1068)?.fill(0);
+            m.memory.write(p, b"stratum32")?;
+            m.memory.write(p + 512, b"Stratum32 WebGL2")?;
+        }
+        (D3d, "GetAdapterDisplayMode") | (Device, "GetDisplayMode") | (D3d, "EnumAdapterModes") => {
+            words(m, *a.last().unwrap(), &[640, 480, 60, 22])?
+        }
+        (
+            D3d,
+            "CheckDeviceType"
+            | "CheckDeviceFormat"
+            | "CheckDepthStencilMatch"
+            | "CheckDeviceMultiSampleType",
+        ) => {
+            if a[1] != 0 || n == "CheckDeviceMultiSampleType" && a[5] != 0 {
+                return Ok(0x8876086a);
+            }
+        }
+        (_, "GetDeviceCaps") => caps(m, *a.last().unwrap())?,
+        (D3d, "CreateDevice") => {
+            reset(m, a[5])?;
+            m.dx.render.root = h;
+            m.dx.render.device = m.give(Device, a[6])?;
+            if let Some(window) = m.gui.window.as_mut() {
+                let hwnd = window.hwnd;
+                window.visible = true;
+                let now = (m.clock_us / 1000) as u32;
+                // Exclusive device activation also shows the focus window.
+                for (msg, wp, lp) in [
+                    (0x1c, 1, 0),
+                    (6, 1, 0),
+                    (7, 0, 0),
+                    (5, 0, m.dx.render.width | (m.dx.render.height << 16)),
+                ] {
+                    m.gui.post([hwnd, msg, wp, lp], now);
+                }
+            }
+        }
+        (Device, "Reset") => reset(m, a[1])?,
+        (Device, "GetAvailableTextureMem") => return Ok(64 << 20),
+        (Device, "TestCooperativeLevel") => {}
+        (Device, "ResourceManagerDiscardBytes") => {
+            // Managed images stay in guest memory. Evict only resident GPU copies.
+            for (&id, v) in &mut r.resources {
+                if v.pool == 1 && v.owner == 0 && !v.dirty {
+                    v.dirty = true;
+                    if r.enabled {
+                        r.commands.extend([5, id]);
+                    }
+                }
+            }
+        }
+        (Device, "GetDirect3D") | (_, "GetDevice") => {
+            let p = if n == "GetDevice" { r.device } else { r.root };
+            m.retain(p)?;
+            m.memory.write_u32(a[1], p)?;
+        }
+        (Device, "SetVertexShader") => r.fvf = a[1],
+        (Device, "SetStreamSource") => {
+            if a[1] != 0 {
+                return Ok(INVALID);
+            }
+            r.stream = (a[2], a[3]);
+        }
+        (Device, "SetIndices") => r.indices = (a[1], a[2]),
+        (
+            Device,
+            "DrawPrimitive" | "DrawPrimitiveUP" | "DrawIndexedPrimitive" | "DrawIndexedPrimitiveUP",
+        ) => return draw(m, n, a),
+        (Device, "GetVertexShader") => m.memory.write_u32(a[1], r.fvf)?,
+        (Device, "SetRenderState") => {
+            r.states.insert(a[1], a[2]);
+        }
+        (Device, "GetRenderState") => m
+            .memory
+            .write_u32(a[2], *r.states.get(&a[1]).unwrap_or(&0))?,
+        (Device, "SetTextureStageState") => {
+            r.stages.insert((a[1], a[2]), a[3]);
+        }
+        (Device, "GetTextureStageState") => m
+            .memory
+            .write_u32(a[3], *r.stages.get(&(a[1], a[2])).unwrap_or(&0))?,
+        (Device, "SetTexture") => {
+            let stage = a[1] as usize;
+            if stage < 2 {
+                r.textures[stage] = a[2];
+            } else if a[2] != 0 {
+                return Err(format!("unsupported texture stage {stage}"));
+            }
+        }
+        (Device, "SetTransform") => {
+            let mut mat = [0.; 16];
+            for (i, v) in mat.iter_mut().enumerate() {
+                *v = f32::from_bits(m.memory.read_u32(a[2] + i as u32 * 4)?);
+            }
+            r.matrices.insert(a[1], mat);
+        }
+        (Device, "GetTransform") => {
+            let mat = r.matrices.get(&a[1]).copied().unwrap_or_else(identity);
+            words(m, a[2], &mat.map(f32::to_bits))?;
+        }
+        (Device, "GetViewport") => {
+            let v = r.viewport;
+            words(m, a[1], &v)?;
+        }
+        (Device, "SetViewport") => {
+            for (i, v) in r.viewport.iter_mut().enumerate() {
+                *v = m.memory.read_u32(a[1] + i as u32 * 4)?;
+            }
+        }
+        (Device, "BeginScene" | "EndScene") => {
+            let begin = n == "BeginScene";
+            if r.scene == begin {
+                return Ok(INVALID);
+            }
+            r.scene = begin;
+        }
+        _ => return resources::invoke(m, kind, n, a),
+    }
+    Ok(0)
+}
+fn identity() -> [f32; 16] {
+    std::array::from_fn(|i| if i % 5 == 0 { 1. } else { 0. })
+}
+impl Render {
+    // Fixed-function texture coordinates are extended from (s,t) to (s,t,1).
+    // XYZRHW vertices already contain the final coordinates.
+    fn uv(&self, u: f32, v: f32, pre: bool) -> [f32; 2] {
+        if !pre && self.stages.get(&(0, 24)) == Some(&2) {
+            if let Some(t) = self.matrices.get(&16) {
+                return [u * t[0] + v * t[4] + t[8], u * t[1] + v * t[5] + t[9]];
+            }
+        }
+        [u, v]
+    }
+    // Combine adjacent quads with exactly the same GPU state. A clear, upload,
+    // present, slice boundary or other command terminates the current batch.
+    fn submit(&mut self, mut cmd: Vec<u32>) {
+        if cmd[1] != 5 || cmd[2] != 4 {
+            self.batch = None;
+            self.commands.extend(cmd);
+            return;
+        }
+        let out = &mut self.commands;
+        cmd[1] = 4;
+        let start = if let Some((start, end)) = self.batch.filter(|&(_, end)| end == out.len()) {
+            debug_assert_eq!(out.len(), end);
+            if out[start + 3..start + 41] == cmd[3..41] {
+                start
+            } else {
+                out.len()
+            }
+        } else {
+            out.len()
+        };
+        if start == out.len() {
+            out.extend(&cmd[..41]);
+            out[start + 2] = 0;
+        }
+        for v in [0, 1, 2, 2, 1, 3] {
+            out.extend(&cmd[41 + 9 * v..50 + 9 * v]);
+        }
+        out[start + 2] += 6;
+        self.batch = Some((start, out.len()));
+    }
+    fn transform(&self, mut v: [f32; 4]) -> [f32; 4] {
+        for state in [256, 2, 3] {
+            if let Some(mat) = self.matrices.get(&state) {
+                v = std::array::from_fn(|j| {
+                    v[0] * mat[j] + v[1] * mat[4 + j] + v[2] * mat[8 + j] + v[3] * mat[12 + j]
+                });
+            }
+        }
+        v
+    }
+}
+fn draw(m: &mut Machine, n: &str, a: &[u32]) -> Result<u32> {
+    let r = &m.dx.render;
+    let fvf = r.fvf;
+    let pre = match fvf & 14 {
+        2 => false,
+        4 => true,
+        _ => return Err(format!("unsupported FVF {fvf:#x}")),
+    };
+    let indexed = n.contains("Indexed");
+    let up = n.ends_with("UP");
+    let primitive = a[1];
+    let prim_count = if indexed {
+        if up {
+            a[4]
+        } else {
+            a[5]
+        }
+    } else if up {
+        a[2]
+    } else {
+        a[3]
+    };
+    if prim_count > 65536 {
+        return Ok(INVALID);
+    }
+    let count = match primitive {
+        4 => prim_count * 3,
+        5 | 6 => prim_count + 2,
+        1 => prim_count,
+        2 => prim_count * 2,
+        3 => prim_count + 1,
+        _ => return Err(format!("unsupported topology {primitive}")),
+    };
+    let (addr, stride) = if up {
+        (a[a.len() - 2], a[a.len() - 1])
+    } else {
+        (m.resource(r.stream.0)?.data, r.stream.1)
+    };
+    let tex = r.textures[0];
+    let tex1 = r.textures[1];
+    let (idx, idx_size, base) = if indexed {
+        if up {
+            (a[5], if a[6] == 101 { 2 } else { 4 }, 0)
+        } else {
+            let b = m.resource(r.indices.0)?;
+            let size = if b.fmt == 101 { 2 } else { 4 };
+            (b.data + a[4] * size, size, r.indices.1)
+        }
+    } else {
+        (0, 0, if up { 0 } else { a[2] })
+    };
+    let mut offset = if pre { 16 } else { 12 };
+    if fvf & 0x10 != 0 {
+        offset += 12
+    }
+    if fvf & 0x20 != 0 {
+        offset += 4
+    }
+    let color = offset;
+    if fvf & 0x40 != 0 {
+        offset += 4
+    }
+    if fvf & 0x80 != 0 {
+        offset += 4
+    }
+    let uv_count = (fvf >> 8) & 0xf;
+    let has_uv = uv_count >= 1;
+    let has_uv1 = uv_count >= 2;
+    if stride < offset + uv_count * 8 || stride > 4096 {
+        return Err(format!("invalid stride {stride} FVF {fvf:#x}"));
+    }
+    m.upload(tex)?;
+    m.upload(tex1)?;
+    let r = &m.dx.render;
+    let mut cmd = Vec::with_capacity(41 + count as usize * 9);
+    cmd.extend([7, primitive, count, tex]);
+    cmd.extend(&r.viewport);
+    // Wire format is decoded by web/src/directx.ts.
+    for k in [7, 14, 23, 27, 19, 20, 15, 24, 25, 60, 28, 34, 36, 37] {
+        cmd.push(*r.states.get(&k).unwrap_or(&0));
+    }
+    for k in [1, 2, 3, 4, 5, 6, 13, 14, 16, 17] {
+        cmd.push(*r.stages.get(&(0, k)).unwrap_or(&0));
+    }
+    cmd.push(tex1);
+    for k in [1, 2, 3, 4, 5, 6] {
+        cmd.push(*r.stages.get(&(1, k)).unwrap_or(&0));
+    }
+    let [vx, vy, vw, vh, _, _] = r.viewport;
+    for j in 0..count {
+        let index = base
+            .checked_add(match idx_size {
+                2 => m.memory.read_u16(idx + 2 * j)? as u32,
+                4 => m.memory.read_u32(idx + j * 4)?,
+                _ => j,
+            })
+            .ok_or("index overflow")?;
+        let v = addr
+            .checked_add(index.checked_mul(stride).ok_or("vertex overflow")?)
+            .ok_or("vertex overflow")?;
+        let src = m.memory.bytes(v, stride as usize)?;
+        let word = |o: u32| u32::from_le_bytes(src[o as usize..o as usize + 4].try_into().unwrap());
+        let f = |o| f32::from_bits(word(o));
+        let clip = if pre {
+            let w = if f(12) == 0. { 1. } else { 1. / f(12) };
+            [
+                ((f(0) + 0.5 - vx as f32) * 2. / vw as f32 - 1.) * w,
+                (1. - (f(4) + 0.5 - vy as f32) * 2. / vh as f32) * w,
+                f(8) * w,
+                w,
+            ]
+        } else {
+            r.transform([f(0), f(4), f(8), 1.])
+        };
+        cmd.extend(clip.map(f32::to_bits));
+        cmd.push(if fvf & 0x40 != 0 {
+            word(color)
+        } else {
+            0xffffffff
+        });
+        let uv0 = if has_uv {
+            r.uv(f(offset), f(offset + 4), pre)
+        } else {
+            [0., 0.]
+        };
+        let uv1 = if has_uv1 {
+            [f(offset + 8), f(offset + 12)]
+        } else {
+            uv0
+        };
+        cmd.extend(uv0.map(f32::to_bits));
+        cmd.extend(uv1.map(f32::to_bits));
+    }
+    let r = &mut m.dx.render;
+    if r.enabled {
+        r.submit(cmd);
+    }
+    if up {
+        r.stream = (0, 0)
+    }
+    Ok(0)
+}

@@ -1,0 +1,379 @@
+use stratum32_core::{Config, Machine, Output, State, Yield};
+use wasm_bindgen::prelude::*;
+
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen(module = "/src/font.js")]
+extern "C" {
+    fn rasterize(text: &str, height: u32, bold: bool) -> Vec<u8>;
+}
+
+#[wasm_bindgen]
+pub struct Emulator {
+    procs: Vec<Machine>,
+    active: usize,
+    fg: usize,
+    blocked_streak: usize,
+    slice_turns: u32,
+}
+
+#[wasm_bindgen]
+pub struct ConsoleEvent {
+    kind: String,
+    data: Vec<u8>,
+}
+
+#[wasm_bindgen]
+impl ConsoleEvent {
+    #[wasm_bindgen(getter)]
+    pub fn kind(&self) -> String {
+        self.kind.clone()
+    }
+
+    #[wasm_bindgen(getter)]
+    pub fn data(&self) -> Vec<u8> {
+        self.data.clone()
+    }
+}
+
+#[wasm_bindgen]
+impl Emulator {
+    #[wasm_bindgen(constructor)]
+    pub fn new(
+        pe: &[u8],
+        path: &str,
+        args: &str,
+        large_memory: Option<bool>,
+    ) -> Result<Emulator, String> {
+        let large = large_memory.unwrap_or_else(|| path.starts_with(r"C:\game\"));
+        let config = Config {
+            memory_size: if large {
+                128 << 20
+            } else {
+                stratum32_core::DEFAULT_MEMORY
+            },
+            path: path.into(),
+            args: args.into(),
+            ..Config::default()
+        };
+        let mut machine = Machine::load(pe, config)?;
+        machine.enable_gpu();
+        #[cfg(target_arch = "wasm32")]
+        machine.set_font_renderer(rasterize);
+        Ok(Self {
+            procs: vec![machine],
+            active: 0,
+            fg: 0,
+            blocked_streak: 0,
+            slice_turns: 0,
+        })
+    }
+
+    fn vfs_owner(&self) -> usize {
+        if self.procs[self.active].vfs.request().is_some() {
+            self.active
+        } else {
+            self.fg
+        }
+    }
+
+    pub fn mount(&mut self, path: &str, bytes: &[u8]) {
+        let idx = self.vfs_owner();
+        self.procs[idx].vfs.mount(path, bytes.to_vec());
+    }
+    pub fn defer(&mut self, path: &str) {
+        self.procs[self.fg].vfs.defer(path)
+    }
+    pub fn requested(&self) -> Option<String> {
+        self.procs[self.active]
+            .vfs
+            .request()
+            .or_else(|| self.procs[self.fg].vfs.request())
+            .map(str::to_string)
+    }
+    pub fn changed(&mut self) -> Option<String> {
+        self.procs[self.fg].vfs.take_change()
+    }
+    pub fn file(&self, path: &str) -> Option<Vec<u8>> {
+        self.procs[self.fg].vfs.get(path).map(<[u8]>::to_vec)
+    }
+    pub fn take_gpu(&mut self) -> Vec<u32> {
+        self.procs[self.fg].take_gpu()
+    }
+    /// Borrow GPU command words only until the next WASM call: [ptr, len].
+    pub fn take_gpu_view(&mut self) -> Vec<u32> {
+        let words = self.procs[self.fg].take_gpu_slice();
+        if words.is_empty() {
+            return vec![];
+        }
+        vec![words.as_ptr() as u32, words.len() as u32]
+    }
+    pub fn take_audio(&mut self) -> Vec<u32> {
+        self.procs[self.fg].take_audio()
+    }
+    pub fn frame_count(&self) -> f64 {
+        self.procs[self.fg].frame_count() as f64
+    }
+    pub fn key(&mut self, vk: u32, scan: u8, down: bool) {
+        self.procs[self.fg].set_key(vk, scan, down)
+    }
+    pub fn modal(&self) -> bool {
+        self.procs[self.fg].dialog_open()
+    }
+
+    pub fn set_trace(&mut self, enabled: bool) {
+        for p in &mut self.procs {
+            p.trace = enabled;
+        }
+    }
+
+    pub fn set_resolution(&mut self, width: i32, height: i32) {
+        for p in &mut self.procs {
+            p.set_resolution(width, height);
+        }
+    }
+
+    pub fn step(&mut self) -> Result<(), String> {
+        self.procs[self.active].step()?;
+        self.handle_post_step()
+    }
+
+    fn next_live(&self, cur: usize) -> Option<usize> {
+        (1..=self.procs.len())
+            .map(|off| (cur + off) % self.procs.len())
+            .find(|&i| !matches!(self.procs[i].state(), State::Exited(_)))
+    }
+
+    fn handle_post_step(&mut self) -> Result<(), String> {
+        if let Some(spawn_path) = self.procs[self.active]
+            .pending_spawn_path()
+            .map(str::to_owned)
+        {
+            if self.procs[self.active].vfs.request_if_deferred(&spawn_path) {
+                return Ok(());
+            }
+            if let Some(mut child) = self.procs[self.active].spawn_pending()? {
+                child.enable_gpu();
+                #[cfg(target_arch = "wasm32")]
+                child.set_font_renderer(rasterize);
+                self.procs.push(child);
+                self.fg = self.procs.len() - 1;
+                self.active = self.fg;
+                self.blocked_streak = 0;
+                self.slice_turns = 0;
+                return Ok(());
+            }
+        }
+        let live_count = self
+            .procs
+            .iter()
+            .filter(|p| !matches!(p.state(), State::Exited(_)))
+            .count();
+        match self.procs[self.active].state() {
+            State::Running => {
+                self.blocked_streak = 0;
+                self.slice_turns += 1;
+                if live_count > 1 && self.slice_turns >= 2 {
+                    self.slice_turns = 0;
+                    if let Some(n) = self.next_live(self.active) {
+                        self.active = n;
+                    }
+                }
+            }
+            State::Yield(Yield::Sleep(_)) => {
+                self.blocked_streak = 0;
+                self.slice_turns = 0;
+                if live_count > 1 {
+                    if let Some(n) = self.next_live(self.active) {
+                        self.active = n;
+                    }
+                }
+            }
+            State::Yield(Yield::Wait) => {
+                self.slice_turns = 0;
+                if live_count > 1 {
+                    self.blocked_streak += 1;
+                    if self.blocked_streak >= live_count * 4 {
+                        return Err("all processes waiting".into());
+                    }
+                    if let Some(n) = self.next_live(self.active) {
+                        if n != self.active {
+                            self.active = n;
+                        }
+                    }
+                }
+            }
+            State::Yield(_) => {
+                self.blocked_streak = 0;
+                self.slice_turns = 0;
+                if live_count > 1 && self.active != self.fg {
+                    if let Some(n) = self.next_live(self.active) {
+                        self.active = n;
+                    }
+                }
+            }
+            State::CallbackReturned(_) => return Err("unexpected host callback".into()),
+            State::Exited(code) => {
+                self.procs[self.active].mark_exited_ipc(code);
+                self.blocked_streak = 0;
+                self.slice_turns = 0;
+                if self.active != self.fg {
+                    if let Some(n) = self.next_live(self.active) {
+                        self.active = n;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn run_slice(&mut self, budget: u32) -> Result<(), String> {
+        let turns = self.procs.len().max(1);
+        for _ in 0..turns {
+            let live_count = self
+                .procs
+                .iter()
+                .filter(|p| !matches!(p.state(), State::Exited(_)))
+                .count();
+            let before = self.active;
+            match self.procs[self.active].run_slice(budget) {
+                Ok(_) => {
+                    self.handle_post_step()?;
+                    if self.active == before || self.procs.len() == 1 || self.requested().is_some()
+                    {
+                        break;
+                    }
+                }
+                Err(e) if e.contains("deadlock") && live_count > 1 => {
+                    self.blocked_streak += 1;
+                    if self.blocked_streak >= live_count * 2 {
+                        return Err(e);
+                    }
+                    if let Some(n) = self.next_live(self.active) {
+                        self.active = n;
+                    } else {
+                        return Err(e);
+                    }
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+
+    #[wasm_bindgen(getter)]
+    pub fn exit_code(&self) -> Option<u32> {
+        match self.procs[self.fg].state() {
+            State::Exited(code) => Some(code),
+            _ => None,
+        }
+    }
+
+    #[wasm_bindgen(getter)]
+    pub fn sleep_ms(&self) -> Option<u32> {
+        match self.procs[self.fg].state() {
+            State::Yield(Yield::Sleep(ms)) => Some(ms),
+            _ => None,
+        }
+    }
+
+    #[wasm_bindgen(getter)]
+    pub fn window_title(&self) -> Option<String> {
+        self.procs[self.fg].window_title().map(str::to_owned)
+    }
+
+    #[wasm_bindgen(getter)]
+    pub fn waiting(&self) -> bool {
+        self.procs[self.fg].state() == State::Yield(Yield::Message)
+    }
+
+    #[wasm_bindgen(getter)]
+    pub fn polling(&self) -> bool {
+        self.procs[self.fg].state() == State::Yield(Yield::Poll)
+    }
+
+    #[wasm_bindgen(getter)]
+    pub fn has_timers(&self) -> bool {
+        self.procs[self.fg].has_timers() || self.procs[self.fg].caret_active()
+    }
+
+    #[wasm_bindgen(getter)]
+    pub fn is_multiprocess(&self) -> bool {
+        self.procs.len() > 1
+    }
+
+    pub fn advance_time(&mut self, ms: u32) {
+        for p in &mut self.procs {
+            if !matches!(p.state(), State::Exited(_)) {
+                p.advance_time(ms);
+            }
+        }
+    }
+
+    pub fn advance_audio(&mut self, ms: u32) {
+        self.procs[self.fg].advance_audio(ms);
+    }
+
+    pub fn set_window_active(&mut self, active: bool) {
+        self.procs[self.fg].set_window_active(active);
+    }
+
+    pub fn post_input(&mut self, id: u32, wp: u32, lp: u32) -> Result<bool, String> {
+        if (0x200..=0x202).contains(&id) {
+            self.procs[self.fg].post_pointer(id, wp, lp as i16 as i32, lp as i32 >> 16)
+        } else {
+            Ok(self.procs[self.fg].post_input(id, wp, lp))
+        }
+    }
+
+    /// Borrow the RGBA bytes only until the next WASM call. Metadata is
+    /// [pointer, width, height, dirtyX, dirtyY, dirtyWidth, dirtyHeight].
+    pub fn take_frame(&mut self) -> Vec<u32> {
+        let Some([x, y, w, h]) = self.procs[self.fg].take_dirty_rect() else {
+            return vec![];
+        };
+        let Some((width, height, data)) = self.procs[self.fg].framebuffer() else {
+            return vec![];
+        };
+        vec![data.as_ptr() as u32, width, height, x, y, w, h]
+    }
+
+    #[wasm_bindgen(getter)]
+    pub fn steps(&self) -> f64 {
+        self.procs[self.fg].steps as f64
+    }
+
+    #[wasm_bindgen(getter)]
+    pub fn memory_size(&self) -> u32 {
+        self.procs[self.fg].memory.size()
+    }
+
+    pub fn registers(&self) -> Vec<u32> {
+        self.procs[self.fg].cpu.snapshot().to_vec()
+    }
+
+    pub fn drain_output(&mut self) -> Vec<ConsoleEvent> {
+        let multi = self.procs.len() > 1;
+        let mut out = Vec::new();
+        for (i, p) in self.procs.iter_mut().enumerate() {
+            for event in p.drain_output() {
+                let (kind, data) = match event {
+                    Output::Trace(line) => {
+                        let line = if multi {
+                            format!("[p{i}] {line}")
+                        } else {
+                            line
+                        };
+                        ("api", line.into_bytes())
+                    }
+                    Output::Stdout(bytes) => ("stdout", bytes),
+                    Output::Stderr(bytes) => ("stderr", bytes),
+                };
+                out.push(ConsoleEvent {
+                    kind: kind.into(),
+                    data,
+                });
+            }
+        }
+        out
+    }
+}

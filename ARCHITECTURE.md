@@ -1,0 +1,94 @@
+# Stratum32 架构
+
+## 运行路径
+
+```text
+CLI ──────────┐
+              ├─ Machine::load ── PE32 映射 → 重定位 → IAT → 页保护 → 进程环境
+Vite → WASM ──┘       │
+                      └─ Machine::run_slice → step
+                             ├─ 普通 EIP → CpuBackend::step → Interpreter
+                             ├─ thunk     → bridge::dispatch → hle → 内存 / VFS / Output
+                             └─ 返回哨兵 → 恢复回调上下文 / 下一条 TLS 回调 / 入口 / 退出
+```
+
+[Machine](crates/stratum32-core/src/lib.rs) 持有进程的所有可变状态。宿主负责选择文件、等待和呈现输出。模拟程序通过虚拟地址访问内存，核心库不调用宿主 Win32、Wine、文件系统或网络。
+
+[加载器](crates/stratum32-core/src/pe.rs) 校验 MZ、PE 签名、i386、PE32 可选头及目录范围。先按 RVA 将头和各节复制到初始为零的内存，按实际基址差处理 HIGHLOW，跳过 ABSOLUTE 填充。Import Directory 优先读 OriginalFirstThunk，缺失时读 FirstThunk。按名称或 #序号绑定后写回 IAT，最后按节设置 R/W/X。TLS 回调数组包含重定位后的 VA，入口前按顺序调用 callback(base, DLL_PROCESS_ATTACH, NULL)。
+
+## 内存布局
+
+以默认 64 MiB 和仓库中的 hello.exe 为例。区间右端不包含在内。未映射页禁止访问，页大小为 4 KiB。
+
+```text
+00000000 ─ 00010000    空指针保护区
+00010000 ─ 00011000    TEB，FS 基址
+00011000 ─ 00012000    PEB
+00012000 ─ 00014000    Ldr、进程参数、映像路径
+00014000 ─ 00020000    命令行 A / W，W 从 00018000 开始
+00020000 ─ 00030000    InLoadOrderModuleList 结点和模块名
+          …
+00400000 ─ 00404000    ImageBase，入口 00401000，含 .text / .rdata / .reloc
+00410000 ─ 02188000    ProcessHeap，首个可分配地址 00411000
+02188000 ─ 03EFF000    VirtualAlloc 区域，按页保留和提交
+03EFF000 ─ 03F00000    栈保护页
+03F00000 ─ 04000000    1 MiB 用户栈，ESP 向低地址增长
+                       ── 以下为合成地址，不占用线性内存 ──
+70000000 …             HLE DLL 模块句柄
+7EFFFFF4 / F8 / FC    工作线程返回 / TLS 返回 / 主入口返回
+7F000000 …             IAT thunk，每项相隔 4 字节
+7FFFFFF0               call_guest 回调返回哨兵
+```
+
+Config.memory_size、Config.image_base 可覆盖默认值。映像必须位于进程结构之后。堆起点为映像末尾向上对齐 64 KiB，堆与虚拟分配区的分界在堆起点和栈保护页之间的中点，向上按页对齐。栈固定在内存末端。
+
+[进程初始化](crates/stratum32-core/src/runtime.rs) 设置 FS:[0] 为 SEH 链尾 0xFFFFFFFF，FS:[0x18] 指向 TEB，FS:[0x30] 指向 PEB，FS:[0x34] 存放 LastError。PEB+0x08 为映像基址，+0x0C 指向 Ldr（+0x0C 是双向循环链表头），+0x10 指向进程参数（+0x40 是命令行 UNICODE_STRING），+0x18 为进程堆。
+
+## 执行和调试
+
+[CpuBackend](crates/stratum32-core/src/cpu/mod.rs) 接收 Cpu 和 Memory。默认后端为 [BlockInterpreter](crates/stratum32-core/src/cpu/block.rs)：按基本块将 `iced-x86` 解码结果降维为紧凑微指令（支持常用整数、x87 热点指令、冷门指令回退槽与 `FallbackTerm`），通过 `Memory::code_gen` 代际计数替代每指令字节比对，并在块内直连跳转目标、使用局部 `LazyFlags` 延迟计算算术标志位、对前向无重叠 `rep movs*` / `rep stos*` 做整块快路径拷贝；内存 1/2/4 字节读写在单页内走内联快路径，移位改为 O(1) 位运算。单步、断点与 `--trace-from` 仍走精确单指令路径。同时保留 `CachedInterpreter` 与 `Interpreter` 便于对照验证。通过 `Machine::set_backend` 替换后端。未来的 JIT 或 WebAssembly 动态编译后端需要保留单步模式、访存检查和 thunk 边界。
+
+`run_slice(budget)` 在预算耗尽、让出执行权、回调结束、退出或错误时返回，并在入口处轮询音频通知。默认每步推进虚拟时钟 1 微秒（启用 Direct3D 帧后按每 256 步推进 1 微秒以配合 `Present` 节奏）；音频流游标可通过 `advance_audio(ms)` 独立按墙钟推进，保证帧率低于 60 FPS 时 BGM 仍维持 1× 音高和速度。Sleep 额外计入请求的时长，消息泵空闲时由宿主通过 `advance_time` 计入经过的时间。`drain_output` 取走按产生顺序排队的 stdout、stderr 和 API Trace。WriteFile 的输出先于该调用的返回值日志。
+
+## 新增 Win32 DLL 或 API
+
+1. 在 [hle](crates/stratum32-core/src/hle/mod.rs) 下建立 DLL 模块，例如 user32.rs。在 signature 中按小写 DLL 名和区分大小写的函数名匹配，返回 Abi 和 32 位参数槽数量。序号导入以 #数字 标识，仅注册已经确认的映射。
+2. 在 invoke 中路由到实现。参数从 args[0] 开始。用 Memory 读取指针和字符串，A 入口按 CP932（`encoding_rs`）编解码，W 入口采用 UTF-16LE。用句柄表管理宿主状态，按 API 约定返回值并维护当前线程 TEB (`FS:[0x34]`) 的 LastError。未实现的调用返回错误，保留 DLL!函数名。
+3. [桥接层](crates/stratum32-core/src/bridge.rs) 从 [ESP] 取返回地址，从 [ESP+4] 起取参数。成功时写 EAX、恢复 EIP。stdcall 移除返回地址和参数，cdecl 只移除返回地址。直接导入和 GetProcAddress 共用绑定表。静态未知导入在首次调用时报错，动态查找未知函数时报错。
+4. 在 [桥接测试](crates/stratum32-core/src/bridge/tests.rs) 中通过实际栈调用，验证返回值、ESP、内存副作用、错误路径及 Trace。kernel32.dll 和 msvcrt.dll!puts 分别展示了两种 ABI。
+
+## GUI 回调和调度
+
+`Machine::call_guest(addr, args, abi)` 检查可执行地址、栈空间和嵌套深度，保存 CPU 快照，在客体栈上放置返回哨兵和参数，再由原来的解释器循环执行。最多嵌套 64 层。到达哨兵时取 EAX，检查 stdcall 或 cdecl 预期的 ESP，恢复 CPU。独立调用返回 `CallbackReturned(value)`。HLE 的 `Action::Callback` 还携带原调用及完成函数，例如 CreateWindowEx 同步发送 WM_CREATE，DispatchMessage 调用 WndProc，DefWindowProc 处理 WM_CLOSE 时可再次回调 WM_DESTROY。只有原 API 完成时才平栈并打印一次 Trace。
+
+[消息队列](crates/stratum32-core/src/gui.rs) 合并连续鼠标移动、重复重绘和同一定时器的通知。[协作式调度器](crates/stratum32-core/src/thread.rs) 支持 `CreateThread` 创建的工作线程：每个线程分配独立 256 KiB 栈、TEB（共享 PEB，独立 `FS:[0]` SEH 链、`FS:[0x18]`、`FS:[0x24]` tid 与 `FS:[0x34]` LastError）及独立消息队列，每 4096 步轮转抢占；仅有活跃线程位于 `Machine::{cpu, frames}` 上，并由 `dirty` / `has_waiters` / `next_deadline_us` 标记避免空转扫描。[浏览器](web/src/main.ts) 用 requestAnimationFrame 分片执行（普通 GUI 每批 512 步、最多 16 批、6 ms 预算；游戏模式每批 16384 步、最多 128 批、13 ms 预算并在 `Present` 后按 60 Hz 限帧）。
+
+| 返回状态 | 如何恢复 |
+| --- | --- |
+| Yield::Message | GetMessage 无匹配消息或 MessageBox 等待选择。EIP 保留在 thunk，栈和步数不变。输入、定时器或光标刷新后重试（存在待加载延迟文件时不切换到工作线程） |
+| Yield::Poll | 空 PeekMessage 或 `IDirect3DDevice8::Present` 后交还宿主，下一帧继续执行 |
+| Yield::Sleep(ms) | Sleep 已完成平栈，CLI 等待或浏览器到达唤醒时间后继续 |
+| Yield::Wait | 线程阻塞在 `WaitForSingleObject` / `MsgWaitForMultipleObjects`，由事件置位、线程退出、消息投递或超时唤醒 |
+
+## Classic 软件绘制
+
+[user32](crates/stratum32-core/src/hle/user32.rs) 支持主顶层窗口（`gui.window` + `graphics.front`）及多个次级顶层窗口（`gui.secondary` + `gui.z_order` + `graphics.surfaces`），共享 `Get/SetWindowLongA/W`、坐标转换、捕获与消息投递，同时保持单窗口示例像素完全不变。窗口矩形采用桌面坐标，扣除外框、19px 标题栏、可选 20px 菜单栏及 `WS_EX_CLIENTEDGE` 后得到客户区。`GetClientRect`、客户 DC、`WM_PAINT` 及子控件位置都使用从零开始的客户坐标。
+
+- [GDI](crates/stratum32-core/src/gdi/) 保存主客户表面、`surfaces` 次级窗口表面、兼容 DC 和位图。DIB 可以直接引用客体内存。系统色和画刷使用 COLORREF，写入显示表面时转为 RGBA。
+- [Classic](crates/stratum32-core/src/classic/) 在合成帧时先通过 `cache_missing_glyphs` 经由 `set_font_renderer`（浏览器端为 [font.js](crates/stratum32-wasm/src/font.js)）缓存非内置字形，再按桌面、主窗口、Z 序次级窗口、展开的 `ComboBox` 下拉列表与对话框顺序合成。控件覆盖 BUTTON、STATIC、单行 EDIT、SCROLLBAR、LISTBOX、COMBOBOX、`msctls_progress32` 与 `msctls_trackbar32`。
+- [输入](crates/stratum32-core/src/classic/input.rs) 通过 `post_pointer` 先按逆 Z 序命中测试可见次级窗口（标题栏拖动、关闭按钮、下拉列表与子控件），再落回主窗口。菜单与按钮产生 `WM_COMMAND`，列表与组合框产生 `LBN_SELCHANGE`/`CBN_SELCHANGE`，滚动条产生 `WM_HSCROLL` 或 `WM_VSCROLL`。`MessageBox` 打开时阻断底层所有顶层窗口点击。
+- [WASM](crates/stratum32-wasm/src/lib.rs) 的 `take_frame` 导出像素指针、尺寸和脏区。纯客户绘制时把脏区平移到桌面，窗口或控件状态变化时合成整帧。[Canvas](web/src/display.ts) 每次重新创建 WASM 内存视图，在下一次 WASM 调用前用 `putImageData` 提交。CLI 直接读取相同的帧缓冲。
+
+## DirectX 7/8、流式音频与 SEH
+
+- **COM vtable ABI**（[dx/mod.rs](crates/stratum32-core/src/dx/mod.rs)、[dx/abi.rs](crates/stratum32-core/src/dx/abi.rs)）：在客户堆分配接口对象，首 DWORD 指向只读 vtable，槽位填入可复用 thunk。支持 `IDirectDraw7`/`IDirectDrawSurface7`/`IDirectDrawPalette`/`IDirectDrawClipper`、`IDirect3D8`/`IDirect3DDevice8`/纹理/表面/顶点与索引缓冲、`IDirectInput8A`/`IDirectInputDevice8A`（键盘与手柄空枚举）、`IDirectSound8`/`IDirectSoundBuffer8`/`IDirectSoundNotify`，共享引用计数并严格按 `接口::方法名` 报错。
+- **DirectDraw 7 → 软件帧缓冲**（[dx/ddraw.rs](crates/stratum32-core/src/dx/ddraw.rs)）：支持 8/16/24/32 bpp 表面、`DDSCAPS_COMPLEX | DDSCAPS_FLIP` 后备缓冲、`Blt`/`BltFast`（填充、色键透明与缩放）、`Flip` 与 `GetDC`/`ReleaseDC` 互通，直接输出到 `graphics.front`。
+- **Direct3D 8 → WebGL2**（[dx/d3d.rs](crates/stratum32-core/src/dx/d3d.rs)、[dx/resources.rs](crates/stratum32-core/src/dx/resources.rs)、[web/src/directx.ts](web/src/directx.ts)）：支持 DXT1/DXT3/DXT5 软解压、双纹理阶段（`op=7` 41 字 header + 9 字/顶点含 `uv1`）、离屏 RenderTarget FBO（`op=8`）、矩阵/UV 变换（保留 `D3DFVF_XYZRHW`）、6 字段 `D3DVIEWPORT8`（`gl.depthRange(minZ, maxZ)`）与相邻 quad 批处理。
+- **DirectSound + MMIO 流式 BGM**（[dx/sound.rs](crates/stratum32-core/src/dx/sound.rs)、[hle/winmm.rs](crates/stratum32-core/src/hle/winmm.rs)、[web/src/game.ts](web/src/game.ts)）：`winmm.dll` 从 VFS 直接提供 128 KiB 客体 `MMIO_ALLOCBUF` 窗口并支持按需延迟读取，同时提供 MIDI/手柄/波形设备安全空回退；`IDirectSoundNotify` 按 `audio_us` 真实音频游标触发播放偏移事件及 `DSBPN_OFFSETSTOP`，唤醒工作线程续填缓冲。`Unlock` 在播放中的流式缓冲上发送增量 PCM 补丁（`op=2`），`SetVolume`/`SetPan` 实时更新增益与声像。浏览器端对一次性音效使用 `AudioBufferSourceNode`，对流式 BGM 使用内联 `AudioWorkletNode`（6 秒立体声环形缓冲 + 线性插值重采样）。
+- **SEH 与硬件异常**（[bridge/seh.rs](crates/stratum32-core/src/bridge/seh.rs)）：支持按当前线程 `FS:[0]` 异常链派发 `RaiseException` 以及 `#DE`（除零/商溢出）和访问违例（AV）硬件异常（无处理器时保持显式报错），并应用客体修改后的 `CONTEXT`。
+- **延迟 VFS 与存档**（[vfs.rs](crates/stratum32-core/src/vfs.rs)、[web/src/game.ts](web/src/game.ts)）：用户选择的本地目录只登记路径不预读全部数据；`CreateFileA/W`、`mmioOpenA` 或 `CreateProcessA/W` 命中未加载文件时暂停当前切片并向宿主请求字节，加载完成后继续执行。运行时修改的小型配置文件（`.cfg`/`.ini`/`.sav`/`.save`/`.dat`，≤ 256 KiB）按目录名通过 `localStorage` 持久化。
+- **多进程派生与共享 IPC**（[lib.rs](crates/stratum32-core/src/lib.rs)、[stratum32-wasm](crates/stratum32-wasm/src/lib.rs)）：`CreateProcessA/W` 设置 `pending_spawn` 后立即中断 `run_slice`，由宿主（CLI 或 WASM）加载子 EXE 并调用 `spawn_pending()` 创建共享 `Ipc` 与 VFS 的子进程；`WaitForSingleObject` 等待子进程句柄时交还宿主调度。
+
+## 后续扩展
+
+D3D9、可编程着色器、真正硬件 MIDI 合成、OpenGL/DirectShow/Winsock 与更高吞吐的 CPU 后端（如热点基本块动态编译为 WASM）。

@@ -1,0 +1,137 @@
+# Stratum32
+
+用 Rust 编写的浏览器端 Win32 用户态模拟器。原生 CLI 和 WebAssembly 共用 PE32 加载器、x86 解释器、多进程协作调度器及 Win32 HLE。客户程序只在模拟内存中执行，运行时无需 Windows 内核、Linux 或 Wine。
+
+仓库内置两个由 C 源码交叉编译的 PE32 示例程序，在浏览器与 CLI 中执行同一份机器码。架构设计参见 [ARCHITECTURE.md](ARCHITECTURE.md)。
+
+| 示例 | 源码 | 说明 |
+| --- | --- | --- |
+| [Controls Showcase](web/public/controls.exe) | [controls.c](fixtures/controls.c) | 默认启动。覆盖编辑框、密码框、复选/单选按钮、滚动条、菜单、A/W `MessageBox` 与窗口最小化/最大化/还原 |
+| [Hello](web/public/hello.exe) | [hello.c](fixtures/hello.c) | 最小控制台程序，验证 `GetStdHandle`、`WriteFile` 与 `ExitProcess(0)` |
+
+## 目录结构
+
+```text
+Stratum32/
+├── Cargo.toml                  # Rust 工作空间配置
+├── ARCHITECTURE.md             # 架构、内存布局与子系统说明
+├── LICENSE                     # MIT 许可证
+├── crates/
+│   ├── stratum32-core/         # 核心库：PE32、CPU/BlockInterpreter、进程/线程/IPC、VFS、GDI/Classic、DirectX 7/8、Win32 HLE
+│   ├── stratum32-cli/          # 原生命令行运行器、导入表扫描器与 --gui-test 回归入口
+│   └── stratum32-wasm/         # WebAssembly 绑定（多进程调度、帧缓冲、音频与字体回退桥接）
+├── fixtures/                   # 示例与测试程序 C 源码及构建脚本（controls.c、hello.c、readfile.c、build.ps1）
+└── web/                        # Vite + TypeScript 前端
+    ├── public/                 # 静态资源与内置示例（controls.exe、hello.exe、mark.svg）
+    ├── scripts/                # WASM 构建与 Playwright 冒烟/可选回归脚本
+    └── src/                    # 界面、只读 C:\ 文件管理器、Canvas/WebGL2 显示与 Web Audio 流式混音
+```
+
+## 原生运行
+
+在仓库根目录执行（已验证 Rust 1.91.1）：
+
+```sh
+cargo test --locked --workspace
+cargo run -- web/public/hello.exe
+cargo run -- --trace --regs web/public/hello.exe
+cargo run -- --gui-test --regs web/public/controls.exe
+```
+
+`hello.exe` 输出 `Hello from Stratum32!`（CRLF），执行 25 步后以 `ExitProcess(0)` 退出（最终 `EIP=00401038`）。API Trace 与寄存器写入 stderr，CLI 将客户退出码传回宿主。
+
+挂载外部资源或运行本地程序目录：
+
+```sh
+cargo run -- --trace --regs --limit 2000000 --mount "C:\game\data.bin=./data.bin" app.exe arg1
+cargo run --release -- --game-dir --limit 50000000 --dump-frame out.ppm /path/to/app.exe
+```
+
+常用参数：
+
+- `--mount guest=local`：可重复指定，仅将指定文件读入内存 VFS，运行时改写不落盘。
+- `--game-dir`：将目标程序所在目录按需延迟挂载到 `C:\game\` 并使用 128 MiB 客户内存（支持多进程子程序启动与共享 IPC）。
+- `--imports [--json]`：静态扫描 PE32 导入表与 HLE 覆盖率。
+- `--dump-frame PATH.ppm`：导出当前帧缓冲为 PPM 图像。
+- `--gui-test`：针对内置 GUI 示例注入空格、点击与 `WM_CLOSE` 并校验像素变化与退出。
+- `--break HEX` / `--trace-from N` / `--trace-all` / `--profile` / `--frames N` / `--close-at N` / `--key frame:vk:scan:duration`。
+
+## 在浏览器中运行
+
+已验证 Node.js 24、npm 11 和 wasm-pack 0.15.2。新环境准备工具链：
+
+```sh
+rustup target add wasm32-unknown-unknown
+cargo install wasm-pack --locked
+cargo check --workspace --target wasm32-unknown-unknown
+```
+
+启动开发服务：
+
+```sh
+cd web
+npm ci
+npm run dev
+```
+
+打开 Vite 输出的本地地址即可运行 Controls Showcase（追加 `?demo=hello` 可停在控制台示例入口）。
+
+- **Open files** / 拖入文件：加载单个 `.exe` 及附加资源到 `C:\` 根目录。
+- **Open folder** / 拖入目录：按需延迟只读挂载整个目录到 `C:\`。根目录仅含一个 `.exe` 时自动运行；含多个 `.exe` 时打开只读文件管理器供选择。
+- **Files**：打开只读 `C:\` 文件管理器，支持目录浏览、文本/图片/音频/十六进制预览及直接运行其中任意 `.exe`。
+- **分辨率切换器**：工具栏提供 `Auto` / `640×480` / `800×600` / `1024×768` / `1280×720` 虚拟桌面分辨率选择，默认使用经典 Windows 2000 `#3A6EA5` 桌面背景。
+- **控制与调试**：**Run** (`F5`)、**Pause** (`F6`)、**Step** (`F10`)、**Reset** (`Shift+F5`)、**API Trace** 开关、**HEX/DEC** 寄存器进制切换、全屏切换。挂载目录时自动关闭 `API Trace` 以提高吞吐，并将不超过 256 KiB 的 `.cfg`/`.ini`/`.sav`/`.save`/`.dat` 运行时修改按目录名存入 `localStorage`。
+
+`npm run dev` 和 `npm run build` 都会先运行 `npm run wasm`，将绑定与 WASM 输出到 git 忽略的 `web/src/pkg/`。`web/scripts/wasm.mjs` 会优先使用项目内 `.tools/bin` 与 `.tools/node_modules/wasm-pack/binary`，再回退到 `PATH`。
+
+## 构建与测试
+
+```sh
+# Rust 检查与测试
+cargo fmt --all -- --check
+cargo test --locked --workspace
+cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo check --locked --workspace --target wasm32-unknown-unknown
+
+# Web 构建与 Playwright 冒烟测试（使用 Edge 时设置 BROWSER_CHANNEL=msedge）
+cd web
+npm run build
+npm test
+npm run preview
+```
+
+静态部署产物位于 `web/dist/`，需通过 HTTP 提供并保证 `.wasm` 使用 `application/wasm` MIME 类型。
+
+## 重建内置示例
+
+运行已有示例无需交叉编译器。如需重建，安装 LLVM-MinGW 后在仓库根目录执行：
+
+```sh
+pwsh -File fixtures/build.ps1
+```
+
+仅重建 `hello.exe`：
+
+```sh
+i686-w64-mingw32-clang -Os -mno-sse -nostdlib -fno-stack-protector fixtures/hello.c -o web/public/hello.exe -Wl,-e,_start,--subsystem,console,--no-insert-timestamp,-s -lkernel32
+```
+
+`-mno-sse` 用于避免生成未覆盖的 SIMD 序列；部分单元测试依赖 `hello.exe` 的既有节布局验证重定位、TLS 与异常路径，切换链接器版本后需复核测试。文件 I/O 测试程序 [readfile.c](fixtures/readfile.c) 可配合 `--mount Data.txt=fixtures/hello.c` 运行。
+
+## 兼容性范围
+
+| 模块 | 当前范围 |
+| --- | --- |
+| PE32 | i386、页对齐节、HIGHLOW 重定位、名称与序号 IAT、导出表与前向转发、`.rsrc` 资源目录（`RT_BITMAP`、`RT_MENU`、`RT_STRING`、`RT_DIALOG` 含 `DLGTEMPLATEEX`、`RT_ACCELERATOR`）及进程附加 TLS 回调 |
+| CPU | 整数运算、位/移位、控制流、串指令、平坦模式段寄存器、x87 浮点、MMX1、`CPUID`/`RDTSC` 与常用 SSE/SSE2（默认 `BlockInterpreter` 基本块微指令后端） |
+| 进程与调度 | 协作式多线程（独立 256 KiB 栈/TEB/消息队列）、多进程派生（`CreateProcessA/W` + 共享 IPC）、`FS:[0]` SEH 异常链与 `#DE`/AV 硬件异常派发、确定性虚拟时钟与独立音频时钟 |
+| [kernel32 / win2k](crates/stratum32-core/src/hle/win2k.rs) | 模块加载与释放、内存、同步文件 I/O、内存映射、INI 读写、通配搜索、延迟 VFS、事件/线程/互斥量/`WaitFor*`、`Interlocked*`、环境与错误码 |
+| [user32 / win2k_user / controls](crates/stratum32-core/src/hle/user32.rs) | 多顶层窗口与 Z 序、模态/非模态与 `WS_CHILD` 透明对话框（含 `DWL_DLGPROC`）、子控件子类化与更新矩形（`InvalidateRect`/`GetUpdateRect`/`ValidateRect`/`BeginPaint`/`UpdateWindow`）、`WM_ACTIVATEAPP`/`WM_ACTIVATE`/`WM_DRAWITEM`、菜单、定时器、剪贴板、常见标准与通用控件 |
+| [gdi32](crates/stratum32-core/src/hle/gdi32.rs) | 软件 DC（主窗口与次级表面）、画笔/画刷/调色板、文本（含宿主 Canvas 字体回退）、矩形/椭圆/线条、兼容位图、1–32 位 DIB、`BitBlt`/`StretchBlt`/`PatBlt` 常用光栅操作 |
+| [comctl32 / comdlg32 / shell32 / ole32 / oleaut32 / version / shlwapi / imm32](crates/stratum32-core/src/hle/mod.rs) | 常用通用控件初始化、文件/颜色对话框、Shell 辅助函数、最小 COM/OLE、版本查询、字符串/路径工具与 IME 兼容存根 |
+| [msvcrt](crates/stratum32-core/src/hle/msvcrt.rs) | Win2000 常用 `cdecl` CRT 子集：堆分配、`mem*`/`str*`/`wcs*`/`is*`/`to*`、变参 `printf`/`scanf`、stdio `FILE*`、数学、`rand`/`srand`、启动与退出回调 |
+| [winmm / advapi32 / wsock](crates/stratum32-core/src/hle/winmm.rs) | `timeGetTime`、`mmio*`（128 KiB 客体缓冲 + 延迟加载）、空多媒体设备安全回退、进程私有注册表及离线网络存根 |
+| DirectX 7/8 ([dx](crates/stratum32-core/src/dx/mod.rs)) | `ddraw.dll`（DirectDraw 7 主/后备表面、调色板、裁剪器、脏矩形局部刷新、RGB565 快路径、`Blt`/`BltFast`、`Flip`、`GetDC`/`ReleaseDC`）、`d3d8.dll`（固定管线、双纹理、DXT1/3/5 解压、RenderTarget FBO → WebGL2）、`dinput8.dll`（键盘与手柄空枚举）、`dsound.dll`（含 `IDirectSoundNotify` 与 `AudioWorklet` 流式 PCM） |
+| 边界 | 暂未实现 D3D9、可编程着色器、硬件 MIDI/CD 音轨合成、物理手柄与未注册 DLL（如 OpenGL/DirectShow/真实联网） |
+
+未知指令会报告 EIP 和指令字节，未知导入在调用时报告 EIP 与 `DLL!函数名`。请仅运行可信的自编译或本地自有程序。许可证采用 [MIT](LICENSE)。

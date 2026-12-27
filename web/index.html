@@ -1,0 +1,179 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="theme-color" content="#0d1018" />
+    <link rel="icon" href="./mark.svg" />
+    <title>Stratum32 · Win32 Emulator</title>
+  </head>
+  <body>
+    <header class="top">
+      <div class="wrap">
+        <h1><img src="./mark.svg" alt="" />Stratum<span>32</span></h1>
+        <span class="subtitle">Win32 Emulator</span>
+        <span class="spacer"></span>
+        <span id="engine" class="indicator">Loading WASM</span>
+        <button class="plain" id="guide"><i data-lucide="book-open"></i>Quick guide</button>
+      </div>
+    </header>
+    <main class="wrap">
+      <div class="toolbar">
+        <div class="files">
+          <button id="open"><i data-lucide="folder-open"></i>Open files</button>
+          <input id="picker" type="file" multiple hidden />
+          <button id="folder" title="Mount a local folder to C:\">
+            <i data-lucide="folder-open"></i>Open folder
+          </button>
+          <input id="folder-picker" type="file" webkitdirectory multiple hidden />
+          <button id="explorer-btn" title="Browse C:\ (read-only file explorer)">
+            <i data-lucide="hard-drive"></i>Files
+          </button>
+          <button class="plain" id="current" popovertarget="files" title="Program and mounted resources">
+            <i data-lucide="file-code"></i><span id="filename">No program</span> <span id="size"></span
+            ><i data-lucide="chevron-down"></i>
+          </button>
+          <div id="files" popover>
+            <h3>Virtual drive · C:\</h3>
+            <ul id="filelist"></ul>
+            <button id="explorer-pop"><i data-lucide="hard-drive"></i>Browse C:\ (Read-only)</button>
+            <button id="showcase"><i data-lucide="monitor"></i>Controls Showcase · GUI</button>
+            <button id="sample"><i data-lucide="terminal"></i>Hello · Console</button>
+          </div>
+        </div>
+        <div class="controls">
+          <button id="run" disabled title="Run (F5)"><i data-lucide="play"></i>Run</button>
+          <button id="pause" disabled title="Pause (F6)"><i data-lucide="pause"></i>Pause</button>
+          <button id="step" disabled title="Step (F10)"><i data-lucide="step-forward"></i>Step</button>
+          <button id="reset" disabled title="Reset (Shift + F5)">
+            <i data-lucide="rotate-ccw"></i>Reset
+          </button>
+        </div>
+      </div>
+      <div class="workspace">
+        <section class="display">
+          <div class="bar">
+            <h2><i data-lucide="monitor"></i><span id="display-title">Display</span></h2>
+            <span class="tag" id="display-tag">Standby</span>
+            <span class="mono" id="perf"></span>
+            <span class="spacer"></span><span class="mono" id="display-size">640 × 320</span>
+            <select id="resolution" aria-label="Display resolution" title="Virtual desktop resolution">
+              <option value="auto">Auto</option>
+              <option value="640x480">640×480</option>
+              <option value="800x600">800×600</option>
+              <option value="1024x768">1024×768</option>
+              <option value="1280x720">1280×720</option>
+            </select>
+            <button id="expand" class="icon" aria-label="Toggle fullscreen" title="Toggle fullscreen">
+              <i data-lucide="maximize"></i>
+            </button>
+            <button
+              id="window-close"
+              class="icon"
+              aria-label="Close Win32 window"
+              title="Close Win32 window"
+              hidden
+            >
+              <i data-lucide="x"></i>
+            </button>
+          </div>
+          <div class="stage" id="display-stage">
+            <canvas width="640" height="320" aria-label="Windows 2000 standby desktop"></canvas>
+          </div>
+        </section>
+        <section class="console">
+          <div class="bar">
+            <h2><i data-lucide="terminal"></i>Console</h2>
+            <span class="spacer"></span>
+            <label class="toggle"
+              >API Trace<input type="checkbox" id="trace" role="switch" checked
+            /></label>
+            <button id="clear" class="icon" title="Clear console" aria-label="Clear console">
+              <i data-lucide="trash-2"></i>
+            </button>
+          </div>
+          <div id="log" role="log" aria-label="Console output" tabindex="0"></div>
+        </section>
+        <section class="cpu">
+          <div class="bar">
+            <h2><i data-lucide="cpu"></i>CPU Registers</h2>
+            <span class="spacer"></span>
+            <button id="base" title="Switch between hexadecimal and decimal">
+              HEX <i data-lucide="repeat-2"></i>
+            </button>
+          </div>
+          <div class="registers">
+            <h3>General purpose</h3>
+            <dl id="general"></dl>
+            <h3>Control &amp; segment</h3>
+            <dl id="special"></dl>
+            <h3>Flags</h3>
+            <div id="flags"></div>
+          </div>
+        </section>
+      </div>
+      <footer>
+        <span class="indicator" id="status" role="status">Loading</span>
+        <span class="stat">x86-32</span>
+        <span class="stat"><i data-lucide="memory-stick"></i><span id="memory">—</span></span>
+        <span class="spacer"></span>
+        <span id="steps">0 steps</span>
+      </footer>
+    </main>
+    <dialog id="explorer" aria-label="Read-only C drive file explorer">
+      <div class="bar">
+        <h2><i data-lucide="hard-drive"></i>C:\ File Explorer</h2>
+        <span class="tag ro-badge">Read-only</span>
+        <span class="spacer"></span>
+        <button class="icon" id="explorer-close" aria-label="Close file explorer">
+          <i data-lucide="x"></i>
+        </button>
+      </div>
+      <div class="exp-nav">
+        <button class="icon" id="explorer-up" title="Parent folder" aria-label="Parent folder" disabled>
+          <i data-lucide="arrow-up"></i>
+        </button>
+        <div id="explorer-crumbs" class="exp-crumbs"></div>
+        <span class="spacer"></span>
+        <span id="explorer-summary" class="mono"></span>
+      </div>
+      <div class="exp-body">
+        <div id="explorer-list" class="exp-list" role="list"></div>
+        <div id="explorer-preview" class="exp-preview"></div>
+      </div>
+    </dialog>
+    <dialog id="help">
+      <div class="bar">
+        <h2><i data-lucide="book-open"></i>Quick guide</h2>
+        <span class="spacer"></span
+        ><button class="icon" id="close" aria-label="Close guide"><i data-lucide="x"></i></button>
+      </div>
+      <article lang="zh-CN">
+        <h3>运行 32 位程序</h3>
+        <p>
+          通过 Open folder 选择任意本地目录，或将文件夹拖到页面，文件会按需只读挂载到
+          C:\。点击 Files 可打开只读文件管理器，浏览目录、预览文本/图片/音频/十六进制内容，并直接运行其中的
+          .exe。若根目录只有一个 .exe，会自动启动；否则打开文件管理器供选择。
+        </p>
+        <p>
+          Controls Showcase 展示经典 Win32 控件。用 Tab 切换焦点，空格切换选项。选择图标后点击 Show
+          message，再用鼠标或方向键和回车回答。拖动标题栏可以移动窗口。
+        </p>
+        <p>
+          点击文件名可切换 GUI 和控制台示例。将一个 PE32 程序和资源拖入页面，或用 Open files
+          选择，然后点击 Run。文件只在本地处理。Reset 会重新载入原始文件，丢弃运行时改动。
+        </p>
+        <p>
+          API Trace 记录之后的调用。点击 HEX 可切换数值进制。Step 每次执行一条指令、一次 REP
+          迭代或一次导入调用。
+        </p>
+        <h3>快捷键</h3>
+        <div class="keys">
+          Run <kbd>F5</kbd> Pause <kbd>F6</kbd> Step <kbd>F10</kbd> Reset <kbd>Shift F5</kbd>
+        </div>
+      </article>
+    </dialog>
+    <div id="drop" hidden><i data-lucide="folder-open"></i>Drop a folder, PE32 .exe or resources</div>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

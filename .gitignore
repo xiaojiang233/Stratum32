@@ -1,0 +1,11 @@
+/target/
+**/node_modules/
+web/dist/
+web/src/pkg/
+.tools/
+*.log
+th06*.exe
+th06*.dat
+th06*.DAT
+th06.cfg
+score.dat
