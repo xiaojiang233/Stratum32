@@ -11,6 +11,7 @@
     "test:jit": "node scripts/jit.mjs",
     "bench:jit": "node scripts/jit.mjs --bench",
     "bench:pe": "node scripts/bench-pe.mjs",
+    "bench:th06": "node scripts/bench-th06.mjs",
     "test:game": "node scripts/game.mjs",
     "preview": "vite preview"
   },

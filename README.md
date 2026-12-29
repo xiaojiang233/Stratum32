@@ -80,7 +80,7 @@ npm run dev
 - **Open folder** / 拖入目录：按需延迟只读挂载整个目录到 `C:\`。根目录仅含一个 `.exe` 时自动运行；含多个 `.exe` 时打开只读文件管理器供选择。
 - **Files**：打开只读 `C:\` 文件管理器，支持目录浏览、文本/图片/音频/十六进制预览及直接运行其中任意 `.exe`。
 - **分辨率切换器**：`Auto` 保留紧凑窗口。9 档固定分辨率从 640×480 到 1920×1080，切换时更新客体桌面、显示模式和全屏缓冲区。窗口化 D3D8 程序仍可指定自己的后备缓冲尺寸。
-- **实验性 WASM JIT** 顶栏的 **JIT** 开关可在运行中切换后端，保留程序进度。首次默认关闭，使用 `BlockInterpreter`。浏览器会记住手动选择。打开链接时，`?jit=1` 或 `?jit=0` 优先于已保存的设置。热点循环支持跨块直连。稀疏访问每页先暂存 64 字节，密集访问再升级为整页。跨页操作数、写代码页等访问由解释器检查。
+- **实验性 WASM JIT** 顶栏的 **JIT** 开关可在运行中切换后端，保留程序进度。首次默认关闭，使用 `BlockInterpreter`。浏览器会记住手动选择。打开链接时，`?jit=1` 或 `?jit=0` 优先于已保存的设置。热点循环支持跨块直连和常用 x87 浮点指令。稀疏访问每页先暂存 64 字节，密集访问可升级为 512 字节或整页，连续扫描会预取受检窗口。跨页操作数、写代码页等访问由解释器检查。
 - **控制与调试**：**Run** (`F5`)、**Pause** (`F6`)、**Step** (`F10`)、**Reset** (`Shift+F5`)、**API Trace** 开关、**HEX/DEC** 寄存器进制切换、全屏切换。挂载目录时自动关闭 `API Trace` 以提高吞吐，并将不超过 256 KiB 的 `.cfg`/`.ini`/`.sav`/`.save`/`.dat` 运行时修改按目录名存入 `localStorage`。
 
 `npm run dev` 和 `npm run build` 都会先运行 `npm run wasm`，将绑定与 WASM 输出到 git 忽略的 `web/src/pkg/`。`web/scripts/wasm.mjs` 会优先使用项目内 `.tools/bin` 与 `.tools/node_modules/wasm-pack/binary`，再回退到 `PATH`。
@@ -99,6 +99,8 @@ cd web
 npm run build
 npm run test:jit
 npm run bench:jit
+# 可选，使用解压后的官方 0.13 体验版。可加 BASELINE_PKG 指向旧版生成的 web/src/pkg
+GAME_DIR="/path/to/th06-trial" ROUNDS=3 npm run bench:th06
 npm run bench:pe
 npm test
 STRATUM32_JIT=1 npm test

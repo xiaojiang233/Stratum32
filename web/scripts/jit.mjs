@@ -31,7 +31,7 @@ function state(vm) {
   return { regs: [...vm.registers()], steps: vm.steps, exit: vm.exit_code };
 }
 
-function compare(code, budgets, { writable = false, failures = 0, memory = false, links = false, minAccesses = 0 } = {}) {
+function compare(code, budgets, { writable = false, failures = 0, memory = false, links = false, minAccesses = 0, minX87 = 0 } = {}) {
   const ref = machine(code, 'interpreter', writable);
   const jit = machine(code, 'jit', writable);
   try {
@@ -51,6 +51,7 @@ function compare(code, budgets, { writable = false, failures = 0, memory = false
     assert.equal(errors, failures);
     if (!failures) assert.ok(compiled && retired, 'did not execute generated Wasm');
     if (memory) assert.ok(accesses > 0, 'no compiled memory operations');
+    if (minX87) assert.ok(jit.jit_stats()[9] >= minX87, "insufficient compiled x87 instructions");
     assert.ok(accesses >= minAccesses, 'only ' + accesses + ' compiled accesses, expected >= ' + minAccesses);
     if (links) assert.ok(edges > 0, 'no direct transfers between distinct Wasm blocks');
     return state(jit);
@@ -340,7 +341,125 @@ function linkedFault() {
   }
 }
 
+// Materialize both ST values and the status word in guest GPRs. The
+// ordinary register snapshot alone would not detect a stale x87 stack.
+function floatingPoint() {
+  const data = 0x3f10000;
+  const prefix = [0xbf, ...le32(data), 0xc7, 7, ...le32(0x3fc00000), // 1.5f
+    0xc7, 0x47, 4, ...le32(0x40000000), 0xc7, 0x47, 8, ...le32(-3),
+    0xc7, 0x47, 12, ...le32(-1)];
+  const cuts = [4096, 0, 1, 3, 2, 'step', 11, 8, 7, 5, 32, 4096];
+  for (const op of [0x47, 0x4f, 0x67, 0x77]) { // + * - /
+    compare([...prefix, ...loop([
+      0xd9, 7, 0xd8, op, 4, 0xdd, 0x5f, 16, // FLD, arithmetic, FSTP m64
+      0xdd, 0x47, 16, 0xd9, 0x57, 24, 0xd9, 0x5f, 28, // FLD m64, FST, FSTP
+      0x8b, 0x5f, 16, 0x8b, 0x57, 20, 0x8b, 0x77, 24, 0x8b, 0x6f, 28, 0xdf, 0xe0,
+    ])], cuts, { minX87: 2000 });
+  }
+  // Signed integers, FLD ST(i), FST ST(i), arithmetic with and without
+  // pop. Save the value of ST(0) and observe TOP at nonzero depth.
+  for (const op of [0xc1, 0xc9, 0xe9, 0xf9]) {
+    compare([...prefix, ...loop([
+      0xdb, 0x47, 8, 0xdf, 0x6f, 8, 0xd9, 0xc1, 0xdd, 0xd1, 0xdd, 0xd8,
+      0xd8, 0xc1, 0xde, op, 0xdf, 0xe0, 0xd9, 0x5f, 16, 0x8b, 0x57, 16,
+    ])], cuts, { minX87: 2000 });
+  }
+  for (const [bits, expected] of [[0x3f800000, 0x4000], [0x40000000, 0x100],
+      [0, 0], [0x7fc00000, 0x4500]]) {
+    const r = compare([0xbf, ...le32(data), 0xc7, 7, ...le32(bits), ...loop([
+      0xd9, 0xee, 0xdd, 0xd8, 0xd9, 0xe8, 0xd8, 0x17, 0xdf, 0xe0, 0x89, 0xc3,
+      0xd8, 0x1f, 0xdf, 0xe0,
+    ])], [2 + 9 * 512], { minX87: 2000 });
+    assert.equal(r.regs[0] & 0x7fff, expected);
+    assert.equal(r.regs[3] & 0x7fff, expected | 0x3800);
+  }
+
+  // Each lap rotates TOP. FFREE must clear the tag without popping.
+  compare([...prefix, ...loop([
+    0xd9, 0xe8, 0xd9, 7, 0xd9, 0xc9, 0xdd, 0xc1, // FLD1, FLD, FXCH, FFREE ST(1)
+    0xd9, 0xe0, 0xd9, 0x57, 24, 0xd9, 0xe1, 0xd9, 0xfa, // FCHS, FST, FABS, FSQRT
+    0xdc, 0x5f, 8, 0xdf, 0xe0, 0x8b, 0x57, 24, // FCOMP m64, FNSTSW AX
+  ])], cuts, { minX87: 3000 });
+
+  // Re-enter a compiled loop with its stack precondition violated or a
+  // previously valid 64-bit store redirected across the end of memory.
+  for (const [body, change, extra, reason] of [
+    [[0xd9, 0xe8, 0xdd, 0xd8], Array(8).fill([0xd9, 0xe8]).flat(), 0, /x87 stack overflow/],
+    [[0xdd, 0xd8, 0xd9, 0xe8], [0xdd, 0xd8], 0, /empty x87/],
+    [[0xd9, 0xe8, 0xdd, 0x1f], [0xbf, ...le32(0x3fffffc)], 1, /out of bounds/],
+  ]) {
+    const init = body[0] === 0xdd ? [0xd9, 0xe8] : [];
+    const inner = loop([...body, 0x49], 0x75);
+    const code = [0xbf, ...le32(data), ...init, ...count64, ...inner,
+      ...change, 0xeb, 256 - inner.length - change.length - 2];
+    const ref = machine(code, 'interpreter'), jit = machine(code, 'jit');
+    try {
+      const prefixSteps = 2 + Number(init.length > 0) + 4 * 64 + (change.length === 16 ? 8 : 1) + 1 + extra;
+      for (let i = 0; i < prefixSteps; ++i) ref.step();
+      assert.throws(() => ref.step(), reason);
+      assert.throws(() => jit.run_slice(4096), reason);
+      assert.deepEqual(state(jit), state(ref));
+      assert.ok(jit.jit_stats()[9] > 0);
+      assert.equal(jit.jit_stats()[2], 0);
+    } finally {
+      ref.free();
+      jit.free();
+    }
+  }
+}
+
+// Repeatedly scan a table larger than the private scratch memory. Keep
+// the branch cold during the first pass so its other side is decoded late.
+const move = [0xd9, 0xe8, 0xd8, 7, 0xd9, 0x1f, 0xd9, 0xe8, 0xd8, 0x47, 8, 0xd9, 0x5f, 8];
+const mixed = [0xff, 0x47, 16, 0xf6, 0x47, 16, 1, 0x75, move.length, ...move, 3, 0x17];
+function records(stride, body = [0xff, 7, 3, 0x17]) {
+  const base = 0x3f10000, end = base + 0x80000;
+  return loop([0xbf, ...le32(stride < 0 ? end + stride : base),
+    ...loop([...body, 0x81, 0xc7, ...le32(stride), 0x81, 0xff,
+      ...le32(stride < 0 ? base : end)], stride < 0 ? 0x73 : 0x72)]);
+}
+
+function scanRegression() {
+  for (const [stride, body] of [[64], [256], [-256], [1476], [256, mixed]]) {
+    const code = records(stride, body);
+    const jit = machine(code, 'jit'), ref = machine(code, 'interpreter');
+    try {
+      for (let i = 0; i < 16; i++) {
+        ref.run_slice(16384);
+        jit.run_slice(16384);
+        assert.deepEqual(state(jit), state(ref));
+      }
+      const [, retired, errors, , , calls, , bytes, , fp] = jit.jit_stats();
+      assert.equal(errors, 0);
+      assert.ok(calls > 0 && bytes < 128 * 1024 * 1024, 'excess staging for stride ' + stride);
+      if (Math.abs(stride) <= 256) assert.ok(retired > 0.75 * jit.steps, 'low coverage for stride ' + stride);
+      if (body) assert.ok(fp > 5000, 'missing late-decoded x87 branch');
+    } finally {
+      ref.free();
+      jit.free();
+    }
+  }
+
+  // Two dense pages predict the next ones. An out-of-bounds write must still
+  // fault on the first invalid access, keeping all earlier increments.
+  const base = 0x3ffd000;
+  const code = [0xbf, ...le32(base), ...loop([0xff, 7, 0x83, 0xc7, 64])];
+  const jit = machine(code, 'jit'), ref = machine(code, 'interpreter');
+  try {
+    for (let i = 0; i < 1 + 3 * 64 * 3; i++) ref.step();
+    assert.throws(() => ref.step(), /out of bounds/);
+    assert.throws(() => jit.run_slice(4096), /out of bounds/);
+    assert.deepEqual(state(jit), state(ref));
+    assert.ok(jit.jit_stats()[3] > 100);
+  } finally {
+    ref.free();
+    jit.free();
+  }
+}
+
 function differential() {
+  scanRegression();
+  floatingPoint();
   memoryAndLinks();
   sparsePages();
   narrowMemory();
@@ -493,6 +612,24 @@ function differential() {
     const update = loop([0xff, 0x44, 0x24, 0xe0, 0x8b, 0x44, 0x24, 0xe0]);
     assert.equal(compare(update, [3 * 512], { failures: 1 }).regs[0], 512);
     assert.ok(trapped);
+
+    // Touch both halves of one RW page to exercise contiguous writeback.
+    // A bogus instruction count must discard the private copy as well.
+    let rejected = false;
+    WebAssembly.Instance = function (...args) {
+      const { run } = new original(...args).exports;
+      return { exports: { run(budget) {
+        const n = run(budget);
+        if (!rejected && n > 256) {
+          rejected = true;
+          return budget + 1;
+        }
+        return n;
+      } } };
+    };
+    const dense = [0xbf, ...le32(0x3f10000), ...loop([0xff, 7, 0xff, 0x87, ...le32(2048), 0x8b, 7])];
+    assert.equal(compare(dense, [1 + 4 * 512], { failures: 1 }).regs[0], 512);
+    assert.ok(rejected);
   } finally {
     WebAssembly.Instance = original;
   }
@@ -512,6 +649,9 @@ function bench() {
     ['page-stride', scan(1024)],
     ['stride-512k', scan(1024, 512 * 1024)],
     ['stride-split', splitStride],
+    ['records-256', records(256)],
+    ['records-1476', records(1476)],
+    ['records-x87', records(256, mixed)],
   ]) {
     let expected;
     for (const backend of ['interpreter', 'block', 'jit']) {

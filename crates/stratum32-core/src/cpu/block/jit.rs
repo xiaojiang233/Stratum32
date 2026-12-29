@@ -25,7 +25,10 @@ extern "C" {
 
 const HOT: u8 = 32;
 const MAX_COMPILED: usize = 512;
+// Conservative cost model in guest instructions. Two copies for checked
+// contiguous data, four for gathered data. Slice tails don't count as churn.
 const SHORT_RUN: u32 = 128;
+const BYTES_PER_OP: u32 = 96;
 const SHORT_LIMIT: u8 = 8;
 const RETRY_AFTER: u32 = 16_384;
 
@@ -36,20 +39,29 @@ pub struct JitStats {
     pub failures: u64,
     pub memory_ops: u64,
     pub links: u64,
+    pub calls: u64,
+    pub misses: u64,
+    pub staged: u64,
+    pub cooldowns: u64,
+    pub x87_ops: u64,
 }
 
 struct Profile {
     len: u32,
     short_exits: u8,
     cooldown: u32,
+    retry: u32,
     hits: u8,
     code: Option<JsValue>,
+    x87: bool,
+    frontier: usize,
+    refreshed: bool,
     pages: Pages,
 }
 
 impl Profile {
-    // Called for both initial dispatch and already-linked successors. No
-    // JS call or full dispatcher round trip until the region is actually hot.
+    // Only taken direct back edges contribute to warmup. Already-hot
+    // entries can also resume from a slice boundary or checked miss.
     fn ready(&mut self, budget: u32) -> bool {
         if self.len == 0 || budget < self.len {
             return false;
@@ -65,18 +77,35 @@ impl Profile {
         self.hits == HOT - 1 || self.code.is_some()
     }
 
-    fn observe_run(&mut self, line: u32, retired: u32, budget: u32) {
+    fn observe_run(
+        &mut self,
+        line: u32,
+        retired: u32,
+        budget: u32,
+        bytes: usize,
+        stats: &mut JitStats,
+    ) {
         // Rapid page churn can cost more in copies and host transitions
         // than interpreting the same micro-ops. Retry after a bounded pause.
-        let stalled = self.pages.observe(line) || line == INVALID;
-        if stalled && retired < SHORT_RUN && budget >= SHORT_RUN {
+        let stalled = self.pages.observe(line);
+        let minimum = SHORT_RUN + bytes as u32 / BYTES_PER_OP;
+        if stalled
+            && retired < minimum
+            && budget >= SHORT_RUN
+            && budget - retired >= super::MAX_BLOCK_OPS as u32
+        {
             self.short_exits += 1;
             if self.short_exits == SHORT_LIMIT {
-                self.cooldown = RETRY_AFTER;
+                stats.cooldowns += 1;
+                self.cooldown = self.retry;
+                self.retry = (self.retry * 4).min(16 * RETRY_AFTER);
                 self.short_exits = 0;
             }
-        } else {
-            self.short_exits = 0;
+        } else if retired >= minimum {
+            self.short_exits = self.short_exits.saturating_sub(1);
+            if self.short_exits == 0 {
+                self.retry = RETRY_AFTER;
+            }
         }
     }
 }
@@ -102,6 +131,26 @@ impl WasmJit {
     fn clear_profiles(&mut self) {
         self.profiles.clear();
         self.compiled = 0;
+    }
+}
+
+fn stage_x87(cpu: &Cpu, header: &mut [u32; HEADER]) {
+    header[FP_STATUS] = u32::from(cpu.fpu.status);
+    header[FP_VALID] = u32::from(cpu.fpu.valid);
+    for (i, value) in cpu.fpu.slots.iter().enumerate() {
+        let bits = value.to_bits();
+        header[FP_BASE + 2 * i] = bits as u32;
+        header[FP_BASE + 2 * i + 1] = (bits >> 32) as u32;
+    }
+}
+
+fn commit_x87(cpu: &mut Cpu, header: &[u32; HEADER]) {
+    cpu.fpu.status = header[FP_STATUS] as u16;
+    cpu.fpu.valid = header[FP_VALID] as u8;
+    for (i, value) in cpu.fpu.slots.iter_mut().enumerate() {
+        let lo = u64::from(header[FP_BASE + 2 * i]);
+        let hi = u64::from(header[FP_BASE + 2 * i + 1]);
+        *value = f64::from_bits(lo | (hi << 32));
     }
 }
 
@@ -145,23 +194,31 @@ impl CpuBackend for WasmJit {
                 len: ops.len() as u32,
                 short_exits: 0,
                 cooldown: 0,
+                retry: RETRY_AFTER,
                 hits: 0,
                 code: None,
+                x87: false,
+                frontier: 0,
+                refreshed: false,
                 pages: Pages::default(),
             });
         }
         let p = &mut self.profiles[id];
-        if !self.disabled && p.ready(budget) {
+        // The decoder increments hits on taken direct back edges. Arbitrary
+        // slice starts and memory-miss continuations are not loop headers.
+        if !self.disabled && p.hits >= HOT - 1 && p.ready(budget) {
             let mut stats = self.stats.get();
             if p.hits < HOT {
                 p.hits = HOT;
                 let module = (self.compiled < MAX_COMPILED)
                     .then(|| emit::module(&self.decoder, id))
                     .flatten();
-                if let Some(bytes) = module {
+                if let Some((bytes, x87)) = module {
                     match compile(&bytes, SCRATCH_PAGES) {
                         Ok(code) => {
                             p.code = Some(code);
+                            p.x87 = x87;
+                            p.frontier = self.decoder.blocks.len();
                             self.compiled += 1;
                             stats.compiled += 1;
                         }
@@ -179,20 +236,66 @@ impl CpuBackend for WasmJit {
                 let mut header = [0; HEADER];
                 header[..11].copy_from_slice(&cpu.snapshot());
                 header[MISS] = INVALID;
-                p.pages.stage(mem, &mut header, &mut self.data);
-                match run(code, &mut header, &mut self.data, budget) {
-                    Ok(n) if n <= budget && (n > 0 || header[MISS] != INVALID) => {
+                if p.x87 {
+                    stage_x87(cpu, &mut header);
+                }
+                let direct = p.pages.contiguous(mem, &mut header);
+                let data = if let Some((start, len)) = direct {
+                    mem.bytes_mut(start, len)?
+                } else {
+                    p.pages.stage(mem, &mut header, &mut self.data);
+                    &mut self.data[..]
+                };
+                let bytes = data.len();
+                match run(code, &mut header, data, budget) {
+                    Ok(n)
+                        if n <= budget
+                            && (n > 0 || header[MISS] != INVALID || header[FP_EXIT] != 0) =>
+                    {
                         if n > 0 {
-                            p.pages.commit(mem, &self.data, &header)?;
+                            if direct.is_none() {
+                                p.pages.commit(mem, &self.data, &header)?;
+                            }
                             cpu.regs.copy_from_slice(&header[..8]);
                             cpu.eip = header[8];
                             cpu.eflags = header[9];
+                            if p.x87 {
+                                commit_x87(cpu, &header);
+                                stats.x87_ops += u64::from(header[FP_OPS]);
+                            }
                             stats.retired += u64::from(n);
                             stats.memory_ops += u64::from(header[ACCESSES]);
                             stats.links += u64::from(header[LINKS]);
-                            self.stats.set(stats);
                         }
-                        p.observe_run(header[MISS], n, budget);
+                        stats.calls += 1;
+                        stats.staged += bytes as u64;
+                        stats.misses += u64::from(header[MISS] != INVALID);
+                        p.observe_run(
+                            header[MISS],
+                            n,
+                            budget,
+                            if direct.is_some() { bytes / 2 } else { bytes },
+                            &mut stats,
+                        );
+                        // A cold side of a loop may have been undecoded at
+                        // compile time. Allow one rebuild when that path
+                        // starts causing repeated exits. Never fetch ahead.
+                        if !p.refreshed
+                            && p.short_exits >= 2
+                            && header[MISS] == INVALID
+                            && header[FP_EXIT] == 0
+                            && self.compiled < MAX_COMPILED
+                            && self.decoder.lookup(cpu.eip).is_some_and(|id| {
+                                id >= p.frontier
+                                    && !emit::prefix(&self.decoder.blocks[id]).is_empty()
+                            })
+                        {
+                            p.refreshed = true;
+                            p.code = None;
+                            p.hits = HOT - 1;
+                            p.short_exits = 0;
+                        }
+                        self.stats.set(stats);
                         if n != 0 {
                             return Ok(n);
                         }

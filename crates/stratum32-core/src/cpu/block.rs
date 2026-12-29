@@ -345,6 +345,12 @@ enum Kind {
     FopM32,
     FopSt,
     FcomM32,
+    FcomM64,
+    Fxch,
+    Ffree,
+    Fchs,
+    Fabs,
+    Fsqrt,
     FnstswAx,
     // Terminators (always the final op of a block):
     JmpRel,
@@ -964,6 +970,14 @@ fn lower_x87(ins: &Instruction) -> Option<(Op, bool)> {
         imm,
     };
     match op {
+        Fxch | Ffree => {
+            let k = if op == Ffree { Kind::Ffree } else { Kind::Fxch };
+            let slot = ins.op_register(ins.op_count() - 1).number() as u8;
+            Some((make(k, slot, 0, 0, 0, 0), false))
+        }
+        Fchs => Some((make(Kind::Fchs, 0, 0, 0, 0, 0), false)),
+        Fabs => Some((make(Kind::Fabs, 0, 0, 0, 0, 0), false)),
+        Fsqrt => Some((make(Kind::Fsqrt, 0, 0, 0, 0, 0), false)),
         Fldz => Some((make(Kind::Fldz, 0, 0, 0, 0, 0), false)),
         Fld1 => Some((make(Kind::Fld1, 0, 0, 0, 0, 0), false)),
         Fnstsw if k0 == OpKind::Register && ins.op0_register() == Register::AX => {
@@ -1013,10 +1027,15 @@ fn lower_x87(ins: &Instruction) -> Option<(Op, bool)> {
                 false,
             ))
         }
-        Fcom | Fcomp if k0 == OpKind::Memory && size == 4 => {
+        Fcom | Fcomp if k0 == OpKind::Memory && matches!(size, 4 | 8) => {
             let (b, ms, disp) = encode_mem(ins, false)?;
             let pop = u8::from(op == Fcomp);
-            Some((make(Kind::FcomM32, pop, b, ms, disp, 0), false))
+            let k = if size == 8 {
+                Kind::FcomM64
+            } else {
+                Kind::FcomM32
+            };
+            Some((make(k, pop, b, ms, disp, 0), false))
         }
         Fadd | Fsub | Fmul | Fdiv if k0 == OpKind::Memory && size == 4 => {
             let (b, ms, disp) = encode_mem(ins, false)?;
@@ -1258,9 +1277,9 @@ impl BlockInterpreter {
         let (mut cur, _) = self.get_or_compile(mem, cpu.eip, thunk_limit)?;
         let mut gen = self.code_gen;
         'outer: while ran < budget {
-            if JIT && ran != 0 && stop_before(cur, budget - ran) {
-                break;
-            }
+            // A generated loop needs a direct back edge. Don't profile
+            // every fall-through, call, return or suffix after a side exit.
+            let mut back_edge = false;
             let max_ops = (budget - ran) as usize;
             let ops_len = self.blocks[cur].ops.len();
             let count = max_ops.min(ops_len);
@@ -1660,11 +1679,40 @@ impl BlockInterpreter {
                             })
                         })
                     }
-                    Kind::FcomM32 => {
+                    Kind::Fxch => {
+                        let n = op.r as usize;
+                        cpu.fpu.get(0).and_then(|a| {
+                            cpu.fpu.get(n).map(|b| {
+                                cpu.fpu.set(0, b);
+                                cpu.fpu.set(n, a);
+                            })
+                        })
+                    }
+                    Kind::Ffree => {
+                        cpu.fpu.valid &= !(1 << cpu.fpu.idx(op.r as usize));
+                        Ok(())
+                    }
+                    Kind::Fchs | Kind::Fabs | Kind::Fsqrt => cpu.fpu.get(0).map(|v| {
+                        cpu.fpu.status &= !0x400;
+                        cpu.fpu.set(
+                            0,
+                            match op.k {
+                                Kind::Fchs => -v,
+                                Kind::Fabs => v.abs(),
+                                _ => v.sqrt(),
+                            },
+                        );
+                    }),
+                    Kind::FcomM32 | Kind::FcomM64 => {
                         let ea = op.ea(&cpu.regs, cpu.fs_base);
                         cpu.fpu.get(0).and_then(|a| {
-                            mem.read_u32(ea).map(|bits| {
-                                let b = f32::from_bits(bits) as f64;
+                            let operand = if matches!(op.k, Kind::FcomM64) {
+                                mem.bytes(ea, 8)
+                                    .map(|v| f64::from_le_bytes(v.try_into().unwrap()))
+                            } else {
+                                mem.read_u32(ea).map(|bits| f32::from_bits(bits) as f64)
+                            };
+                            operand.map(|b| {
                                 cpu.fpu.status = (cpu.fpu.status & !0x4700)
                                     | if a.is_nan() || b.is_nan() {
                                         0x4500
@@ -1696,16 +1744,24 @@ impl BlockInterpreter {
                             cpu.eip = ip;
                             break 'outer;
                         }
-                        let r = if JIT && !fb.ins.is_string_instruction() {
+                        let r = if fb.is_float {
+                            // x87 fallback may mutate its stack before an
+                            // error (e.g. FSINCOS with a full stack). Avoid
+                            // cloning the integer and SIMD banks on this path.
+                            let old = JIT.then(|| cpu.fpu.clone());
+                            cpu.eip = fb.ins.next_ip32();
+                            let result = cpu.float(mem, &fb.ins);
+                            if let (Err(_), Some(old)) = (&result, old) {
+                                cpu.fpu = old;
+                            }
+                            result
+                        } else if JIT && !fb.ins.is_string_instruction() {
                             // Same CPU transaction as Interpreter::step, using
                             // the cached decode. string_op already changes
                             // registers only after checked access succeeds.
                             let mut next = cpu.clone();
                             next.eip = ip;
                             next.execute(mem, &fb.ins).inspect(|()| *cpu = next)
-                        } else if fb.is_float {
-                            cpu.eip = fb.ins.next_ip32();
-                            cpu.float(mem, &fb.ins)
                         } else {
                             cpu.eip = ip;
                             cpu.execute(mem, &fb.ins)
@@ -1719,6 +1775,7 @@ impl BlockInterpreter {
                         r
                     }
                     Kind::JmpRel => {
+                        back_edge = JIT && op.disp <= ip;
                         cpu.eip = op.disp;
                         let link = self.blocks[cur].taken_link;
                         if link != UNLINKED {
@@ -1739,6 +1796,7 @@ impl BlockInterpreter {
                     }
                     Kind::JccRel => {
                         if lflags.cond(cpu.eflags, op.r) {
+                            back_edge = JIT && op.disp <= ip;
                             cpu.eip = op.disp;
                             let link = self.blocks[cur].taken_link;
                             if link != UNLINKED {
@@ -1937,6 +1995,9 @@ impl BlockInterpreter {
                     }
                 }
                 cur = target_id;
+            }
+            if back_edge && stop_before(cur, budget - ran) {
+                break;
             }
         }
         lflags.flush(&mut cpu.eflags);

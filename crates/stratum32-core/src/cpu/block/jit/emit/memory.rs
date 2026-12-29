@@ -30,7 +30,7 @@ pub(super) fn address(i: &mut InstructionSink, op: &Op) {
 pub(super) fn guard(i: &mut InstructionSink, op: &Op, ip: u32, retired: u32, exit: u32) {
     use Kind::*;
     let write = match op.k {
-        MovMR | MovMI | Stos | IncM | DecM | PushR | PushI => true,
+        MovMR | MovMI | Stos | IncM | DecM | PushR | PushI | FstM32 | FstpM32 | FstpM64 => true,
         AluMR | AluMI => !matches!(op.sub(), 2 | 6), // CMP and TEST
         _ => false,
     };
@@ -45,7 +45,11 @@ pub(super) fn guard(i: &mut InstructionSink, op: &Op, ip: u32, retired: u32, exi
         }
         _ => {
             address(i, op);
-            op.w()
+            match op.k {
+                FldM64 | FildM64 | FstpM64 | FcomM64 => 8,
+                FldM32 | FildM32 | FstM32 | FstpM32 | FopM32 | FcomM32 => 4,
+                _ => op.w(),
+            }
         }
     };
     // Select one candidate by guest page, then check the full tag, the
@@ -82,15 +86,9 @@ pub(super) fn guard(i: &mut InstructionSink, op: &Op, ip: u32, retired: u32, exi
     i.local_get(ADDR)
         .i32_const(-(pages::LINE as i32))
         .i32_and()
-        .local_set(MISS)
-        .i32_const(ip as i32)
-        .local_set(IP)
-        .local_get(RAN)
-        .i32_const(retired as i32)
-        .i32_add()
-        .local_set(RAN)
-        .br(exit + 1)
-        .end();
+        .local_set(MISS);
+    side_exit(i, ip, retired, exit);
+    i.end();
 
     if write {
         i.local_get(SLOT)
@@ -106,7 +104,7 @@ pub(super) fn guard(i: &mut InstructionSink, op: &Op, ip: u32, retired: u32, exi
         .local_set(ADDR);
 }
 
-const DATA: MemArg = MemArg {
+pub(super) const DATA: MemArg = MemArg {
     align: 0,
     memory_index: 0,
     offset: (pages::HEADER * 4) as u64,

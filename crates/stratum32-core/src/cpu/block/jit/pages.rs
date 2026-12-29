@@ -8,7 +8,12 @@ pub(super) const DIRTY: usize = 11;
 pub(super) const MISS: usize = 12;
 pub(super) const ACCESSES: usize = 13;
 pub(super) const LINKS: usize = 14;
-pub(super) const TABLE: usize = 16;
+pub(super) const FP_EXIT: usize = 15;
+pub(super) const FP_STATUS: usize = 16;
+pub(super) const FP_VALID: usize = 17;
+pub(super) const FP_BASE: usize = 18; // eight f64s, aligned to 8
+pub(super) const FP_OPS: usize = FP_BASE + 16;
+pub(super) const TABLE: usize = FP_OPS + 2;
 pub(super) const SLOTS: usize = 256;
 pub(super) const ENTRY: usize = 4; // guest base, length | access, data offset, dirty
 pub(super) const HEADER: usize = TABLE + SLOTS * ENTRY;
@@ -17,9 +22,10 @@ pub(super) const INVALID: u32 = u32::MAX;
 pub(super) const LINE: u32 = 64;
 // Reserve space for every sparse slot first, then bound promotion and
 // copying even when a loop streams over a large dense allocation.
-const FULL_LIMIT: usize =
+const TILE: u32 = 512;
+const WIDE_LIMIT: usize =
     (SCRATCH_PAGES as usize * 65536 - HEADER * 4 - SLOTS * LINE as usize) / PAGE as usize;
-const _: () = assert!(ENTRY == 4 && SLOTS.is_power_of_two() && FULL_LIMIT > 0);
+const _: () = assert!(ENTRY == 4 && SLOTS.is_power_of_two() && WIDE_LIMIT > 0);
 
 struct Span {
     start: u32,
@@ -35,43 +41,131 @@ impl Span {
 #[derive(Default)]
 pub(super) struct Pages {
     spans: Vec<Span>,
+    wide: usize, // charge each promoted entry as a full page, even a tile
+    last_dense: Option<u32>,
+    direction: i32,
+    window: usize,
 }
 
 impl Pages {
-    // Return true on conflict or unserviceable miss. New slots and line
-    // promotions are progress, not a reason to put the region on cooldown.
+    // A single sparse line per page works well for page-stride loops but
+    // scanning records within a page quickly promotes it. After two adjacent
+    // dense pages, move a bounded window ahead instead of staging the entire
+    // old working set twice per new page. The prediction grants no access.
     pub fn observe(&mut self, line: u32) -> bool {
         if line == INVALID {
-            return false;
+            return true;
         }
         let new = Span {
             start: line,
             size: LINE,
         };
-        let Some(index) = self.spans.iter().position(|s| s.entry() == new.entry()) else {
+        let page = line & !(PAGE - 1);
+        let stalled = self.wide == WIDE_LIMIT;
+        if let Some(index) = self.spans.iter().position(|s| s.entry() == new.entry()) {
+            let old = &self.spans[index];
+            if old.start / PAGE != line / PAGE {
+                self.wide -= usize::from(old.size > LINE);
+                self.spans[index] = new;
+                return true;
+            }
+            if old.size == PAGE {
+                return true;
+            }
+            // Small matrices and stack frames often cross a line without
+            // needing a full page. Keep exactly one authoritative span.
+            let tile = self.last_dense.is_none()
+                && old.size == LINE
+                && old.start != line
+                && old.start / TILE == line / TILE;
+            self.wide -= usize::from(old.size > LINE);
+            self.spans.remove(index);
+            if tile {
+                self.promote(line & !(TILE - 1), TILE);
+                return stalled;
+            }
+            self.direction = match self.last_dense {
+                Some(p) if page == p.wrapping_add(PAGE) => PAGE as i32,
+                Some(p) if page == p.wrapping_sub(PAGE) => -(PAGE as i32),
+                _ => 0,
+            };
+            self.window = 2;
+            self.promote(page, PAGE);
+        } else if self.direction != 0
+            && self
+                .last_dense
+                .is_some_and(|p| p.wrapping_add_signed(self.direction) == page)
+        {
+            // Once a linear scan outgrows scratch, discard the completed
+            // window together. Don't evict unrelated sparse translations.
+            if self.wide == WIDE_LIMIT && self.spans.len() == self.wide {
+                self.spans.clear();
+                self.wide = 0;
+            }
+            self.window = (self.window * 2).min(WIDE_LIMIT);
+            let count = self
+                .window
+                .min((WIDE_LIMIT - self.wide).max(WIDE_LIMIT / 2));
+            for k in 0..count {
+                let Some(addr) = page.checked_add_signed(self.direction * k as i32) else {
+                    break;
+                };
+                let candidate = Span {
+                    start: addr,
+                    size: PAGE,
+                };
+                if self.spans.iter().any(|s| s.entry() == candidate.entry()) {
+                    break;
+                }
+                self.promote(addr, PAGE);
+            }
+        } else {
             self.spans.push(new);
-            return false;
-        };
-        let old = &self.spans[index];
-        if old.start / PAGE != line / PAGE {
-            self.spans[index] = new;
-            return true;
         }
-        if old.size == PAGE {
-            return true;
-        }
-        // Keep exactly one copy per page, including for a single operand
-        // straddling two lines. Promotions are in FIFO order.
-        self.spans.remove(index);
-        if self.spans.iter().filter(|s| s.size == PAGE).count() == FULL_LIMIT {
-            let oldest = self.spans.iter().position(|s| s.size == PAGE).unwrap();
+        stalled
+    }
+
+    fn promote(&mut self, start: u32, size: u32) {
+        if self.wide == WIDE_LIMIT {
+            let oldest = self.spans.iter().position(|s| s.size > LINE).unwrap();
             self.spans.remove(oldest);
+        } else {
+            self.wide += 1;
         }
-        self.spans.push(Span {
-            start: line & !(PAGE - 1),
-            size: PAGE,
-        });
-        false
+        self.spans.push(Span { start, size });
+        if size == PAGE {
+            self.last_dense = Some(start);
+        }
+    }
+
+    // For an entirely contiguous RW, non-executable range the JS bridge
+    // can copy between that checked slice and private scratch directly.
+    // Generated code still never sees Rust memory. No guest access can
+    // interleave with the call, so writing back unchanged bytes is safe.
+    pub fn contiguous(&self, mem: &Memory, header: &mut [u32; HEADER]) -> Option<(u32, usize)> {
+        if self.wide == 0 || self.wide != self.spans.len() {
+            return None;
+        }
+        let mut first = u32::MAX;
+        let mut last = 0;
+        for span in &self.spans {
+            if span.size != PAGE || mem.page_flags(span.start)? & (RW | EXEC) != RW {
+                return None;
+            }
+            first = first.min(span.start);
+            last = last.max(span.start);
+        }
+        // Distinct pages (one per slot) exactly cover the interval.
+        if last - first != (self.wide as u32 - 1) * PAGE {
+            return None;
+        }
+        for span in &self.spans {
+            let idx = span.entry();
+            header[idx] = span.start;
+            header[idx + 1] = PAGE | u32::from(RW);
+            header[idx + 2] = span.start - first;
+        }
+        Some((first, self.wide * PAGE as usize))
     }
 
     pub fn stage(&self, mem: &Memory, header: &mut [u32; HEADER], data: &mut Vec<u8>) {

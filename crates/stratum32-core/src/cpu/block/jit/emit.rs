@@ -2,6 +2,7 @@
 //! only the register header and validated page copies in private scratch.
 mod memory;
 mod region;
+mod x87;
 
 use super::super::{Block, BlockInterpreter, Kind, Op, ESP};
 use super::pages;
@@ -56,6 +57,16 @@ fn access(op: &Op) -> bool {
             | PushR
             | PushI
             | PopR
+            | FldM32
+            | FldM64
+            | FildM32
+            | FildM64
+            | FstM32
+            | FstpM32
+            | FstpM64
+            | FopM32
+            | FcomM32
+            | FcomM64
     )
 }
 
@@ -94,7 +105,7 @@ pub(super) fn prefix(block: &Block) -> &[Op] {
                     | IncM
                     | DecM
                     | NotR
-            )
+            ) || x87::supports(op)
         })
         .count();
     &block.ops[..n]
@@ -237,6 +248,9 @@ fn instruction(f: &mut Function, op: &Op, previous: Option<&Op>, ip: u32, retire
     use Kind::*;
     let reg = GPR + u32::from(op.r);
     let mut i = f.instructions();
+    if x87::supports(op) {
+        x87::check(&mut i, op, ip, retired, exit);
+    }
     if access(op) {
         // An adjacent MOV store changes no addressing registers and its
         // write guard implies READ for the entire operand. Reuse its checked
@@ -336,18 +350,27 @@ fn instruction(f: &mut Function, op: &Op, previous: Option<&Op>, ip: u32, retire
                 .local_set(reg);
         }
         AluRR | AluRI | AluRM | AluMR | AluMI | IncR | DecR | IncM | DecM => alu(f, op, reg),
+        _ if x87::supports(op) => x87::emit(&mut i, op),
         _ => unreachable!(),
     }
 }
 
-pub(super) fn module(decoder: &BlockInterpreter, root: usize) -> Option<Vec<u8>> {
-    let mut f = Function::new([(SLOT, I32)]);
+fn side_exit(i: &mut InstructionSink, ip: u32, retired: u32, exit: u32) {
+    i.i32_const(ip as i32)
+        .local_set(IP)
+        .local_get(RAN)
+        .i32_const(retired as i32)
+        .i32_add()
+        .local_set(RAN)
+        .br(exit + 1);
+}
+
+pub(super) fn module(decoder: &BlockInterpreter, root: usize) -> Option<(Vec<u8>, bool)> {
+    let mut f = Function::new([(x87::LAST_I32, I32), (2, wasm_encoder::ValType::F64)]);
     for r in GPR..=LINKS {
         f.instructions().i32_const(0).i32_load(slot(r)).local_set(r);
     }
-    if !region::emit(&mut f, decoder, root) {
-        return None;
-    }
+    let x87 = region::emit(&mut f, decoder, root)?;
     let mut i = f.instructions();
     for r in GPR..=LINKS {
         i.i32_const(0).local_get(r).i32_store(slot(r));
@@ -380,5 +403,5 @@ pub(super) fn module(decoder: &BlockInterpreter, root: usize) -> Option<Vec<u8>>
         .section(&functions)
         .section(&exports)
         .section(&code);
-    Some(module.finish())
+    Some((module.finish(), x87))
 }
