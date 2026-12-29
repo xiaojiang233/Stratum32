@@ -250,6 +250,9 @@ impl Machine {
                     if !bridge::try_raise_hardware(self, &err)? {
                         return Err(err);
                     }
+                    // Dispatching SEH did not retire the faulting instruction.
+                    // Keep single-step accounting consistent with run_blocks.
+                    return Ok(self.state);
                 }
             }
         }

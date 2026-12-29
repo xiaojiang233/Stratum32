@@ -4,6 +4,8 @@ mod fpu;
 mod mmx;
 mod sse;
 
+#[cfg(target_arch = "wasm32")]
+pub use block::jit::{JitStats, WasmJit};
 pub use block::BlockInterpreter;
 
 use crate::{memory::Memory, Result};
@@ -116,7 +118,14 @@ impl CpuBackend for Interpreter {
     fn step(&mut self, cpu: &mut Cpu, mem: &mut Memory) -> Result<()> {
         let ip = cpu.eip;
         let bytes = mem.fetch(ip).map_err(|e| format!("EIP={ip:#010x}: {e}"))?;
-        let ins = Decoder::with_ip(32, bytes, ip as u64, DecoderOptions::NONE).decode();
+        let mut decoder = Decoder::with_ip(32, bytes, ip as u64, DecoderOptions::NONE);
+        let ins = decoder.decode();
+        if bytes.len() < 15 && decoder.last_error() == iced_x86::DecoderError::NoMoreBytes {
+            // A missing continuation byte faults on the next page. Do not
+            // report #UD or probe that page for a complete instruction.
+            mem.fetch(ip + bytes.len() as u32)
+                .map_err(|e| format!("EIP={ip:#010x}: {e}"))?;
+        }
         let mut next = cpu.clone();
         match next.execute(mem, &ins) {
             Ok(()) => {

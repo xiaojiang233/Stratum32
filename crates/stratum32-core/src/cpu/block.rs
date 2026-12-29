@@ -1,6 +1,8 @@
 //! Basic-block micro-op interpreter with code-generation invalidation,
 //! direct block linking, lazy arithmetic flags, and bulk REP string ops.
 use super::{alu::*, Cpu, CpuBackend, EAX, EBP, ECX, EDI, EDX, ESI, ESP};
+#[cfg(target_arch = "wasm32")]
+pub(super) mod jit;
 use crate::{memory::Memory, Result};
 use iced_x86::{ConditionCode, Decoder, DecoderOptions, Instruction, Mnemonic, OpKind, Register};
 
@@ -211,7 +213,12 @@ impl LazyFlags {
         self.op = FlagOp::None;
     }
     #[inline(always)]
-    fn record_alu(&mut self, sub: u8, w: usize, a: u32, b: u32) -> u32 {
+    fn record_alu(&mut self, eflags: &mut u32, sub: u8, w: usize, a: u32, b: u32) -> u32 {
+        // Logic leaves AF undefined on x86. Match Cpu::alu's policy of
+        // preserving it, including when the previous writer is still lazy.
+        if sub >= 3 && !matches!(self.op, FlagOp::None | FlagOp::Logic) {
+            *eflags = (*eflags & !AF) | ((self.lhs ^ self.rhs ^ self.res) & AF);
+        }
         let m = width_mask(w);
         let a = a & m;
         let b = b & m;
@@ -1326,7 +1333,7 @@ impl CpuBackend for BlockInterpreter {
                         let sub = op.sub();
                         let a = read_gpr(&cpu.regs, op.r as usize, w);
                         let b = read_gpr(&cpu.regs, op.b as usize, w);
-                        let v = lflags.record_alu(sub, w, a, b);
+                        let v = lflags.record_alu(&mut cpu.eflags, sub, w, a, b);
                         if sub != 2 && sub != 6 {
                             write_gpr(&mut cpu.regs, op.r as usize, w, v);
                         }
@@ -1336,7 +1343,7 @@ impl CpuBackend for BlockInterpreter {
                         let w = op.w();
                         let sub = op.sub();
                         let a = read_gpr(&cpu.regs, op.r as usize, w);
-                        let v = lflags.record_alu(sub, w, a, op.imm);
+                        let v = lflags.record_alu(&mut cpu.eflags, sub, w, a, op.imm);
                         if sub != 2 && sub != 6 {
                             write_gpr(&mut cpu.regs, op.r as usize, w, v);
                         }
@@ -1348,7 +1355,7 @@ impl CpuBackend for BlockInterpreter {
                         let a = read_gpr(&cpu.regs, op.r as usize, w);
                         let ea = op.ea(&cpu.regs, cpu.fs_base);
                         load_w(mem, ea, w).map(|b| {
-                            let v = lflags.record_alu(sub, w, a, b);
+                            let v = lflags.record_alu(&mut cpu.eflags, sub, w, a, b);
                             if sub != 2 && sub != 6 {
                                 write_gpr(&mut cpu.regs, op.r as usize, w, v);
                             }
@@ -1361,7 +1368,7 @@ impl CpuBackend for BlockInterpreter {
                         let ea = op.ea(&cpu.regs, cpu.fs_base);
                         load_w(mem, ea, w).and_then(|a| {
                             let b = read_gpr(&cpu.regs, op.r as usize, w);
-                            let v = lflags.record_alu(sub, w, a, b);
+                            let v = lflags.record_alu(&mut cpu.eflags, sub, w, a, b);
                             if sub != 2 && sub != 6 {
                                 store_w(mem, ea, w, v)
                             } else {
@@ -1375,7 +1382,7 @@ impl CpuBackend for BlockInterpreter {
                         let sub = op.sub();
                         let ea = op.ea(&cpu.regs, cpu.fs_base);
                         load_w(mem, ea, w).and_then(|a| {
-                            let v = lflags.record_alu(sub, w, a, op.imm);
+                            let v = lflags.record_alu(&mut cpu.eflags, sub, w, a, op.imm);
                             if sub != 2 && sub != 6 {
                                 store_w(mem, ea, w, v)
                             } else {
@@ -1476,7 +1483,7 @@ impl CpuBackend for BlockInterpreter {
                     Kind::NegR => {
                         let w = op.w();
                         let a = read_gpr(&cpu.regs, op.r as usize, w);
-                        let v = lflags.record_alu(1, w, 0, a);
+                        let v = lflags.record_alu(&mut cpu.eflags, 1, w, 0, a);
                         write_gpr(&mut cpu.regs, op.r as usize, w, v);
                         Ok(())
                     }
@@ -1883,6 +1890,22 @@ mod tests {
         assert_eq!(c1.eflags, c2.eflags, "eflags mismatch");
         assert_eq!(c1.eip, c2.eip, "eip mismatch");
         (c1, m1)
+    }
+
+    #[test]
+    fn logic_preserves_pending_auxiliary_carry() {
+        // INC followed by two logic ops, with AF being set or cleared.
+        for (before, flags, after) in [(15, 0, AF), (16, AF, 0)] {
+            let (c, _) = run_both(
+                &[0x40, 0x31, 0xda, 0x85, 0xc0],
+                |c, _| {
+                    c.regs[EAX] = before;
+                    c.eflags |= flags;
+                },
+                3,
+            );
+            assert_eq!(c.eflags & AF, after);
+        }
     }
 
     #[test]

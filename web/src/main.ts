@@ -478,6 +478,7 @@ function load(file: Resource, mounts: Map<string, Resource>, folder?: MountedFol
       mountFolder(next, folder);
       trace.checked = false;
     }
+    if (new URLSearchParams(location.search).get('jit') === '1') next.set_cpu_backend('jit');
     next.set_trace(trace.checked);
     applyResolution(next);
     for (const resource of mounts.values()) next.mount(resource.name, resource.bytes);

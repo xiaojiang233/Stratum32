@@ -39,13 +39,16 @@ pub(crate) fn try_raise_hardware(m: &mut Machine, err: &str) -> Result<bool> {
         (0xc000_0094, Vec::new())
     } else if err.contains("#DE quotient overflow") {
         (0xc000_0095, Vec::new())
-    } else if err.contains("access violation at ") {
-        let addr = parse_hex_after(err, "access violation at ").unwrap_or(0);
+    } else if let Some(addr) = parse_hex_after(err, "access violation at ")
+        .or_else(|| parse_hex_after(err, "memory out of bounds at "))
+    {
         let req = parse_hex_after(err, "required ").unwrap_or(0);
-        (0xc000_0005, vec![(req & 2 != 0) as u32, addr])
-    } else if err.contains("memory out of bounds at ") {
-        let addr = parse_hex_after(err, "memory out of bounds at ").unwrap_or(0);
-        (0xc000_0005, vec![0, addr])
+        let kind = if req & u32::from(crate::memory::EXEC) != 0 {
+            8 // execute
+        } else {
+            (req & u32::from(crate::memory::WRITE) != 0) as u32
+        };
+        (0xc000_0005, vec![kind, addr])
     } else {
         return Ok(false);
     };

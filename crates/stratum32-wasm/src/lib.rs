@@ -7,8 +7,33 @@ extern "C" {
     fn rasterize(text: &str, height: u32, bold: bool) -> Vec<u8>;
 }
 
+#[cfg(target_arch = "wasm32")]
+#[derive(Default)]
+struct Backend {
+    name: String,
+    stats: Vec<std::rc::Rc<std::cell::Cell<stratum32_core::cpu::JitStats>>>,
+}
+
+#[cfg(target_arch = "wasm32")]
+impl Backend {
+    fn install(&mut self, machine: &mut Machine) {
+        use stratum32_core::cpu::{BlockInterpreter, Interpreter, WasmJit};
+        match self.name.as_str() {
+            "jit" => {
+                let jit = WasmJit::default();
+                self.stats.push(jit.counters());
+                machine.set_backend(Box::new(jit));
+            }
+            "interpreter" => machine.set_backend(Box::new(Interpreter)),
+            _ => machine.set_backend(Box::<BlockInterpreter>::default()),
+        }
+    }
+}
+
 #[wasm_bindgen]
 pub struct Emulator {
+    #[cfg(target_arch = "wasm32")]
+    backend: Backend,
     procs: Vec<Machine>,
     active: usize,
     fg: usize,
@@ -60,6 +85,8 @@ impl Emulator {
         #[cfg(target_arch = "wasm32")]
         machine.set_font_renderer(rasterize);
         Ok(Self {
+            #[cfg(target_arch = "wasm32")]
+            backend: Backend::default(),
             procs: vec![machine],
             active: 0,
             fg: 0,
@@ -120,6 +147,32 @@ impl Emulator {
         self.procs[self.fg].dialog_open()
     }
 
+    #[cfg(target_arch = "wasm32")]
+    pub fn set_cpu_backend(&mut self, name: &str) -> Result<(), String> {
+        if !matches!(name, "block" | "interpreter" | "jit") {
+            return Err(format!("unknown CPU backend: {name}"));
+        }
+        self.backend.name = name.into();
+        self.backend.stats.clear();
+        for machine in &mut self.procs {
+            self.backend.install(machine);
+        }
+        Ok(())
+    }
+
+    /// Totals across processes: compiled blocks, JIT instructions, host failures.
+    #[cfg(target_arch = "wasm32")]
+    pub fn jit_stats(&self) -> Vec<f64> {
+        let mut totals = vec![0.0; 3];
+        for counters in &self.backend.stats {
+            let s = counters.get();
+            totals[0] += s.compiled as f64;
+            totals[1] += s.retired as f64;
+            totals[2] += s.failures as f64;
+        }
+        totals
+    }
+
     pub fn set_trace(&mut self, enabled: bool) {
         for p in &mut self.procs {
             p.trace = enabled;
@@ -162,7 +215,10 @@ impl Emulator {
             if let Some(mut child) = self.procs[self.active].spawn_pending()? {
                 child.enable_gpu();
                 #[cfg(target_arch = "wasm32")]
-                child.set_font_renderer(rasterize);
+                {
+                    child.set_font_renderer(rasterize);
+                    self.backend.install(&mut child);
+                }
                 self.procs.push(child);
                 self.fg = self.procs.len() - 1;
                 self.active = self.fg;

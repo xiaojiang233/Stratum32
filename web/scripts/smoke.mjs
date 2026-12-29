@@ -25,7 +25,8 @@ try {
     if (process.env.SCREEN_DIR)
       await page.screenshot({ path: process.env.SCREEN_DIR + '/' + name + '.png', fullPage: true });
   }
-  await page.goto(server.resolvedUrls.local[0] + '?demo=hello');
+  const jit = process.env.STRATUM32_JIT === '1';
+  await page.goto(server.resolvedUrls.local[0] + '?demo=hello' + (jit ? '&jit=1' : ''));
   await status('Ready');
   await page.evaluate(() => document.fonts.ready);
   await capture('ready');
@@ -110,7 +111,7 @@ try {
   await capture('mobile');
 
   await page.setViewportSize({ width: 1440, height: 900 });
-  await page.goto(server.resolvedUrls.local[0]);
+  await page.goto(server.resolvedUrls.local[0] + (jit ? '?jit=1' : ''));
   await status('Waiting for input');
   await page.evaluate(() => document.fonts.ready);
   assert.equal(await text('#display-title'), 'Controls Showcase');

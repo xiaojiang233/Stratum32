@@ -40,6 +40,9 @@ pub struct Memory {
     pages: Vec<u8>,
     kuser: Box<[u8; PAGE as usize]>,
     code_gen: u64,
+    // A backend may be reused with a different memory at the same generation.
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) identity: std::sync::Arc<()>,
 }
 
 impl Memory {
@@ -54,6 +57,8 @@ impl Memory {
             pages: vec![0; size / PAGE as usize],
             kuser: build_kuser_shared_data(),
             code_gen: 1,
+            #[cfg(target_arch = "wasm32")]
+            identity: std::sync::Arc::new(()),
         })
     }
 
@@ -76,12 +81,18 @@ impl Memory {
         let end = start
             .checked_add(len)
             .filter(|&end| end <= self.data.len())
-            .ok_or_else(|| format!("memory out of bounds at {addr:#010x}, length {len}"))?;
+            .ok_or_else(|| {
+                format!(
+                    "memory out of bounds at {:#010x}, length {len}, required {access:#x}",
+                    addr.max(self.size())
+                )
+            })?;
         if start != end && access != 0 {
             for page in start >> 12..=(end - 1) >> 12 {
                 if self.pages[page] & access != access {
                     return Err(format!(
-                        "access violation at {addr:#010x}, page {page:#x}, required {access:#x}"
+                        "access violation at {:#010x}, page {page:#x}, required {access:#x}",
+                        addr.max((page as u32) << 12)
                     ));
                 }
             }
