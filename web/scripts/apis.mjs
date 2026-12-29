@@ -85,12 +85,44 @@ function triangle() {
     });
 }
 
+const liveURL = 'https://registry.npmjs.org/is-number/latest';
+function downloader() {
+  return program({
+    kernel32: ['GetStdHandle','WriteFile','GetLastError','ExitProcess'],
+    wininet: ['InternetOpenA','InternetOpenUrlA','InternetReadFile','InternetCloseHandle'],
+  }, ({ call, emit, buf }) => {
+    const session = data + 80, response = data + 84, out = data + 88;
+    const count = data + 92, written = data + 96, chunk = data + 128;
+    buf.write(liveURL, 'ascii');
+    call('GetStdHandle', -11);
+    emit(...store(out));
+    call('InternetOpenA', 0, 1, 0, 0, 0);
+    emit(...store(session));
+    call('InternetOpenUrlA', mem(session), data, 0, 0, 0, 0);
+    emit(0x85,0xc0,0x75,13); // if successful skip the error exit
+    call('GetLastError');
+    call('ExitProcess',[0x50]);
+    emit(...store(response));
+    // Read 257-byte chunks until EOF. Echo guest bytes over the emulated
+    // standard handle so the test can compare them with the HTTP response.
+    call('InternetReadFile',mem(response),chunk,257,count);
+    emit(0x83,0x3d,...bytes(count),0,0x74,35);
+    call('WriteFile',mem(out),chunk,mem(count),written,0);
+    emit(0xeb, -71);
+    call('InternetCloseHandle',mem(response));
+    call('InternetCloseHandle',mem(session));
+    call('ExitProcess',0);
+  });
+}
+
 const server = await preview({ preview: { host: '127.0.0.1', port: 0 } });
 let browser;
 try {
   browser = await chromium.launch({
     channel: process.env.BROWSER_CHANNEL || 'chrome', headless: true,
     args: ['--enable-unsafe-swiftshader'],
+    proxy: process.env.STRATUM_TEST_PROXY
+      ? { server: process.env.STRATUM_TEST_PROXY, bypass: '127.0.0.1,localhost' } : undefined,
   });
   const page = await browser.newPage();
   const errors = [];
@@ -118,6 +150,43 @@ try {
   }), [320, 240, [255,0,0,255], [0,34,68,255]]);
   await wait('Exited (0)');
   console.log('D3D9 PE32 triangle and background pixels passed in WebGL2.');
+  const requests = [];
+  page.on('request', req => { if (req.url() === liveURL) requests.push(req); });
+  async function allow(site) {
+    await page.click('#current');
+    await page.fill('#internet-origin',site);
+    await page.press('#internet-origin','Enter');
+    await page.keyboard.press('Escape');
+  }
+  await load('offline.exe', downloader());
+  await page.click('#run');
+  await wait('Exited (12029)');
+  await load('denied.exe', downloader());
+  await allow('https://example.org');
+  await page.click('#run');
+  await wait('Exited (5)');
+  assert.equal(requests.length, 0);
+  console.log('WinINet offline and origin denial passed without requests.');
+  if (process.argv.includes('--live')) {
+    await load('internet.exe', downloader());
+    assert.equal(await page.inputValue('#internet-origin'), '');
+    await allow(new URL(liveURL).origin);
+    const response = page.waitForResponse(liveURL);
+    await page.click('#run');
+    const [received] = await Promise.all([response, wait('Exited (0)')]);
+    assert.equal(received.status(), 200);
+    const expected = await received.text();
+    assert.equal(JSON.parse(expected).name, 'is-number');
+    assert.equal(requests.length, 1);
+    const headers = await requests[0].allHeaders();
+    for (const key of ['referer','authorization','cookie']) assert.equal(headers[key], undefined);
+    const output = (await page.locator('#log .stdout span').allTextContents()).join('');
+    assert.equal(output, expected);
+    await page.click('#reset');
+    await wait('Ready');
+    assert.equal(await page.inputValue('#internet-origin'), '');
+    console.log('Live WinINet GET', received.status(), Buffer.byteLength(expected), 'matching bytes via PE32.');
+  }
   assert.deepEqual(errors, []);
 } finally {
   await browser?.close();

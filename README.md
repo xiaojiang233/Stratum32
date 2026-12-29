@@ -80,6 +80,7 @@ npm run dev
 - **Open folder** / 拖入目录：按需延迟只读挂载整个目录到 `C:\`。根目录仅含一个 `.exe` 时自动运行；含多个 `.exe` 时打开只读文件管理器供选择。
 - **Files**：打开只读 `C:\` 文件管理器，支持目录浏览、文本/图片/音频/十六进制预览及直接运行其中任意 `.exe`。
 - **分辨率切换器**：`Auto` 保留紧凑窗口。9 档固定分辨率从 640×480 到 1920×1080，切换时更新客体桌面、显示模式和全屏缓冲区。窗口化 D3D8/9 程序仍可指定自己的后备缓冲尺寸。
+- **联网** 默认离线。加载程序后点击文件名，在 WinINet 输入框填入一个 HTTPS 源，如 `https://registry.npmjs.org`，按回车后运行。仅允许该程序及其子进程向这个站点发 GET，目标需允许浏览器跨域访问。客体可以把挂载数据放入 URL，请只授权可信程序。清空输入框立即撤销，重置或换程序会清除授权。
 - **实验性 WASM JIT** 顶栏的 **JIT** 开关可在运行中切换后端，保留程序进度。首次默认关闭，使用 `BlockInterpreter`。浏览器会记住手动选择。打开链接时，`?jit=1` 或 `?jit=0` 优先于已保存的设置。热点循环支持跨块直连和常用 x87 浮点指令。稀疏访问每页先暂存 64 字节，密集访问可升级为 512 字节或整页，连续扫描会预取受检窗口。跨页操作数、写代码页等访问由解释器检查。
 - **控制与调试**：**Run** (`F5`)、**Pause** (`F6`)、**Step** (`F10`)、**Reset** (`Shift+F5`)、**API Trace** 开关、**HEX/DEC** 寄存器进制切换、全屏切换。挂载目录时自动关闭 `API Trace` 以提高吞吐，并将不超过 256 KiB 的 `.cfg`/`.ini`/`.sav`/`.save`/`.dat` 运行时修改按目录名存入 `localStorage`。
 
@@ -99,6 +100,8 @@ cd web
 npm run build
 npm run test:jit
 npm run test:apis
+# 可选，真实访问 npm 公共注册表，逐字节比较 PE 读到的 JSON
+npm run test:apis:live
 npm run bench:jit
 # 可选，使用解压后的官方 0.13 体验版。可加 BASELINE_PKG 指向旧版生成的 web/src/pkg
 GAME_DIR="/path/to/th06-trial" ROUNDS=3 npm run bench:th06
@@ -155,9 +158,10 @@ i686-w64-mingw32-clang -Os -mno-sse -nostdlib -fno-stack-protector fixtures/hell
 | [gdi32](crates/stratum32-core/src/hle/gdi32.rs) | 软件 DC（主窗口与次级表面）、画笔/画刷/调色板、文本（含宿主 Canvas 字体回退）、矩形/椭圆/线条、兼容位图、1–32 位 DIB、`BitBlt`/`StretchBlt`/`PatBlt` 常用光栅操作 |
 | [comctl32 / comdlg32 / shell32 / ole32 / oleaut32 / version / shlwapi / imm32](crates/stratum32-core/src/hle/mod.rs) | 常用通用控件初始化、文件/颜色对话框、Shell 辅助函数、最小 COM/OLE、版本查询、字符串/路径工具与 IME 兼容存根 |
 | [msvcrt](crates/stratum32-core/src/hle/msvcrt.rs) | Win2000 常用 `cdecl` CRT 子集：堆分配、`mem*`/`str*`/`wcs*`/`is*`/`to*`、变参 `printf`/`scanf`、stdio `FILE*`、数学、`rand`/`srand`、启动与退出回调 |
-| [winmm / advapi32 / wsock](crates/stratum32-core/src/hle/winmm.rs) | `timeGetTime`、`mmio*`（128 KiB 客体缓冲 + 延迟加载）、空多媒体设备安全回退、进程私有注册表及离线网络存根 |
+| [winmm / advapi32 / wsock](crates/stratum32-core/src/hle/winmm.rs) | `timeGetTime`、`mmio*`（128 KiB 客体缓冲 + 延迟加载）、空多媒体设备安全回退、进程私有注册表及离线 Winsock 存根 |
 | DirectX 7/8/9 ([dx](crates/stratum32-core/src/dx/mod.rs)) | `ddraw.dll`（DirectDraw 7 主/后备表面、调色板、裁剪器、脏矩形局部刷新、RGB565 快路径、`Blt`/`BltFast`、`Flip`、`GetDC`/`ReleaseDC`）、`d3d8.dll`（固定管线、双纹理、DXT1/3/5 解压、RenderTarget FBO → WebGL2）、`dinput8.dll`（键盘与手柄空枚举）、`dsound.dll`（含 `IDirectSoundNotify` 与 `AudioWorklet` 流式 PCM） |
 | Direct3D 9 | `Direct3DCreate9`、单适配器模式枚举、窗口与全屏设备、Reset、FVF、变换、纹理与表面、顶点和索引缓冲、UP 和索引绘制、Present。复用 WebGL2 固定管线。仅单设备、单主交换链和第 0 级贴图，不支持 MSAA、共享资源、D3D9Ex 或着色器字节码。 |
-| 边界 | 暂未实现可编程着色器、硬件 MIDI/CD 音轨合成、物理手柄与未注册 DLL（如 OpenGL/DirectShow/真实联网） |
+| [WinINet](crates/stratum32-core/src/hle/wininet.rs) | Web 端接受 `InternetOpenUrlA/W` 和 `InternetConnect` → `HttpOpenRequest` → `HttpSendRequest` 两种同步 GET 路径，支持状态码、类型、长度查询、分段读取和定位。禁用凭据、自定义请求头、重定向与上传。无通用 TCP/UDP。 |
+| 边界 | 暂未实现可编程着色器、硬件 MIDI/CD 音轨合成、物理手柄与未注册 DLL（如 OpenGL/DirectShow） |
 
 未知指令会报告 EIP 和指令字节，未知导入在调用时报告 EIP 与 `DLL!函数名`。请仅运行可信的自编译或本地自有程序。许可证采用 [MIT](LICENSE)。

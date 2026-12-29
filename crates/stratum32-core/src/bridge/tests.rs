@@ -2,6 +2,7 @@ use super::*;
 mod dx;
 mod gui;
 mod gui2;
+mod internet;
 mod m2;
 mod ntdll;
 mod stage34;

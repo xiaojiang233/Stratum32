@@ -1,4 +1,5 @@
 import './style.css';
+import { allowedOrigin, getInternet } from './internet';
 import {
   createIcons,
   BookOpen,
@@ -95,6 +96,34 @@ let lastPerf = 0,
   lastAudio = 0;
 let nextPresent = 0;
 let loading = false;
+const internet = el('internet-origin') as HTMLInputElement;
+let origin = '';
+let transfer: AbortController | undefined;
+function configureInternet() {
+  transfer?.abort();
+  origin = '';
+  try {
+    origin = allowedOrigin(internet.value);
+    el('net-policy').textContent = origin
+      ? 'Allowed for this program. URLs can expose mounted data. Clear to revoke.'
+      : 'Offline. Only grant access to trusted programs.';
+  } catch {
+    el('net-policy').textContent = 'Offline. Enter a public HTTPS origin without a path.';
+  }
+  vm?.set_internet_enabled(!!origin);
+}
+internet.oninput = () => {
+  // Revoke immediately when edited, grant only on change/Enter.
+  transfer?.abort();
+  origin = '';
+  vm?.set_internet_enabled(false);
+  el('net-policy').textContent = 'Offline. Press Enter to allow one trusted HTTPS site.';
+};
+internet.onchange = configureInternet;
+internet.onkeydown = e => {
+  e.stopPropagation();
+  if (e.key === 'Enter') internet.blur();
+};
 const help = el('help') as HTMLDialogElement;
 const log = el('log');
 const regs = ['EAX', 'ECX', 'EDX', 'EBX', 'ESP', 'EBP', 'ESI', 'EDI', 'EIP', 'EFLAGS', 'FS'];
@@ -154,7 +183,7 @@ function updateRegisters() {
 function controls() {
   const locked = busy || !vm;
   button('run').disabled = locked || running || finished;
-  button('step').disabled = locked || running || finished;
+  button('step').disabled = locked || running || finished || loading;
   button('pause').disabled = !running;
   button('reset').disabled = locked;
   button('open').disabled = button('current').disabled = busy || !ready;
@@ -279,8 +308,36 @@ connectInput(
   },
 );
 
+async function fetchGuest(target: Emulator, url: string) {
+  const request = new AbortController();
+  transfer = request;
+  loading = true;
+  status('Reading HTTPS');
+  try {
+    const reply = await getInternet(url, origin, request);
+    if (vm !== target) return;
+    target.complete_internet(reply.status, reply.type, reply.body, reply.error);
+    message(reply.error ? 'stderr' : 'info', reply.error
+      ? 'WinINet GET failed · ' + reply.error
+      : 'WinINet GET · HTTP ' + reply.status + ' · ' + reply.body.length + ' bytes');
+    if (!running) status('Paused');
+  } catch (e) {
+    if (vm === target) {
+      target.complete_internet(0, '', new Uint8Array(), 12030);
+      message('stderr', String(e));
+    }
+  } finally {
+    if (transfer === request) {
+      transfer = undefined;
+      loading = false;
+      controls();
+      schedule();
+    }
+  }
+}
+
 function advance(single: boolean) {
-  if (!vm) return;
+  if (!vm || loading) return;
   if (!single && performance.now() < wakeAt) {
     schedule();
     return;
@@ -322,12 +379,18 @@ function advance(single: boolean) {
           vm.sleep_ms !== undefined ||
           vm.exit_code !== undefined ||
           vm.requested() ||
+          vm.internet_request() ||
           performance.now() >= deadline
         )
           break;
       }
     }
     drain();
+    const url = vm.internet_request();
+    if (url !== undefined) {
+      void fetchGuest(vm, url);
+      return;
+    }
     const path = vm.requested();
     if (path && mountedFolder) {
       const target = vm;
@@ -498,6 +561,11 @@ function load(file: Resource, mounts: Map<string, Resource>, folder?: MountedFol
     next.free();
     throw e;
   }
+  if (transfer) {
+    transfer.abort();
+    transfer = undefined;
+    loading = false;
+  }
   vm?.free();
   mountedFolder = folder;
   programKey = relKey;
@@ -511,6 +579,8 @@ function load(file: Resource, mounts: Map<string, Resource>, folder?: MountedFol
   standby();
   idleSince = 0;
   vm = next;
+  internet.value = '';
+  configureInternet();
   program = file;
   resources = mounts;
   wakeAt = 0;

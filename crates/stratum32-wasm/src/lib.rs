@@ -117,6 +117,25 @@ impl Emulator {
             .or_else(|| self.procs[self.fg].vfs.request())
             .map(str::to_string)
     }
+    pub fn set_internet_enabled(&mut self, enabled: bool) {
+        for proc in &mut self.procs {
+            proc.set_internet_enabled(enabled);
+        }
+    }
+    pub fn internet_request(&self) -> Option<String> {
+        self.procs[self.active]
+            .internet_request()
+            .map(str::to_owned)
+    }
+    pub fn complete_internet(
+        &mut self,
+        status: u32,
+        content_type: &str,
+        body: &[u8],
+        error: u32,
+    ) -> bool {
+        self.procs[self.active].complete_internet(status, content_type, body, error)
+    }
     pub fn changed(&mut self) -> Option<String> {
         self.procs[self.fg].vfs.take_change()
     }
@@ -214,6 +233,10 @@ impl Emulator {
     }
 
     fn handle_post_step(&mut self) -> Result<(), String> {
+        // Preserve ownership of the pending thunk across an asynchronous GET.
+        if self.procs[self.active].internet_request().is_some() {
+            return Ok(());
+        }
         if let Some(spawn_path) = self.procs[self.active]
             .pending_spawn_path()
             .map(str::to_owned)
@@ -223,6 +246,7 @@ impl Emulator {
             }
             if let Some(mut child) = self.procs[self.active].spawn_pending()? {
                 child.enable_gpu();
+                child.set_internet_enabled(self.procs[self.active].internet_enabled());
                 #[cfg(target_arch = "wasm32")]
                 {
                     child.set_font_renderer(rasterize);

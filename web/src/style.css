@@ -1012,3 +1012,24 @@ ul {
     transition: none !important;
   }
 }
+
+.net-label,
+#net-policy {
+  display: block;
+  font-size: 11px;
+  line-height: 1.45;
+  color: #b7bfd4;
+}
+.net-label { margin-top: 12px; }
+#internet-origin {
+  display: block;
+  width: 100%;
+  margin: 5px 0;
+  padding: 6px;
+  color: inherit;
+  background: #111726;
+  border: 1px solid #414b61;
+  border-radius: 5px;
+  font: 11px var(--mono);
+}
+#internet-origin:focus { outline: 2px solid var(--accent); }

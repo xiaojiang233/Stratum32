@@ -72,6 +72,7 @@ pub enum Output {
 
 pub struct Machine {
     dx: dx::DirectX,
+    internet: hle::wininet::Internet,
     win: win::Process,
     pub cpu: Cpu,
     pub memory: Memory,
@@ -143,6 +144,7 @@ impl Machine {
         )?;
         let mut m = Self {
             dx: Default::default(),
+            internet: Default::default(),
             win: Default::default(),
             cpu: Cpu {
                 fs_base: runtime::TEB,

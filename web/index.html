@@ -39,6 +39,10 @@
           <div id="files" popover>
             <h3>Virtual drive · C:\</h3>
             <ul id="filelist"></ul>
+            <label class="net-label" for="internet-origin">WinINet · Allow HTTPS GET from</label>
+            <input id="internet-origin" type="url" placeholder="Offline · https://example.org"
+              autocomplete="off" autocapitalize="none" spellcheck="false" />
+            <small id="net-policy">Offline. Only grant access to trusted programs.</small>
             <button id="explorer-pop"><i data-lucide="hard-drive"></i>Browse C:\ (Read-only)</button>
             <button id="showcase"><i data-lucide="monitor"></i>Controls Showcase · GUI</button>
             <button id="sample"><i data-lucide="terminal"></i>Hello · Console</button>
@@ -158,7 +162,7 @@
         </p>
         <p>
           点击文件名可切换 GUI 和控制台示例。将一个 PE32 程序和资源拖入页面，或用 Open files
-          选择，然后点击 Run。文件只在本地处理。Reset 会重新载入原始文件，丢弃运行时改动。
+          选择，然后点击 Run。默认离线。点击文件名，输入一个 HTTPS 站点并按回车，可允许当前程序向该站点发送 GET。程序能把已挂载的数据写进 URL，请只给可信程序授权。清空输入框即可关闭。Reset 会清除授权并重新载入原始文件。
         </p>
         <p>
           顶栏的 JIT 开关可在运行中切换 CPU 后端，保留程序进度。开启后会尝试将热点循环编译为

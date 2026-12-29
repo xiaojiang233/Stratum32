@@ -13,6 +13,7 @@ mod user32;
 mod version;
 pub(crate) mod win2k;
 mod win2k_user;
+pub(crate) mod wininet;
 pub(crate) mod winmm;
 mod wsock;
 use crate::{
@@ -35,6 +36,7 @@ pub(crate) fn is_builtin_dll(name: &str) -> bool {
             | "shlwapi.dll"
             | "ole32.dll"
             | "oleaut32.dll"
+            | "wininet.dll"
             | "winmm.dll"
             | "version.dll"
             | "ws2_32.dll"
@@ -64,6 +66,7 @@ pub(crate) fn signature(s: &Symbol) -> Option<(Abi, u32)> {
             };
             (abi, n)
         }),
+        "wininet.dll" => wininet::argc(&s.name).map(|n| (Abi::Stdcall, n)),
         "winmm.dll" => winmm::argc(&s.name).map(|n| (Abi::Stdcall, n)),
         "gdi32.dll" => gdi32::argc(&s.name).map(|n| (Abi::Stdcall, n)),
         "msvcrt.dll" => msvcrt::argc(&s.name).map(|n| (Abi::Cdecl, n)),
@@ -188,6 +191,7 @@ pub(crate) fn invoke(m: &mut Machine, s: &Symbol, args: &[u32]) -> Result<Action
         "ntdll.dll" => ntdll::invoke(m, &s.name, args).map(Action::Return),
         "kernel32.dll" => kernel32::invoke(m, &s.name, args).map(Action::Return),
         "user32.dll" => user32::invoke(m, &s.name, args),
+        "wininet.dll" => wininet::invoke(m, &s.name, args),
         "winmm.dll" => winmm::invoke(m, &s.name, args).map(Action::Return),
         "gdi32.dll" => gdi32::invoke(m, &s.name, args).map(Action::Return),
         "msvcrt.dll" => msvcrt::invoke(m, &s.name, args),
