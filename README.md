@@ -153,10 +153,10 @@ i686-w64-mingw32-clang -Os -mno-sse -nostdlib -fno-stack-protector fixtures/hell
 | CPU | 整数运算、位/移位、控制流、串指令、平坦模式段寄存器、x87 浮点、MMX1、`CPUID`/`RDTSC` 与常用 SSE/SSE2（默认 `BlockInterpreter` 基本块微指令后端） |
 | 进程与调度 | 协作式多线程（独立 256 KiB 栈/TEB/消息队列）、多进程派生（`CreateProcessA/W` + 共享 IPC）、`FS:[0]` SEH 异常链与 `#DE`/AV 硬件异常派发、确定性虚拟时钟与独立音频时钟 |
 | [ntdll](crates/stratum32-core/src/hle/ntdll.rs) | i386 用户态 `Nt*` / `Zw*` 入口，支持当前进程虚拟内存、进程与线程基本信息、系统基本信息、计时和关闭句柄，另含 `Rtl*` 堆、版本和线程错误码操作 |
-| [kernel32 / win2k](crates/stratum32-core/src/hle/win2k.rs) | 模块加载与释放、内存、同步文件 I/O、内存映射、INI 读写、通配搜索、延迟 VFS、事件/线程/互斥量/`WaitFor*`、`Interlocked*`、环境与错误码 |
+| [kernel32 / win2k](crates/stratum32-core/src/hle/win2k.rs) | 模块加载与释放、内存、同步文件 I/O、内存映射、INI 读写、英日日期时间格式（A/W）、闰日校验、通配搜索、延迟 VFS、事件/线程/互斥量/`WaitFor*`、`Interlocked*`、环境与错误码 |
 | [user32 / win2k_user / controls](crates/stratum32-core/src/hle/user32.rs) | 多顶层窗口与 Z 序、模态/非模态与 `WS_CHILD` 透明对话框（含 `DWL_DLGPROC`）、子控件子类化与更新矩形（`InvalidateRect`/`GetUpdateRect`/`ValidateRect`/`BeginPaint`/`UpdateWindow`）、`WM_ACTIVATEAPP`/`WM_ACTIVATE`/`WM_DRAWITEM`、菜单、定时器、剪贴板、常见标准与通用控件 |
 | [gdi32](crates/stratum32-core/src/hle/gdi32.rs) | 软件 DC（主窗口与次级表面）、画笔/画刷/调色板、文本（含宿主 Canvas 字体回退）、矩形/椭圆/线条、兼容位图、1–32 位 DIB、`BitBlt`/`StretchBlt`/`PatBlt` 常用光栅操作 |
-| [comctl32 / comdlg32 / shell32 / ole32 / oleaut32 / version / shlwapi / imm32](crates/stratum32-core/src/hle/mod.rs) | 常用通用控件初始化、文件/颜色对话框、Shell 辅助函数、最小 COM/OLE、版本查询、字符串/路径工具与 IME 兼容存根 |
+| [comctl32 / comdlg32 / shell32 / ole32 / oleaut32 / version / shlwapi / imm32](crates/stratum32-core/src/hle/mod.rs) | 常用通用控件初始化、文件/颜色对话框、Shell 辅助函数、最小 COM/OLE、版本查询、盘符、UNC、路径合并与规范化、文件扩展名和命令行参数（ANSI 按 CP932、宽字符按 UTF-16 计算地址）与 IME 兼容存根 |
 | [msvcrt](crates/stratum32-core/src/hle/msvcrt.rs) | Win2000 常用 `cdecl` CRT 子集：堆分配、`mem*`/`str*`/`wcs*`/`is*`/`to*`、变参 `printf`/`scanf`、stdio `FILE*`、数学、`rand`/`srand`、启动与退出回调 |
 | [winmm / advapi32 / wsock](crates/stratum32-core/src/hle/winmm.rs) | `timeGetTime`、`mmio*`（128 KiB 客体缓冲 + 延迟加载）、浏览器 WinMM MIDI 输出（基础波形、16 通道、32 复音、无外置音色库），手柄与 waveOut 无设备回退、进程私有注册表及离线 Winsock 存根 |
 | DirectX 7/8/9 ([dx](crates/stratum32-core/src/dx/mod.rs)) | `ddraw.dll`（DirectDraw 7 主/后备表面、调色板、裁剪器、脏矩形局部刷新、RGB565 快路径、`Blt`/`BltFast`、`Flip`、`GetDC`/`ReleaseDC`）、`d3d8.dll`（固定管线、双纹理、DXT1/3/5 解压、RenderTarget FBO → WebGL2）、`dinput8.dll`（键盘与手柄空枚举）、`dsound.dll`（含 `IDirectSoundNotify` 与 `AudioWorklet` 流式 PCM） |

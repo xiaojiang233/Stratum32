@@ -1,10 +1,12 @@
 //! High-frequency Windows 2000 kernel32.dll services:
 //! INI profiles, directory search/metadata, file mappings, sync/atomics, env, and lstr*.
+mod calendar;
 use crate::{
     vfs::{FindEntry, Handle},
     win::{ansi, copy_a, fail},
     Machine, Result,
 };
+pub(crate) use calendar::now as clock_fields;
 
 #[derive(Clone)]
 pub(crate) struct MappedView {
@@ -240,6 +242,8 @@ pub(crate) fn argc(n: &str) -> Option<u32> {
         | "CompareStringA"
         | "CompareStringW"
         | "GetTimeFormatA"
+        | "GetTimeFormatW"
+        | "GetDateFormatW"
         | "GetDateFormatA" => 6,
         "FormatMessageA" | "FormatMessageW" => 7,
         "GetDiskFreeSpaceA" | "GetDiskFreeSpaceW" => 5,
@@ -1847,20 +1851,7 @@ pub(crate) fn invoke(m: &mut Machine, n: &str, a: &[u32]) -> Result<u32> {
         }
         "SetConsoleMode" => Ok(1),
         "GetSystemTime" => {
-            let t = m.clock_us / 1000;
-            for (i, x) in [
-                2020u16,
-                1,
-                3,
-                1,
-                ((t / 3_600_000) % 24) as u16,
-                ((t / 60_000) % 60) as u16,
-                ((t / 1000) % 60) as u16,
-                (t % 1000) as u16,
-            ]
-            .into_iter()
-            .enumerate()
-            {
+            for (i, x) in clock_fields(m.clock_us).into_iter().enumerate() {
                 m.memory.write_u16(a[0] + i as u32 * 2, x)?;
             }
             Ok(0)
@@ -1881,6 +1872,9 @@ pub(crate) fn invoke(m: &mut Machine, n: &str, a: &[u32]) -> Result<u32> {
         }
         "FileTimeToSystemTime" => {
             let ft = u64::from_le_bytes(m.memory.bytes(a[0], 8)?.try_into().unwrap());
+            if ft > i64::MAX as u64 {
+                return fail(m, 87, 0);
+            }
             let (year, month, dow, day, hour, min, sec, ms) = filetime_to_ymdhms(ft);
             for (i, x) in [year, month, dow, day, hour, min, sec, ms]
                 .into_iter()
@@ -1892,25 +1886,43 @@ pub(crate) fn invoke(m: &mut Machine, n: &str, a: &[u32]) -> Result<u32> {
         }
         "SystemTimeToFileTime" => {
             let rd = |i: u32| m.memory.read_u16(a[0] + i * 2);
-            let ft = ymdhms_to_filetime(rd(0)?, rd(1)?, rd(3)?, rd(4)?, rd(5)?, rd(6)?, rd(7)?);
+            let Some(ft) = calendar::checked_filetime([
+                rd(0)?,
+                rd(1)?,
+                rd(3)?,
+                rd(4)?,
+                rd(5)?,
+                rd(6)?,
+                rd(7)?,
+            ]) else {
+                return fail(m, 87, 0);
+            };
             m.memory.write(a[1], &ft.to_le_bytes())?;
             Ok(1)
         }
         "DosDateTimeToFileTime" => {
             let (date, time) = (a[0] as u16, a[1] as u16);
             let year = 1980 + ((date >> 9) & 0x7f);
-            let month = ((date >> 5) & 0x0f).max(1);
-            let day = (date & 0x1f).max(1);
+            let month = (date >> 5) & 0x0f;
+            let day = date & 0x1f;
             let hour = (time >> 11) & 0x1f;
             let min = (time >> 5) & 0x3f;
             let sec = (time & 0x1f) * 2;
-            let ft = ymdhms_to_filetime(year, month, day, hour, min, sec, 0);
+            let Some(ft) = calendar::checked_filetime([year, month, day, hour, min, sec, 0]) else {
+                return fail(m, 87, 0);
+            };
             m.memory.write(a[2], &ft.to_le_bytes())?;
             Ok(1)
         }
         "FileTimeToDosDateTime" => {
             let ft = u64::from_le_bytes(m.memory.bytes(a[0], 8)?.try_into().unwrap());
+            if ft > i64::MAX as u64 {
+                return fail(m, 87, 0);
+            }
             let (year, month, _, day, hour, min, sec, _) = filetime_to_ymdhms(ft);
+            if !(1980..=2107).contains(&year) {
+                return fail(m, 87, 0);
+            }
             let y = year.saturating_sub(1980).min(127);
             let date = (y << 9) | ((month & 0xf) << 5) | (day & 0x1f);
             let time = ((hour & 0x1f) << 11) | ((min & 0x3f) << 5) | ((sec / 2) & 0x1f);
@@ -2139,44 +2151,8 @@ pub(crate) fn invoke(m: &mut Machine, n: &str, a: &[u32]) -> Result<u32> {
                 std::cmp::Ordering::Greater => 3,
             })
         }
-        "GetTimeFormatA" => {
-            let t = m.clock_us / 1000;
-            let (hh, mm, ss) = if a[2] != 0 {
-                (
-                    m.memory.read_u16(a[2] + 8)?,
-                    m.memory.read_u16(a[2] + 10)?,
-                    m.memory.read_u16(a[2] + 12)?,
-                )
-            } else {
-                (
-                    ((t / 3_600_000) % 24) as u16,
-                    ((t / 60_000) % 60) as u16,
-                    ((t / 1000) % 60) as u16,
-                )
-            };
-            let s = format!("{hh:02}:{mm:02}:{ss:02}");
-            if a[5] == 0 {
-                Ok(s.len() as u32 + 1)
-            } else {
-                Ok(copy_a(m, &s, a[4], a[5])? + 1)
-            }
-        }
-        "GetDateFormatA" => {
-            let (yr, mo, dy) = if a[2] != 0 {
-                (
-                    m.memory.read_u16(a[2])?,
-                    m.memory.read_u16(a[2] + 2)?,
-                    m.memory.read_u16(a[2] + 6)?,
-                )
-            } else {
-                (2000u16, 2u16, 17u16)
-            };
-            let s = format!("{mo:02}/{dy:02}/{yr:04}");
-            if a[5] == 0 {
-                Ok(s.len() as u32 + 1)
-            } else {
-                Ok(copy_a(m, &s, a[4], a[5])? + 1)
-            }
+        "GetTimeFormatA" | "GetTimeFormatW" | "GetDateFormatA" | "GetDateFormatW" => {
+            calendar::format(m, n, a)
         }
         _ => Err(format!("unimplemented API kernel32.dll!{n}")),
     }
@@ -2196,10 +2172,9 @@ fn days_in_month(y: i64, m: i64) -> i64 {
 }
 
 fn ymdhms_to_filetime(y: u16, mo: u16, d: u16, h: u16, mi: u16, s: u16, ms: u16) -> u64 {
-    let mut days = 0i64;
-    for yr in 1601..y as i64 {
-        days += if is_leap(yr) { 366 } else { 365 };
-    }
+    let prev = i64::from(y) - 1;
+    let leap_count = |x: i64| x / 4 - x / 100 + x / 400;
+    let mut days = (prev - 1600) * 365 + leap_count(prev) - leap_count(1600);
     for m in 1..mo as i64 {
         days += days_in_month(y as i64, m);
     }
@@ -2219,7 +2194,8 @@ fn filetime_to_ymdhms(ft: u64) -> (u16, u16, u16, u16, u16, u16, u16, u16) {
     let hour = (total_h % 24) as u16;
     let mut days = (total_h / 24) as i64;
     let dow = ((days + 1) % 7) as u16; // 1601-01-01 was Monday (1)
-    let mut y = 1601i64;
+    let mut y = 1601 + days / 146_097 * 400;
+    days %= 146_097;
     loop {
         let len = if is_leap(y) { 366 } else { 365 };
         if days < len {

@@ -1413,3 +1413,133 @@ fn char_case_inplace_pushad_popad_and_win2k_absent_proc() {
     );
     assert_eq!(m.memory.read_u32(bits + 680).unwrap(), 1);
 }
+
+#[test]
+fn shlwapi_paths_keep_stdcall_stack_cp932_offsets_and_unc_roots() {
+    let mut m = machine();
+    let p = 0x16000;
+    let q = p + 1024;
+    let path = |m: &mut Machine, name: &str, args: &[u32]| {
+        invoke_checked(m, "shlwapi.dll", name, args, Abi::Stdcall)
+    };
+    let wide = |m: &mut Machine, at: u32, s: &str| {
+        m.memory
+            .write(
+                at,
+                &s.encode_utf16()
+                    .chain([0])
+                    .flat_map(u16::to_le_bytes)
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap()
+    };
+    wide(&mut m, p, r#""C:\Program Files\demo.exe" -arg"#);
+    let args = path(&mut m, "PathGetArgsW", &[p]);
+    assert_eq!(m.memory.string(args, true).unwrap(), "-arg");
+    path(&mut m, "PathRemoveArgsW", &[p]);
+    path(&mut m, "PathUnquoteSpacesW", &[p]);
+    assert_eq!(path(&mut m, "PathGetDriveNumberW", &[p]), 2);
+    assert_eq!(path(&mut m, "PathSkipRootW", &[p]), p + 6);
+    path(&mut m, "PathRemoveExtensionW", &[p]);
+    assert_eq!(m.memory.string(p, true).unwrap(), r"C:\Program Files\demo");
+    wide(&mut m, q, ".dat");
+    assert_eq!(path(&mut m, "PathAddExtensionW", &[p, q]), 1);
+    assert_eq!(path(&mut m, "PathAddExtensionW", &[p, q]), 0);
+    path(&mut m, "PathQuoteSpacesW", &[p]);
+    assert_eq!(
+        m.memory.string(p, true).unwrap(),
+        r#""C:\Program Files\demo.dat""#
+    );
+    // 表 contains a CP932 trail byte equal to ASCII backslash.
+    let raw = encoding_rs::SHIFT_JIS.encode("C:\\表.exe\0").0;
+    m.memory.write(p, &raw).unwrap();
+    assert_eq!(path(&mut m, "PathFindFileNameA", &[p]), p + 3);
+    assert_eq!(path(&mut m, "PathFindExtensionA", &[p]), p + 5);
+    path(&mut m, "PathRemoveExtensionA", &[p]);
+    assert_eq!(crate::win::ansi(&m, p).unwrap(), r"C:\表");
+    wide(&mut m, p, r"\\host\share\a\..\..\b");
+    assert_eq!(path(&mut m, "PathCanonicalizeW", &[q, p]), 1);
+    assert_eq!(m.memory.string(q, true).unwrap(), r"\\host\share\b");
+    assert_eq!(path(&mut m, "PathIsSameRootW", &[p, q]), 1);
+    assert_eq!(path(&mut m, "PathStripToRootW", &[q]), 1);
+    assert_eq!(path(&mut m, "PathIsRootW", &[q]), 1);
+    assert_eq!(path(&mut m, "PathRemoveFileSpecW", &[q]), 0);
+    assert_eq!(path(&mut m, "PathBuildRootA", &[p, 2]), p);
+    assert_eq!(path(&mut m, "PathIsDirectoryA", &[p]), 1);
+    m.memory.write(p, &[b'x'; 259]).unwrap();
+    m.memory.write_u8(p + 259, 0).unwrap();
+    m.memory.write_u8(p + 260, 0x7f).unwrap();
+    assert_eq!(path(&mut m, "PathAddBackslashA", &[p]), 0);
+    assert_eq!(m.memory.read_u8(p + 260).unwrap(), 0x7f);
+}
+
+#[test]
+fn win2k_calendar_consistent_clock_formats_and_checked_conversion() {
+    let mut m = machine();
+    let p = 0x16000;
+    let out = p + 256;
+    let k = |m: &mut Machine, name: &str, args: &[u32]| {
+        invoke_checked(m, "kernel32.dll", name, args, Abi::Stdcall)
+    };
+    // 2020-01-01 plus 59 days crosses leap day at midnight.
+    m.clock_us = 59 * 86_400_000_000 + 13 * 3_600_000_000 + 9_000_000;
+    k(&mut m, "GetSystemTime", &[p]);
+    k(&mut m, "GetLocalTime", &[p + 32]);
+    assert_eq!(
+        m.memory.bytes(p, 16).unwrap(),
+        m.memory.bytes(p + 32, 16).unwrap()
+    );
+    assert_eq!(m.memory.read_u16(p + 6).unwrap(), 29);
+    assert_eq!(k(&mut m, "SystemTimeToFileTime", &[p, out]), 1);
+    let ticks = u64::from_le_bytes(m.memory.bytes(out, 8).unwrap().try_into().unwrap());
+    assert_eq!(ticks, 132_223_104_000_000_000 + m.clock_us / 1000 * 10000);
+    assert_eq!(k(&mut m, "FileTimeToSystemTime", &[out, p + 64]), 1);
+    assert_eq!(
+        m.memory.bytes(p, 16).unwrap(),
+        m.memory.bytes(p + 64, 16).unwrap()
+    );
+    let pat = p + 96;
+    let write_w = |m: &mut Machine, s: &str| {
+        m.memory
+            .write(
+                pat,
+                &s.encode_utf16()
+                    .chain([0])
+                    .flat_map(u16::to_le_bytes)
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap()
+    };
+    write_w(&mut m, "yyyy'-'MM'-'dd dddd");
+    let expected = "2020-02-29 Saturday";
+    let size = k(&mut m, "GetDateFormatW", &[0x409, 0, p, pat, 0, 0]);
+    assert_eq!(size as usize, expected.len() + 1);
+    m.memory.write_u32(out, 0xdeadbeef).unwrap();
+    assert_eq!(
+        k(&mut m, "GetDateFormatW", &[0x409, 0, p, pat, out, size - 1]),
+        0
+    );
+    assert_eq!(m.memory.read_u32(out).unwrap(), 0xdeadbeef);
+    assert_eq!(k(&mut m, "GetLastError", &[]), 122);
+    assert_eq!(
+        k(&mut m, "GetDateFormatW", &[0x409, 0, p, pat, out, size]),
+        size
+    );
+    assert_eq!(m.memory.string(out, true).unwrap(), expected);
+    write_w(&mut m, "tt h':'mm':'ss");
+    assert_eq!(
+        k(&mut m, "GetTimeFormatW", &[0x411, 0, p, pat, out, 32]),
+        11
+    );
+    assert_eq!(m.memory.string(out, true).unwrap(), "午後 1:00:09");
+    assert_eq!(k(&mut m, "GetTimeFormatA", &[0x409, 14, p, 0, out, 32]), 6);
+    assert_eq!(m.memory.string(out, false).unwrap(), "13:00");
+    // 1900 is not a leap year. Neither invalid input may change the output.
+    m.memory.write_u16(p, 1900).unwrap();
+    m.memory.write_u32(out, 0xdeadbeef).unwrap();
+    assert_eq!(k(&mut m, "SystemTimeToFileTime", &[p, out]), 0);
+    assert_eq!(k(&mut m, "GetLastError", &[]), 87);
+    m.memory.write(p, &(1u64 << 63).to_le_bytes()).unwrap();
+    assert_eq!(k(&mut m, "FileTimeToSystemTime", &[p, out]), 0);
+    assert_eq!(m.memory.read_u32(out).unwrap(), 0xdeadbeef);
+}

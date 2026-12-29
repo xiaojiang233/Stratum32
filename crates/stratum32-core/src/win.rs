@@ -431,21 +431,11 @@ pub fn invoke(m: &mut Machine, n: &str, a: &[u32]) -> Result<u32> {
             1
         }
         "GetLocalTime" => {
-            let t = m.clock_us / 1000;
-            for (i, x) in [
-                2020,
-                1,
-                3,
-                1,
-                (t / 3600000) % 24,
-                (t / 60000) % 60,
-                (t / 1000) % 60,
-                t % 1000,
-            ]
-            .into_iter()
-            .enumerate()
+            for (i, x) in crate::hle::win2k::clock_fields(m.clock_us)
+                .into_iter()
+                .enumerate()
             {
-                mem.write_u16(h + i as u32 * 2, x as u16)?;
+                mem.write_u16(h + i as u32 * 2, x)?;
             }
             0
         }
