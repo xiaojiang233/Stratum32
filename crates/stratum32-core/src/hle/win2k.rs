@@ -1,6 +1,7 @@
 //! High-frequency Windows 2000 kernel32.dll services:
 //! INI profiles, directory search/metadata, file mappings, sync/atomics, env, and lstr*.
 mod calendar;
+pub(crate) mod profile;
 use crate::{
     vfs::{FindEntry, Handle},
     win::{ansi, copy_a, fail},
@@ -180,10 +181,6 @@ pub(crate) fn argc(n: &str) -> Option<u32> {
         | "LocalReAlloc"
         | "FindResourceA"
         | "FindResourceW"
-        | "GetProfileIntA"
-        | "GetProfileIntW"
-        | "WriteProfileStringA"
-        | "WriteProfileStringW"
         | "OpenFile"
         | "DosDateTimeToFileTime"
         | "FileTimeToDosDateTime"
@@ -207,10 +204,6 @@ pub(crate) fn argc(n: &str) -> Option<u32> {
         | "_llseek" => 3,
         "GetFullPathNameA"
         | "GetFullPathNameW"
-        | "GetPrivateProfileIntA"
-        | "GetPrivateProfileIntW"
-        | "WritePrivateProfileStringA"
-        | "WritePrivateProfileStringW"
         | "WaitForMultipleObjects"
         | "CreateEventW"
         | "CreateSemaphoreA"
@@ -230,27 +223,16 @@ pub(crate) fn argc(n: &str) -> Option<u32> {
         | "GetOverlappedResult"
         | "PeekConsoleInputA"
         | "ReadConsoleInputA" => 4,
-        "MapViewOfFile" | "GetProfileStringA" | "GetProfileStringW" | "GetProcessTimes"
-        | "WriteConsoleA" => 5,
-        "GetPrivateProfileStringA"
-        | "GetPrivateProfileStringW"
-        | "CreateFileMappingA"
-        | "CreateFileMappingW"
-        | "SearchPathA"
-        | "SearchPathW"
-        | "MapViewOfFileEx"
-        | "CompareStringA"
-        | "CompareStringW"
-        | "GetTimeFormatA"
-        | "GetTimeFormatW"
-        | "GetDateFormatW"
-        | "GetDateFormatA" => 6,
+        "MapViewOfFile" | "GetProcessTimes" | "WriteConsoleA" => 5,
+        "CreateFileMappingA" | "CreateFileMappingW" | "SearchPathA" | "SearchPathW"
+        | "MapViewOfFileEx" | "CompareStringA" | "CompareStringW" | "GetTimeFormatA"
+        | "GetTimeFormatW" | "GetDateFormatW" | "GetDateFormatA" => 6,
         "FormatMessageA" | "FormatMessageW" => 7,
         "GetDiskFreeSpaceA" | "GetDiskFreeSpaceW" => 5,
         "GetVolumeInformationA" | "GetVolumeInformationW" => 8,
         "DeviceIoControl" => 8,
         "CreateProcessA" | "CreateProcessW" => 10,
-        _ => return None,
+        _ => return profile::argc(n),
     })
 }
 
@@ -324,87 +306,6 @@ fn write_find_data(m: &mut Machine, p: u32, entry: &FindEntry, wide: bool) -> Re
         copy_a(m, &entry.name, p + 44, 260)?;
     }
     Ok(())
-}
-
-fn parse_ini_section(text: &str, section: &str) -> Vec<(String, String)> {
-    let target = section.to_ascii_lowercase();
-    let mut active = false;
-    let mut pairs = Vec::new();
-    for line in text.lines() {
-        let t = line.trim();
-        if t.is_empty() || t.starts_with(';') || t.starts_with('#') {
-            continue;
-        }
-        if let Some(rest) = t.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
-            active = rest.trim().to_ascii_lowercase() == target;
-            continue;
-        }
-        if active {
-            if let Some((k, v)) = t.split_once('=') {
-                pairs.push((k.trim().to_string(), v.trim().to_string()));
-            }
-        }
-    }
-    pairs
-}
-
-fn ini_write(text: &str, section: &str, key: Option<&str>, val: Option<&str>) -> String {
-    let target = section.to_ascii_lowercase();
-    let mut out = Vec::<String>::new();
-    let mut in_sec = false;
-    let mut saw_sec = false;
-    let mut wrote_key = false;
-    for line in text.lines() {
-        let t = line.trim();
-        if let Some(rest) = t.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
-            if in_sec && !wrote_key {
-                if let (Some(k), Some(v)) = (key, val) {
-                    out.push(format!("{k}={v}"));
-                    wrote_key = true;
-                }
-            }
-            in_sec = rest.trim().to_ascii_lowercase() == target;
-            if in_sec {
-                saw_sec = true;
-                if key.is_none() {
-                    // Delete entire section.
-                    continue;
-                }
-            }
-            out.push(line.to_string());
-            continue;
-        }
-        if in_sec {
-            if key.is_none() {
-                continue;
-            }
-            if let (Some(k), Some(v)) = (key, t.split_once('=')) {
-                if v.0.trim().eq_ignore_ascii_case(k) {
-                    if let Some(new_v) = val {
-                        out.push(format!("{k}={new_v}"));
-                    }
-                    wrote_key = true;
-                    continue;
-                }
-            }
-        }
-        out.push(line.to_string());
-    }
-    if in_sec && !wrote_key {
-        if let (Some(k), Some(v)) = (key, val) {
-            out.push(format!("{k}={v}"));
-        }
-    } else if !saw_sec {
-        if let (Some(k), Some(v)) = (key, val) {
-            out.push(format!("[{section}]"));
-            out.push(format!("{k}={v}"));
-        }
-    }
-    let mut s = out.join("\r\n");
-    if !s.is_empty() {
-        s.push_str("\r\n");
-    }
-    s
 }
 
 pub(crate) fn invoke(m: &mut Machine, n: &str, a: &[u32]) -> Result<u32> {
@@ -909,108 +810,6 @@ pub(crate) fn invoke(m: &mut Machine, n: &str, a: &[u32]) -> Result<u32> {
             }
             m.memory.read_u32(a[1] + 4)
         }
-        "GetPrivateProfileStringW" => {
-            let section = if a[0] == 0 {
-                None
-            } else {
-                Some(m.memory.string(a[0], true)?)
-            };
-            let key = if a[1] == 0 {
-                None
-            } else {
-                Some(m.memory.string(a[1], true)?)
-            };
-            let default = if a[2] == 0 {
-                String::new()
-            } else {
-                m.memory.string(a[2], true)?
-            };
-            let path = m.vfs.resolve(&m.memory.string(a[5], true)?);
-            let _ = m.vfs.materialize(&path);
-            let text = m
-                .vfs
-                .files
-                .get(&path)
-                .map(|b| {
-                    encoding_rs::SHIFT_JIS
-                        .decode_without_bom_handling(b)
-                        .0
-                        .into_owned()
-                })
-                .unwrap_or_default();
-            let result = match (section, key) {
-                (Some(sec), Some(k)) => parse_ini_section(&text, &sec)
-                    .into_iter()
-                    .find(|(ek, _)| ek.eq_ignore_ascii_case(&k))
-                    .map_or(default, |(_, v)| v),
-                _ => default,
-            };
-            copy_w(m, &result, a[3], a[4])
-        }
-        "GetPrivateProfileIntW" => {
-            let section = m.memory.string(a[0], true)?;
-            let key = m.memory.string(a[1], true)?;
-            let path = m.vfs.resolve(&m.memory.string(a[3], true)?);
-            let _ = m.vfs.materialize(&path);
-            let text = m
-                .vfs
-                .files
-                .get(&path)
-                .map(|b| {
-                    encoding_rs::SHIFT_JIS
-                        .decode_without_bom_handling(b)
-                        .0
-                        .into_owned()
-                })
-                .unwrap_or_default();
-            Ok(parse_ini_section(&text, &section)
-                .into_iter()
-                .find(|(ek, _)| ek.eq_ignore_ascii_case(&key))
-                .and_then(|(_, v)| v.parse::<i32>().ok())
-                .map_or(a[2], |v| v as u32))
-        }
-        "WritePrivateProfileStringW" => {
-            let section = m.memory.string(a[0], true)?;
-            let key = if a[1] == 0 {
-                None
-            } else {
-                Some(m.memory.string(a[1], true)?)
-            };
-            let val = if a[2] == 0 {
-                None
-            } else {
-                Some(m.memory.string(a[2], true)?)
-            };
-            let path = m.vfs.resolve(&m.memory.string(a[3], true)?);
-            let _ = m.vfs.materialize(&path);
-            let text = m
-                .vfs
-                .files
-                .get(&path)
-                .map(|b| {
-                    encoding_rs::SHIFT_JIS
-                        .decode_without_bom_handling(b)
-                        .0
-                        .into_owned()
-                })
-                .unwrap_or_default();
-            let updated = ini_write(&text, &section, key.as_deref(), val.as_deref());
-            let (bytes, _, _) = encoding_rs::SHIFT_JIS.encode(&updated);
-            if m.vfs.write_overlay(&path, bytes.into_owned()).is_err() {
-                return fail(m, 112, 0);
-            }
-            Ok(1)
-        }
-        "GetProfileIntA" | "GetProfileIntW" => Ok(a[2]),
-        "GetProfileStringA" | "GetProfileStringW" => {
-            let def = if a[2] == 0 {
-                String::new()
-            } else {
-                read_str(m, a[2], wide)?
-            };
-            write_str(m, &def, a[3], a[4], wide)
-        }
-        "WriteProfileStringA" | "WriteProfileStringW" => Ok(1),
         "lstrlenW" => Ok(m.memory.string(a[0], true)?.encode_utf16().count() as u32),
         "lstrcpyW" => {
             let s: Vec<u16> = m
@@ -1432,99 +1231,6 @@ pub(crate) fn invoke(m: &mut Machine, n: &str, a: &[u32]) -> Result<u32> {
                 }
             }
             let _ = m.virtual_mem.virtual_free(&mut m.memory, a[0], 0, 0x8000);
-            Ok(1)
-        }
-        "GetPrivateProfileStringA" => {
-            let section = if a[0] == 0 {
-                None
-            } else {
-                Some(ansi(m, a[0])?)
-            };
-            let key = if a[1] == 0 {
-                None
-            } else {
-                Some(ansi(m, a[1])?)
-            };
-            let default = if a[2] == 0 {
-                String::new()
-            } else {
-                ansi(m, a[2])?
-            };
-            let path = m.vfs.resolve(&ansi(m, a[5])?);
-            let _ = m.vfs.materialize(&path);
-            let text = m
-                .vfs
-                .files
-                .get(&path)
-                .map(|b| {
-                    encoding_rs::SHIFT_JIS
-                        .decode_without_bom_handling(b)
-                        .0
-                        .into_owned()
-                })
-                .unwrap_or_default();
-            let result = match (section, key) {
-                (Some(sec), Some(k)) => parse_ini_section(&text, &sec)
-                    .into_iter()
-                    .find(|(ek, _)| ek.eq_ignore_ascii_case(&k))
-                    .map_or(default, |(_, v)| v),
-                _ => default,
-            };
-            copy_a(m, &result, a[3], a[4])
-        }
-        "GetPrivateProfileIntA" => {
-            let section = ansi(m, a[0])?;
-            let key = ansi(m, a[1])?;
-            let path = m.vfs.resolve(&ansi(m, a[3])?);
-            let _ = m.vfs.materialize(&path);
-            let text = m
-                .vfs
-                .files
-                .get(&path)
-                .map(|b| {
-                    encoding_rs::SHIFT_JIS
-                        .decode_without_bom_handling(b)
-                        .0
-                        .into_owned()
-                })
-                .unwrap_or_default();
-            let val = parse_ini_section(&text, &section)
-                .into_iter()
-                .find(|(ek, _)| ek.eq_ignore_ascii_case(&key))
-                .and_then(|(_, v)| v.parse::<i32>().ok())
-                .map_or(a[2], |v| v as u32);
-            Ok(val)
-        }
-        "WritePrivateProfileStringA" => {
-            let section = ansi(m, a[0])?;
-            let key = if a[1] == 0 {
-                None
-            } else {
-                Some(ansi(m, a[1])?)
-            };
-            let val = if a[2] == 0 {
-                None
-            } else {
-                Some(ansi(m, a[2])?)
-            };
-            let path = m.vfs.resolve(&ansi(m, a[3])?);
-            let _ = m.vfs.materialize(&path);
-            let text = m
-                .vfs
-                .files
-                .get(&path)
-                .map(|b| {
-                    encoding_rs::SHIFT_JIS
-                        .decode_without_bom_handling(b)
-                        .0
-                        .into_owned()
-                })
-                .unwrap_or_default();
-            let updated = ini_write(&text, &section, key.as_deref(), val.as_deref());
-            let (bytes, _, _) = encoding_rs::SHIFT_JIS.encode(&updated);
-            if m.vfs.write_overlay(&path, bytes.into_owned()).is_err() {
-                return fail(m, 112, 0);
-            }
             Ok(1)
         }
         "InterlockedIncrement" => {

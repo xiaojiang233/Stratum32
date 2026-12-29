@@ -189,6 +189,9 @@ pub(crate) fn invoke(m: &mut Machine, s: &Symbol, args: &[u32]) -> Result<Action
             })
         }
         "ntdll.dll" => ntdll::invoke(m, &s.name, args).map(Action::Return),
+        "kernel32.dll" if s.name.contains("Profile") && win2k::profile::argc(&s.name).is_some() => {
+            win2k::profile::dispatch(m, &s.name, args)
+        }
         "kernel32.dll" => kernel32::invoke(m, &s.name, args).map(Action::Return),
         "user32.dll" => user32::invoke(m, &s.name, args),
         "wininet.dll" => wininet::invoke(m, &s.name, args),

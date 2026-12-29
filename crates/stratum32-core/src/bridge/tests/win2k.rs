@@ -559,3 +559,115 @@ fn win2k_ole_compare_heap_tz_gdi_cpu_and_ipc() {
         .iter()
         .any(|msg| msg.fields == [0, 0x401, 0xaa, 0xbb]));
 }
+
+#[test]
+fn profiles_replace_sections_and_return_truncated_double_null_lists() {
+    let mut m = machine();
+    let p = 0x16000;
+    let key = p + 32;
+    let val = p + 64;
+    let out = p + 512;
+    let file = p + 128;
+    m.memory.write(p, b"Video\0").unwrap();
+    m.memory.write(key, b"width\0").unwrap();
+    m.memory.write(val, b"0x320\0").unwrap();
+    m.memory.write(file, b"C:\\app.ini\0").unwrap();
+    assert_eq!(call(&mut m, "WriteProfileStringA", &[p, key, val]), 1);
+    assert_eq!(call(&mut m, "GetProfileIntA", &[p, key, 0]), 800);
+    assert_eq!(call(&mut m, "GetProfileStringA", &[p, key, 0, out, 4]), 3);
+    assert_eq!(m.memory.bytes(out, 4).unwrap(), b"0x3\0");
+    assert_eq!(call(&mut m, "WriteProfileStringA", &[p, key, 0]), 1);
+    assert_eq!(call(&mut m, "GetProfileIntA", &[p, key, 640]), 640);
+    let lines = b"width=1024\0height=768\0\0";
+    m.memory.write(val, lines).unwrap();
+    m.vfs.mount(
+        "C:/app.ini",
+        b"[Audio]\r\nGain=90\r\n[Video]\r\nold=y\r\n".to_vec(),
+    );
+    assert_eq!(
+        call(&mut m, "WritePrivateProfileSectionA", &[p, val, file]),
+        1
+    );
+    let count = call(&mut m, "GetPrivateProfileSectionA", &[p, out, 256, file]);
+    assert_eq!(count as usize, lines.len() - 1);
+    assert_eq!(m.memory.bytes(out, lines.len()).unwrap(), lines);
+    assert_eq!(
+        call(&mut m, "GetPrivateProfileSectionNamesA", &[out, 256, file]),
+        12
+    );
+    assert_eq!(m.memory.bytes(out, 13).unwrap(), b"Audio\0Video\0\0");
+    assert_eq!(
+        call(
+            &mut m,
+            "GetPrivateProfileStringA",
+            &[p, 0, 0, out, 256, file]
+        ),
+        13
+    );
+    assert_eq!(m.memory.bytes(out, 14).unwrap(), b"width\0height\0\0");
+    m.memory.bytes_mut(out, 32).unwrap().fill(0xa5);
+    assert_eq!(
+        call(&mut m, "GetPrivateProfileSectionA", &[p, out, 8, file]),
+        6
+    );
+    assert_eq!(m.memory.bytes(out, 9).unwrap(), b"width=\0\0\xa5");
+    assert_eq!(
+        call(&mut m, "WritePrivateProfileSectionA", &[p, 0, file]),
+        1
+    );
+    assert_eq!(
+        call(&mut m, "GetPrivateProfileSectionNamesA", &[out, 256, file]),
+        6
+    );
+    assert_eq!(m.memory.bytes(out, 7).unwrap(), b"Audio\0\0");
+}
+
+#[test]
+fn wide_profile_waits_for_vfs_and_preserves_unicode_bom() {
+    let mut m = machine();
+    let p = 0x16000;
+    let w = |s: &str| {
+        s.encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect::<Vec<_>>()
+    };
+    let path = r"C:\app.ini";
+    for (offset, s) in [
+        (0, "表示\0"),
+        (32, "名前\0"),
+        (64, "霧\0"),
+        (96, "C:\\app.ini\0"),
+    ] {
+        m.memory.write(p + offset, &w(s)).unwrap();
+    }
+    m.vfs.defer(path);
+    let sp = m.cpu.regs[ESP];
+    for v in [p + 96, p + 64, p + 32, p, 0x1234] {
+        m.cpu.push(&mut m.memory, v).unwrap();
+    }
+    m.cpu.eip = m
+        .imports
+        .bind("kernel32.dll", "WritePrivateProfileStringW")
+        .unwrap();
+    let before = (m.cpu.eip, m.cpu.regs[ESP], m.steps);
+    assert_eq!(m.step().unwrap(), State::Yield(crate::Yield::Message));
+    assert_eq!((m.cpu.eip, m.cpu.regs[ESP], m.steps), before);
+    assert_eq!(m.vfs.request(), Some("c:/app.ini"));
+    m.vfs
+        .mount(path, w("\u{feff}[表示]\r\n名前=星\r\n[保存]\r\n値=1\r\n"));
+    m.step().unwrap();
+    assert_eq!((m.cpu.regs[ESP], m.cpu.regs[EAX]), (sp, 1));
+    assert_eq!(
+        m.vfs.files["c:/app.ini"],
+        w("\u{feff}[表示]\r\n名前=霧\r\n[保存]\r\n値=1\r\n")
+    );
+    assert_eq!(
+        call(
+            &mut m,
+            "GetPrivateProfileStringW",
+            &[p, p + 32, 0, p + 128, 32, p + 96]
+        ),
+        1
+    );
+    assert_eq!(m.memory.string(p + 128, true).unwrap(), "霧");
+}
