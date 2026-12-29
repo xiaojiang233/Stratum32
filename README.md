@@ -158,7 +158,7 @@ i686-w64-mingw32-clang -Os -mno-sse -nostdlib -fno-stack-protector fixtures/hell
 | [gdi32](crates/stratum32-core/src/hle/gdi32.rs) | 软件 DC（主窗口与次级表面）、画笔/画刷/调色板、文本（含宿主 Canvas 字体回退）、矩形/椭圆/线条、兼容位图、1–32 位 DIB、`BitBlt`/`StretchBlt`/`PatBlt` 常用光栅操作 |
 | [comctl32 / comdlg32 / shell32 / ole32 / oleaut32 / version / shlwapi / imm32](crates/stratum32-core/src/hle/mod.rs) | 常用通用控件初始化、文件/颜色对话框、Shell 辅助函数、最小 COM/OLE、版本查询、字符串/路径工具与 IME 兼容存根 |
 | [msvcrt](crates/stratum32-core/src/hle/msvcrt.rs) | Win2000 常用 `cdecl` CRT 子集：堆分配、`mem*`/`str*`/`wcs*`/`is*`/`to*`、变参 `printf`/`scanf`、stdio `FILE*`、数学、`rand`/`srand`、启动与退出回调 |
-| [winmm / advapi32 / wsock](crates/stratum32-core/src/hle/winmm.rs) | `timeGetTime`、`mmio*`（128 KiB 客体缓冲 + 延迟加载）、空多媒体设备安全回退、进程私有注册表及离线 Winsock 存根 |
+| [winmm / advapi32 / wsock](crates/stratum32-core/src/hle/winmm.rs) | `timeGetTime`、`mmio*`（128 KiB 客体缓冲 + 延迟加载）、浏览器 WinMM MIDI 输出（基础波形、16 通道、32 复音、无外置音色库），手柄与 waveOut 无设备回退、进程私有注册表及离线 Winsock 存根 |
 | DirectX 7/8/9 ([dx](crates/stratum32-core/src/dx/mod.rs)) | `ddraw.dll`（DirectDraw 7 主/后备表面、调色板、裁剪器、脏矩形局部刷新、RGB565 快路径、`Blt`/`BltFast`、`Flip`、`GetDC`/`ReleaseDC`）、`d3d8.dll`（固定管线、双纹理、DXT1/3/5 解压、RenderTarget FBO → WebGL2）、`dinput8.dll`（键盘与手柄空枚举）、`dsound.dll`（含 `IDirectSoundNotify` 与 `AudioWorklet` 流式 PCM） |
 | Direct3D 9 | `Direct3DCreate9`、单适配器模式枚举、窗口与全屏设备、Reset、FVF、变换、纹理与表面、顶点和索引缓冲、UP 和索引绘制、Present。复用 WebGL2 固定管线。仅单设备、单主交换链和第 0 级贴图，不支持 MSAA、共享资源、D3D9Ex 或着色器字节码。 |
 | [WinINet](crates/stratum32-core/src/hle/wininet.rs) | Web 端接受 `InternetOpenUrlA/W` 和 `InternetConnect` → `HttpOpenRequest` → `HttpSendRequest` 两种同步 GET 路径，支持状态码、类型、长度查询、分段读取和定位。禁用凭据、自定义请求头、重定向与上传。无通用 TCP/UDP。 |

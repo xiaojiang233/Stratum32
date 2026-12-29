@@ -192,6 +192,7 @@ pub(crate) fn invoke(m: &mut Machine, s: &Symbol, args: &[u32]) -> Result<Action
         "kernel32.dll" => kernel32::invoke(m, &s.name, args).map(Action::Return),
         "user32.dll" => user32::invoke(m, &s.name, args),
         "wininet.dll" => wininet::invoke(m, &s.name, args),
+        "winmm.dll" if s.name.starts_with("midiOut") => winmm::midi::invoke(m, &s.name, args),
         "winmm.dll" => winmm::invoke(m, &s.name, args).map(Action::Return),
         "gdi32.dll" => gdi32::invoke(m, &s.name, args).map(Action::Return),
         "msvcrt.dll" => msvcrt::invoke(m, &s.name, args),

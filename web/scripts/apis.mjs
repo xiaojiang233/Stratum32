@@ -85,6 +85,21 @@ function triangle() {
     });
 }
 
+function midiOutput() {
+  return program({
+    kernel32: ['Sleep', 'ExitProcess'],
+    winmm: ['midiOutOpen', 'midiOutShortMsg', 'midiOutClose'],
+  }, ({call}) => {
+    call('midiOutOpen', data, -1, 0, 0, 0);
+    call('midiOutShortMsg', mem(data), 0x604590); // isolated A4 test tone
+    call('Sleep', 650);
+    call('midiOutShortMsg', mem(data), 0x004580);
+    call('Sleep', 450);
+    call('midiOutClose', mem(data));
+    call('ExitProcess', 0);
+  });
+}
+
 const liveURL = 'https://registry.npmjs.org/is-number/latest';
 function downloader() {
   return program({
@@ -150,6 +165,29 @@ try {
   }), [320, 240, [255,0,0,255], [0,34,68,255]]);
   await wait('Exited (0)');
   console.log('D3D9 PE32 triangle and background pixels passed in WebGL2.');
+  // Observe the actual samples sent to the Web Audio destination.
+  await page.evaluate(() => {
+    const connect = AudioNode.prototype.connect;
+    AudioNode.prototype.connect = function (target, ...args) {
+      if (this instanceof StereoPannerNode && target instanceof AudioDestinationNode) {
+        const analyser = this.context.createAnalyser();
+        connect.call(this, analyser);
+        window.level = () => {
+          const samples = new Float32Array(analyser.fftSize);
+          analyser.getFloatTimeDomainData(samples);
+          return Math.max(...samples.map(Math.abs));
+        };
+      }
+      return connect.call(this, target, ...args);
+    };
+  });
+  await load('midi.exe', midiOutput());
+  await page.click('#run');
+  await page.waitForFunction(() => window.level?.() > 0.001);
+  await page.waitForFunction(() => window.level() < 0.00001 &&
+    document.querySelector('#status').textContent === 'Sleeping');
+  await wait('Exited (0)');
+  console.log('WinMM isolated MIDI note produced nonzero Web Audio samples, then silence.');
   const requests = [];
   page.on('request', req => { if (req.url() === liveURL) requests.push(req); });
   async function allow(site) {

@@ -82,6 +82,7 @@ impl Emulator {
         };
         let mut machine = Machine::load(pe, config)?;
         machine.enable_gpu();
+        machine.enable_midi();
         #[cfg(target_arch = "wasm32")]
         machine.set_font_renderer(rasterize);
         Ok(Self {
@@ -152,6 +153,9 @@ impl Emulator {
             return vec![];
         }
         vec![words.as_ptr() as u32, words.len() as u32]
+    }
+    pub fn take_midi(&mut self) -> Vec<u32> {
+        self.procs[self.fg].take_midi()
     }
     pub fn take_audio(&mut self) -> Vec<u32> {
         self.procs[self.fg].take_audio()
@@ -246,6 +250,7 @@ impl Emulator {
             }
             if let Some(mut child) = self.procs[self.active].spawn_pending()? {
                 child.enable_gpu();
+                child.enable_midi();
                 child.set_internet_enabled(self.procs[self.active].internet_enabled());
                 #[cfg(target_arch = "wasm32")]
                 {

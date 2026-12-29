@@ -221,6 +221,7 @@ function drain() {
   if (!vm) return;
   const opening = el('window-close').hidden;
   present(vm, memory);
+  mixer.pushMidi(vm.take_midi());
   if (mountedFolder) {
     el('perf').dataset.frames = String(vm.frame_count());
     mixer.push(vm.take_audio());
@@ -654,8 +655,8 @@ function openFiles(files: File[]) {
 }
 
 button('run').onclick = () => {
+  if (typeof AudioContext !== 'undefined') mixer.unlock();
   if (mountedFolder) {
-    mixer.unlock();
     lastAudio = performance.now();
   }
   running = true;

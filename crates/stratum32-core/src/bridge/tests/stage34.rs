@@ -195,11 +195,11 @@ fn winmm_midi_and_joystick_graceful_absence() {
     assert_eq!(mm(&mut m, "joyGetPos", &[0, p]), 165);
     assert_eq!(mm(&mut m, "midiOutGetNumDevs", &[]), 0);
     assert_eq!(mm(&mut m, "waveOutGetNumDevs", &[]), 0);
-    assert_eq!(mm(&mut m, "midiOutShortMsg", &[0, 0x00403c90]), 0);
-    assert_eq!(mm(&mut m, "midiOutReset", &[0]), 0);
-    assert_eq!(mm(&mut m, "midiOutClose", &[0]), 0);
-    assert_eq!(mm(&mut m, "midiOutGetVolume", &[0, p]), 0);
-    assert_eq!(m.memory.read_u32(p).unwrap(), 0xffff_ffff);
+    assert_eq!(mm(&mut m, "midiOutOpen", &[p, 0, 0, 0, 0]), 6);
+    assert_eq!(mm(&mut m, "midiOutShortMsg", &[0, 0x00403c90]), 5);
+    assert_eq!(mm(&mut m, "midiOutReset", &[0]), 5);
+    assert_eq!(mm(&mut m, "midiOutClose", &[0]), 5);
+    assert_eq!(mm(&mut m, "midiOutGetVolume", &[0, p]), 6);
 }
 
 #[test]
@@ -299,5 +299,95 @@ fn sse_sse2_cpuid_and_static_import_scanner() {
                 );
             }
         }
+    }
+}
+
+#[test]
+fn winmm_virtual_midi_device_caps_messages_headers_and_lifetime() {
+    let mut m = machine();
+    m.enable_midi();
+    let p = page(&mut m);
+    let mm = |m: &mut Machine, name: &str, a: &[u32]| factory(m, "winmm.dll", name, a);
+    assert_eq!(mm(&mut m, "midiOutGetNumDevs", &[]), 1);
+    m.memory.write_u32(p + 84, 0xdeadbeef).unwrap();
+    assert_eq!(mm(&mut m, "midiOutGetDevCapsW", &[0, p, 84]), 0);
+    assert_eq!(m.memory.string(p + 8, true).unwrap(), "Stratum32 MIDI");
+    assert_eq!(m.memory.read_u16(p + 72).unwrap(), 7);
+    assert_eq!(m.memory.read_u32(p + 84).unwrap(), 0xdeadbeef);
+    assert_eq!(mm(&mut m, "midiOutOpen", &[p, 1, 0, 0, 0]), 2);
+    assert_eq!(mm(&mut m, "midiOutOpen", &[p, u32::MAX, 0, 0, 0]), 0);
+    let h = m.memory.read_u32(p).unwrap();
+    assert_eq!(mm(&mut m, "midiOutOpen", &[p + 4, 0, 0, 0, 0]), 4);
+    assert_eq!(mm(&mut m, "midiOutSetVolume", &[h, 0x12345678]), 0);
+    assert_eq!(mm(&mut m, "midiOutGetVolume", &[h, p + 4]), 0);
+    assert_eq!(m.memory.read_u32(p + 4).unwrap(), 0x12345678);
+    assert_eq!(mm(&mut m, "midiOutShortMsg", &[h, 0x00403c90]), 0);
+    assert_eq!(mm(&mut m, "midiOutShortMsg", &[h, 0x00003c80]), 0);
+    assert_eq!(
+        m.take_midi(),
+        [
+            0,
+            0,
+            2,
+            u32::MAX,
+            2,
+            0x12345678,
+            1,
+            0x00403c90,
+            1,
+            0x00003c80
+        ]
+    );
+    let header = p + 128;
+    m.memory.write_u32(header, p + 256).unwrap();
+    m.memory.write_u32(header + 4, 6).unwrap();
+    m.memory
+        .write(p + 256, &[0xf0, 0x7e, 0x7f, 9, 1, 0xf7])
+        .unwrap();
+    assert_eq!(mm(&mut m, "midiOutLongMsg", &[h, header, 64]), 64);
+    assert_eq!(mm(&mut m, "midiOutPrepareHeader", &[h, header, 64]), 0);
+    assert_eq!(mm(&mut m, "midiOutLongMsg", &[h, header, 64]), 0);
+    assert_eq!(m.memory.read_u32(header + 16).unwrap(), 3);
+    assert_eq!(mm(&mut m, "midiOutUnprepareHeader", &[h, header, 64]), 0);
+    assert_eq!(m.memory.read_u32(header + 16).unwrap(), 1);
+    assert_eq!(mm(&mut m, "midiOutClose", &[h]), 0);
+    assert_eq!(mm(&mut m, "midiOutReset", &[h]), 5);
+    assert_eq!(m.take_midi(), [0, 0]);
+}
+
+#[test]
+fn midi_open_and_close_callback_use_five_guest_arguments() {
+    let mut m = machine();
+    m.enable_midi();
+    let p = page(&mut m);
+    let cb = call(&mut m, "VirtualAlloc", &[0, 4096, 0x3000, 0x40]);
+    // mov eax,[esp+8] / mov [p+8],eax / ret 20
+    let mut code = vec![0x8b, 0x44, 0x24, 8, 0xa3];
+    code.extend((p + 8).to_le_bytes());
+    code.extend([0xc2, 20, 0]);
+    m.memory.write(cb, &code).unwrap();
+    for msg in [0x3c7, 0x3c8] {
+        let (name, args) = if msg == 0x3c7 {
+            ("midiOutOpen", vec![p, 0, cb, 42, 0x30000])
+        } else {
+            ("midiOutClose", vec![m.memory.read_u32(p).unwrap()])
+        };
+        let sp = m.cpu.regs[ESP];
+        for arg in args.iter().rev() {
+            m.cpu.push(&mut m.memory, *arg).unwrap();
+        }
+        m.cpu.push(&mut m.memory, 0x123456).unwrap();
+        m.cpu.eip = m.imports.bind("winmm.dll", name).unwrap();
+        for _ in 0..8 {
+            m.step().unwrap();
+            if m.cpu.eip == 0x123456 {
+                break;
+            }
+        }
+        assert_eq!(
+            (m.cpu.eip, m.cpu.regs[ESP], m.cpu.regs[EAX]),
+            (0x123456, sp, 0)
+        );
+        assert_eq!(m.memory.read_u32(p + 8).unwrap(), msg);
     }
 }

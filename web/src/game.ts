@@ -1,3 +1,4 @@
+import { MidiOut } from './midi';
 // Only files chosen by the user can be requested. No host path is constructed from guest data.
 import type { Emulator } from './pkg/stratum32_wasm';
 export type Folder = Map<string, File>;
@@ -207,6 +208,10 @@ function decodePcm(bytes: Uint8Array, channels: number, bits: number) {
 }
 
 export class Mixer {
+  private midi = new MidiOut();
+  pushMidi(d: Uint32Array) {
+    if (this.ctx && d.length) this.midi.push(this.ctx, d);
+  }
   private ctx?: AudioContext;
   private workletReady?: Promise<void>;
   private sources = new Map<number, { src: AudioBufferSourceNode; gain: GainNode; pan: StereoPannerNode }>();
@@ -247,6 +252,7 @@ export class Mixer {
     }
   }
   reset() {
+    this.midi.reset();
     for (const id of [...this.sources.keys(), ...this.streams.keys()]) this.stopId(id);
   }
   suspend() {

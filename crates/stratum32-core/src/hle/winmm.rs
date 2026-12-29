@@ -1,3 +1,4 @@
+pub(super) mod midi;
 use crate::{Machine, Output, Result};
 use std::collections::BTreeMap;
 
@@ -26,6 +27,7 @@ pub(crate) struct MmioFile {
 pub(crate) struct WinMm {
     next: u32,
     files: BTreeMap<u32, MmioFile>,
+    midi: midi::Midi,
 }
 
 pub fn argc(n: &str) -> Option<u32> {
@@ -34,10 +36,13 @@ pub fn argc(n: &str) -> Option<u32> {
         "timeBeginPeriod" | "timeEndPeriod" | "timeKillEvent" | "midiOutClose" | "midiOutReset"
         | "waveOutClose" | "waveOutReset" | "waveOutPause" | "waveOutRestart" => 1,
         "timeGetDevCaps" | "joyGetPos" | "joyGetPosEx" | "mmioClose" | "midiOutShortMsg"
-        | "midiOutSetVolume" | "midiOutGetVolume" | "waveOutSetVolume" | "sndPlaySoundA"
-        | "sndPlaySoundW" => 2,
+        | "midiOutGetID" | "midiOutSetVolume" | "midiOutGetVolume" | "waveOutSetVolume"
+        | "sndPlaySoundA" | "sndPlaySoundW" => 2,
         "joyGetDevCapsA"
         | "midiOutGetDevCapsA"
+        | "midiOutGetDevCapsW"
+        | "midiOutGetErrorTextA"
+        | "midiOutGetErrorTextW"
         | "midiOutLongMsg"
         | "midiOutPrepareHeader"
         | "midiOutUnprepareHeader"
@@ -363,28 +368,13 @@ pub fn invoke(m: &mut Machine, n: &str, a: &[u32]) -> Result<u32> {
         | "waveOutWrite"
         | "waveOutPrepareHeader"
         | "waveOutUnprepareHeader" => 0,
-        "midiOutOpen" | "midiOutGetDevCapsA" => 6,
-        "midiOutClose"
-        | "midiOutShortMsg"
-        | "midiOutLongMsg"
-        | "midiOutReset"
-        | "midiOutPrepareHeader"
-        | "midiOutUnprepareHeader"
-        | "midiOutSetVolume"
-        | "waveOutSetVolume"
-        | "timeKillEvent" => 0,
+        "waveOutSetVolume" | "timeKillEvent" => 0,
         "timeSetEvent" => {
             m.win.sync_seq = m.win.sync_seq.wrapping_add(1);
             m.win.sync_seq.max(1)
         }
-        "midiOutGetVolume" => {
-            if a[1] != 0 {
-                m.memory.write_u32(a[1], 0xffff_ffff)?;
-            }
-            0
-        }
         "mciSendCommandA" | "mciSendStringA" => 263, // MCIERR_DEVICE_NOT_INSTALLED
-        "midiOutGetNumDevs" | "joyGetNumDevs" | "waveOutGetNumDevs" => 0,
+        "joyGetNumDevs" | "waveOutGetNumDevs" => 0,
         "joyGetPos" => 165, // JOYERR_UNPLUGGED
         "timeGetTime" => {
             // Tight legacy frame limiters spin on a millisecond clock. Charge
