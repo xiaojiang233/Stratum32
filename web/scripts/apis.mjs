@@ -101,14 +101,15 @@ function midiOutput() {
 }
 
 const liveURL = 'https://registry.npmjs.org/is-number/latest';
-function downloader() {
+function downloader(url = liveURL) {
   return program({
     kernel32: ['GetStdHandle','WriteFile','GetLastError','ExitProcess'],
     wininet: ['InternetOpenA','InternetOpenUrlA','InternetReadFile','InternetCloseHandle'],
   }, ({ call, emit, buf }) => {
     const session = data + 80, response = data + 84, out = data + 88;
     const count = data + 92, written = data + 96, chunk = data + 128;
-    buf.write(liveURL, 'ascii');
+    assert(Buffer.byteLength(url) < 80);
+    buf.write(url, 'ascii');
     call('GetStdHandle', -11);
     emit(...store(out));
     call('InternetOpenA', 0, 1, 0, 0, 0);
@@ -142,9 +143,13 @@ try {
   const page = await browser.newPage();
   const errors = [];
   page.on('pageerror', e => errors.push(e.message));
-  page.setDefaultTimeout(15000);
+  // Give the guest time to report its own 15s HTTP timeout and LastError.
+  page.setDefaultTimeout(25000);
   const wait = async status => {
-    await page.waitForFunction(label => [label,'Fault'].includes(document.querySelector('#status').textContent), status)
+    await page.waitForFunction(label => {
+      const actual = document.querySelector('#status').textContent;
+      return actual === label || actual === 'Fault' || actual.startsWith('Exited');
+    }, status)
       .catch(async e => { throw Error(e.message + '\n' + await page.textContent('#log')); });
     assert.equal(await page.textContent('#status'), status, await page.textContent('#log'));
   };
@@ -205,17 +210,41 @@ try {
   await wait('Exited (5)');
   assert.equal(requests.length, 0);
   console.log('WinINet offline and origin denial passed without requests.');
+  // Playwright serves the failure fixtures locally. The optional live GET
+  // below uses a different origin and no interception.
+  const fixture = 'https://wininet.example.org';
+  const seen = [];
+  await page.route(fixture + '/**', async route => {
+    const path = new URL(route.request().url()).pathname;
+    seen.push(path);
+    const headers = { 'Access-Control-Allow-Origin': '*' };
+    if (path === '/redirect')
+      return route.fulfill({ status: 302, headers: { ...headers, Location: fixture + '/unexpected' } });
+    if (path === '/large')
+      return route.fulfill({ headers, body: Buffer.alloc(8 * 1024 * 1024 + 1) });
+    return route.abort();
+  });
+  for (const [path, error] of [['redirect',12029], ['large',8]]) {
+    await load(path + '.exe', downloader(fixture + '/' + path));
+    await allow(fixture);
+    await page.click('#run');
+    await wait('Exited (' + error + ')');
+  }
+  assert.deepEqual(seen, ['/redirect','/large']);
+  await page.unroute(fixture + '/**');
+  console.log('WinINet rejected a redirect and an oversized response in local fixtures.');
   if (process.argv.includes('--live')) {
     await load('internet.exe', downloader());
     assert.equal(await page.inputValue('#internet-origin'), '');
     await allow(new URL(liveURL).origin);
-    const response = page.waitForResponse(liveURL);
     await page.click('#run');
-    const [received] = await Promise.all([response, wait('Exited (0)')]);
+    await wait('Exited (0)');
+    assert.equal(requests.length, 1);
+    const received = await requests[0].response();
+    assert.ok(received, requests[0].failure()?.errorText);
     assert.equal(received.status(), 200);
     const expected = await received.text();
     assert.equal(JSON.parse(expected).name, 'is-number');
-    assert.equal(requests.length, 1);
     const headers = await requests[0].allHeaders();
     for (const key of ['referer','authorization','cookie']) assert.equal(headers[key], undefined);
     const output = (await page.locator('#log .stdout span').allTextContents()).join('');
