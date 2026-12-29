@@ -1,0 +1,125 @@
+// Build small, deterministic PE32 programs in memory. Exercise the web UI,
+// guest IAT, stdcall COM thunks and actual browser APIs without a cross SDK.
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { chromium } from 'playwright-core';
+import { preview } from 'vite';
+
+const bytes = n => [n & 255, n >>> 8 & 255, n >>> 16 & 255, n >>> 24];
+const data = 0x403000;
+const mem = p => [0xff, 0x35, ...bytes(p)]; // push [p]
+const store = p => [0xa3, ...bytes(p)]; // mov [p], eax
+function program(imports, assemble) {
+  const pe = readFileSync(new URL('../public/hello.exe', import.meta.url));
+  pe.fill(0, 0x400);
+  const opt = pe.readUInt32LE(0x3c) + 24;
+  const section = opt + pe.readUInt16LE(opt - 4);
+  pe.fill(0, opt + 96, section);
+  const modules = Object.entries(imports);
+  pe.writeUInt32LE(0x2000, opt + 104);
+  pe.writeUInt32LE((modules.length + 1) * 20, opt + 108);
+  for (const i of [0, 1, 2]) pe.writeUInt32LE(512, section + 40 * i + 8);
+  pe.writeUInt32LE(0xc0000040, section + 80 + 36); // reuse .reloc as writable data
+  const iat = new Map();
+  let pos = 20 * (modules.length + 1);
+  const put = (i, v) => pe.writeUInt32LE(v, 0x600 + i);
+  function name(s, skip = 0) {
+    const addr = 0x2000 + pos;
+    pe.write(s, 0x600 + pos + skip, 'ascii');
+    pos = (pos + s.length + skip + 2) & ~1;
+    return addr;
+  }
+  modules.forEach(([dll, names], i) => {
+    put(i * 20 + 12, name(dll + '.dll'));
+    const start = pos;
+    put(i * 20, 0x2000 + start);
+    put(i * 20 + 16, 0x2000 + start);
+    pos += 4 * (names.length + 1);
+    names.forEach((fn, j) => {
+      iat.set(fn, 0x402000 + start + 4 * j);
+      put(start + 4 * j, name(fn, 2));
+    });
+  });
+  assert(pos <= 512);
+  const code = [];
+  const emit = (...b) => code.push(...b);
+  const args = list => list.reverse().forEach(x => Array.isArray(x) ? emit(...x) : emit(0x68, ...bytes(x)));
+  const call = (fn, ...a) => {
+    assert(iat.has(fn), fn);
+    args(a);
+    emit(0xff, 0x15, ...bytes(iat.get(fn)));
+  };
+  const method = (object, slot, ...a) => {
+    args(a);
+    emit(0xa1, ...bytes(object), 0x50, 0x8b, 0x00, 0xff, 0x90, ...bytes(slot * 4));
+  };
+  assemble({ emit, call, method, buf: pe.subarray(0x800) });
+  assert(code.length <= 512);
+  pe.set(code, 0x400);
+  return pe;
+}
+
+function triangle() {
+  return program({ kernel32: ['Sleep', 'ExitProcess'], d3d9: ['Direct3DCreate9'] },
+    ({ emit, call, method, buf }) => {
+      const root = data + 64, dev = data + 68;
+      for (const [offset, value] of [[0, 320], [4, 240], [24, 1], [32, 1]]) buf.writeUInt32LE(value, offset);
+      [[20,20], [280,20], [20,210]].forEach(([x,y], i) => {
+        const v = 80 + i * 20;
+        buf.writeFloatLE(x, v);
+        buf.writeFloatLE(y, v + 4);
+        buf.writeFloatLE(1, v + 12);
+        buf.writeUInt32LE(0xffff0000, v + 16);
+      });
+      call('Direct3DCreate9', 32);
+      emit(...store(root));
+      method(root, 16, 0, 1, 0, 32, data, dev);
+      method(dev, 43, 0, 0, 1, 0xff002244, 0, 0);
+      method(dev, 41);
+      method(dev, 89, 0x44);
+      method(dev, 83, 4, 1, data + 80, 20);
+      method(dev, 42);
+      method(dev, 17, 0, 0, 0, 0);
+      call('Sleep', 1000);
+      call('ExitProcess', 0);
+    });
+}
+
+const server = await preview({ preview: { host: '127.0.0.1', port: 0 } });
+let browser;
+try {
+  browser = await chromium.launch({
+    channel: process.env.BROWSER_CHANNEL || 'chrome', headless: true,
+    args: ['--enable-unsafe-swiftshader'],
+  });
+  const page = await browser.newPage();
+  const errors = [];
+  page.on('pageerror', e => errors.push(e.message));
+  page.setDefaultTimeout(15000);
+  const wait = async status => {
+    await page.waitForFunction(label => [label,'Fault'].includes(document.querySelector('#status').textContent), status)
+      .catch(async e => { throw Error(e.message + '\n' + await page.textContent('#log')); });
+    assert.equal(await page.textContent('#status'), status, await page.textContent('#log'));
+  };
+  async function load(name, buffer) {
+    await page.setInputFiles('#picker', { name, mimeType: 'application/octet-stream', buffer });
+    await page.waitForFunction(n => document.querySelector('#filename').textContent === n, name);
+    await wait('Ready');
+  }
+  await page.goto(server.resolvedUrls.local[0] + '?demo=hello&jit=1');
+  await wait('Ready');
+  await load('triangle.exe', triangle());
+  await page.click('#run');
+  await wait('Sleeping');
+  assert.equal(await page.textContent('#display-tag'), 'WebGL2');
+  assert.deepEqual(await page.locator('canvas').evaluate(c => {
+    const pixel = (x, y) => [...c.getContext('2d').getImageData(x, y, 1, 1).data];
+    return [c.width, c.height, pixel(50, 50), pixel(300, 200)];
+  }), [320, 240, [255,0,0,255], [0,34,68,255]]);
+  await wait('Exited (0)');
+  console.log('D3D9 PE32 triangle and background pixels passed in WebGL2.');
+  assert.deepEqual(errors, []);
+} finally {
+  await browser?.close();
+  server.httpServer.close();
+}

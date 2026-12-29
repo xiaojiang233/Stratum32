@@ -1,4 +1,4 @@
-//! D3D8 level-zero images and buffers. Texture surface views retain their owner.
+//! D3D8/9 level-zero images and buffers. Texture surface views retain their owner.
 use super::*;
 use crate::gdi::Rect;
 #[derive(Clone, Copy, Default)]
@@ -229,7 +229,13 @@ impl Machine {
         } else {
             self.retain(v.owner)?;
         }
-        let h = self.object(k)?;
+        let h = self.object(match (self.dx.render.api9, k) {
+            (true, Texture) => Texture9,
+            (true, Vertices) => Vertices9,
+            (true, Indices) => Indices9,
+            (true, Surface) => Surface9,
+            _ => k,
+        })?;
         v.dirty = true;
         self.dx.render.resources.insert(h, v);
         Ok(h)
@@ -359,12 +365,14 @@ pub(super) fn invoke(m: &mut Machine, kind: Interface, n: &str, a: &[u32]) -> Re
     let h = a[0];
     match n {
         "CreateImageSurface"
+        | "CreateOffscreenPlainSurface"
         | "CreateTexture"
         | "CreateRenderTarget"
         | "CreateDepthStencilSurface" => {
             let (k, fmt, usage, pool) = match n {
                 "CreateTexture" => (Texture, a[5], a[4], a[6]),
                 "CreateImageSurface" => (Surface, a[3], 0, 2),
+                "CreateOffscreenPlainSurface" => (Surface, a[3], 0, a[4]),
                 _ => (
                     Surface,
                     a[3],
@@ -389,7 +397,12 @@ pub(super) fn invoke(m: &mut Machine, kind: Interface, n: &str, a: &[u32]) -> Re
             let v = m.resource(h)?;
             let p = *a.last().unwrap();
             if v.w != 0 {
-                d3d::words(m, p, &[v.fmt, 1, v.usage, v.pool, v.size, 0, v.w, v.h])?;
+                let size = if m.dx.objects[&h].kind.dll() == "d3d9.dll" {
+                    0
+                } else {
+                    v.size
+                };
+                d3d::words(m, p, &[v.fmt, 1, v.usage, v.pool, size, 0, v.w, v.h])?;
             } else {
                 let mut desc = vec![
                     v.fmt,

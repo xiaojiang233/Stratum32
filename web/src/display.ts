@@ -97,7 +97,7 @@ export function standby() {
 export function present(vm: Emulator, memory: WebAssembly.Memory) {
   const gpuView = vm.take_gpu_view();
   if (gpuView.length) {
-    const title = vm.window_title || 'Direct3D 8';
+    const title = vm.window_title || 'Direct3D';
     const stream = new Uint32Array(memory.buffer, gpuView[0], gpuView[1]);
     dx ??= new DirectX();
     dx.submit(stream, (source) => {
@@ -110,7 +110,7 @@ export function present(vm: Emulator, memory: WebAssembly.Memory) {
       active = true;
       canvas.tabIndex = 0;
       canvas.style.setProperty('--native-width', source.width + 'px');
-      canvas.setAttribute('aria-label', 'Direct3D 8');
+      canvas.setAttribute('aria-label', 'Direct3D');
       label.textContent = title;
       size.textContent = source.width + ' × ' + source.height;
       tag.textContent = 'WebGL2';

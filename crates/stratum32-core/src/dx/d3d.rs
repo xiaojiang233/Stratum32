@@ -1,7 +1,7 @@
 use super::*;
 use crate::display::Mode;
 
-fn display_format(bits: u32) -> u32 {
+pub(super) fn display_format(bits: u32) -> u32 {
     match bits {
         16 => 23, // D3DFMT_R5G6B5
         _ => 22,  // D3DFMT_X8R8G8B8
@@ -28,13 +28,32 @@ pub(crate) struct Render {
     matrices: BTreeMap<u32, [f32; 16]>,
     viewport: [u32; 6],
     fvf: u32,
-    stream: (u32, u32),
-    indices: (u32, u32),
-    textures: [u32; 2],
+    pub(super) stream: (u32, u32),
+    pub(super) stream_offset: u32,
+    pub(super) creation: [u32; 4],
+    pub(super) api9: bool,
+    pub(super) indices: (u32, u32),
+    pub(super) textures: [u32; 2],
     pub(super) render_target: u32,
     pub(super) depth_stencil: u32,
     scene: bool,
     pub fullscreen: bool,
+}
+impl Render {
+    fn bound_resources(&self) -> [u32; 6] {
+        if self.api9 {
+            [
+                self.stream.0,
+                self.indices.0,
+                self.textures[0],
+                self.textures[1],
+                self.render_target,
+                self.depth_stencil,
+            ]
+        } else {
+            [0; 6]
+        }
+    }
 }
 impl Machine {
     pub(super) fn drop_device(&mut self, handle: u32) -> Result<()> {
@@ -43,12 +62,24 @@ impl Machine {
             return Ok(());
         }
         r.device = 0;
+        let root = r.api9.then_some(r.root);
+        let held = r.bound_resources();
+        r.api9 = false;
+        r.root = 0;
+        r.render_target = 0;
+        r.depth_stencil = 0;
+        r.textures = [0; 2];
+        r.stream = (0, 0);
+        r.indices = (0, 0);
         r.width = 0;
         r.height = 0;
         let fullscreen = std::mem::take(&mut r.fullscreen);
         let old = std::mem::take(&mut r.back);
         if old != 0 {
             self.release(old)?;
+        }
+        for h in held.into_iter().chain(root).filter(|&v| v != 0) {
+            self.release(h)?;
         }
         if fullscreen {
             self.change_mode(self.display.saved)?;
@@ -152,11 +183,20 @@ fn caps(m: &mut Machine, p: u32) -> Result<()> {
     c[48] = 256;
     words(m, p, &c)
 }
-fn reset(m: &mut Machine, p: u32) -> Result<bool> {
-    m.memory.bytes(p, 52)?;
+fn reset(m: &mut Machine, p: u32, nine: bool) -> Result<bool> {
+    let extra = if nine { 4 } else { 0 };
+    m.memory.bytes(p, 52 + extra as usize)?;
+    if nine
+        && (m.memory.read_u32(p + 16)? != 0
+            || m.memory.read_u32(p + 20)? != 0
+            || m.memory.read_u32(p + 12)? > 1
+            || !matches!(m.memory.read_u32(p + 8)?, 0 | 21..=26))
+    {
+        return Ok(false);
+    }
     let w = m.memory.read_u32(p)?;
     let h = m.memory.read_u32(p + 4)?;
-    let windowed = m.memory.read_u32(p + 28)? != 0;
+    let windowed = m.memory.read_u32(p + 28 + extra)? != 0;
     let desktop = m.display.current;
     let client = m
         .gui
@@ -180,7 +220,7 @@ fn reset(m: &mut Machine, p: u32) -> Result<bool> {
         0 => display_format(desktop.bpp),
         f => f,
     };
-    m.memory.bytes_mut(p, 12)?;
+    m.memory.bytes_mut(p, if nine { 16 } else { 12 })?;
     let was_fullscreen = std::mem::take(&mut m.dx.render.fullscreen);
     let mode_change = if !windowed {
         let bpp = if matches!(format, 23..=26) { 16 } else { 32 };
@@ -194,9 +234,22 @@ fn reset(m: &mut Machine, p: u32) -> Result<bool> {
         m.dx.render.fullscreen = was_fullscreen;
         return Ok(false);
     }
+    let held = m.dx.render.bound_resources();
+    for h in held.into_iter().filter(|&h| h != 0) {
+        m.release(h)?;
+    }
     words(m, p, &[w, h, format])?;
+    if nine {
+        m.memory.write_u32(p + 12, 1)?;
+    }
     m.replace_backbuffer(w, h)?;
     let r = &mut m.dx.render;
+    r.api9 = nine;
+    r.fvf = 0;
+    r.stream = (0, 0);
+    r.stream_offset = 0;
+    r.indices = (0, 0);
+    r.scene = false;
     r.format = format;
     r.fullscreen = !windowed;
     r.states.clear();
@@ -226,12 +279,22 @@ fn reset(m: &mut Machine, p: u32) -> Result<bool> {
         m.output.push(crate::Output::Trace(format!(
             "backbuffer {w}x{h} fmt={} windowed={}",
             m.memory.read_u32(p + 8)?,
-            m.memory.read_u32(p + 28)?
+            m.memory.read_u32(p + 28 + extra)?
         )))
     }
     Ok(true)
 }
 pub(super) fn invoke(m: &mut Machine, kind: Interface, n: &str, a: &[u32]) -> Result<u32> {
+    let nine = kind.dll() == "d3d9.dll";
+    let kind = match kind {
+        Device9 => Device,
+        D3d9 => D3d,
+        Texture9 => Texture,
+        Surface9 => Surface,
+        Vertices9 => Vertices,
+        Indices9 => Indices,
+        k => k,
+    };
     let h = a[0];
     let r = &mut m.dx.render;
     match (kind, n) {
@@ -295,11 +358,20 @@ pub(super) fn invoke(m: &mut Machine, kind: Interface, n: &str, a: &[u32]) -> Re
         }
         (_, "GetDeviceCaps") => caps(m, *a.last().unwrap())?,
         (D3d, "CreateDevice") => {
-            if a[1] != 0 || a[6] == 0 || !reset(m, a[5])? {
+            if a[1] != 0
+                || a[6] == 0
+                || a[5] == 0
+                || ((nine || r.api9) && r.device != 0)
+                || !reset(m, a[5], nine)?
+            {
                 return Ok(INVALID);
             }
             m.dx.render.root = h;
-            m.dx.render.device = m.give(Device, a[6])?;
+            if nine {
+                m.retain(h)?;
+                m.dx.render.creation.copy_from_slice(&a[1..5]);
+            }
+            m.dx.render.device = m.give(if nine { Device9 } else { Device }, a[6])?;
             if let Some(window) = m.gui.window.as_mut() {
                 let hwnd = window.hwnd;
                 window.visible = true;
@@ -316,7 +388,7 @@ pub(super) fn invoke(m: &mut Machine, kind: Interface, n: &str, a: &[u32]) -> Re
             }
         }
         (Device, "Reset") => {
-            if !reset(m, a[1])? {
+            if a[1] == 0 || !reset(m, a[1], nine)? {
                 return Ok(INVALID);
             }
         }
@@ -463,6 +535,7 @@ fn draw(m: &mut Machine, n: &str, a: &[u32]) -> Result<u32> {
     let pre = match fvf & 14 {
         2 => false,
         4 => true,
+        _ if r.api9 => return Ok(INVALID),
         _ => return Err(format!("unsupported FVF {fvf:#x}")),
     };
     let indexed = n.contains("Indexed");
@@ -488,12 +561,17 @@ fn draw(m: &mut Machine, n: &str, a: &[u32]) -> Result<u32> {
         1 => prim_count,
         2 => prim_count * 2,
         3 => prim_count + 1,
+        _ if r.api9 => return Ok(INVALID),
         _ => return Err(format!("unsupported topology {primitive}")),
     };
     let (addr, stride) = if up {
         (a[a.len() - 2], a[a.len() - 1])
     } else {
-        (m.resource(r.stream.0)?.data, r.stream.1)
+        let b = m.resource(r.stream.0)?;
+        if r.stream_offset > b.size {
+            return Ok(INVALID);
+        }
+        (b.data + r.stream_offset, r.stream.1)
     };
     let tex = r.textures[0];
     let tex1 = r.textures[1];
@@ -503,10 +581,24 @@ fn draw(m: &mut Machine, n: &str, a: &[u32]) -> Result<u32> {
         } else {
             let b = m.resource(r.indices.0)?;
             let size = if b.fmt == 101 { 2 } else { 4 };
+            if a[4]
+                .checked_add(count)
+                .is_none_or(|end| end > b.size / size)
+            {
+                return Ok(INVALID);
+            }
             (b.data + a[4] * size, size, r.indices.1)
         }
     } else {
         (0, 0, if up { 0 } else { a[2] })
+    };
+    if idx_size != 0 && idx.checked_add(idx_size * count).is_none() {
+        return Ok(INVALID);
+    }
+    let limit = if up {
+        None
+    } else {
+        Some((m.resource(r.stream.0)?.size - r.stream_offset) / stride.max(1))
     };
     let mut offset = if pre { 16 } else { 12 };
     if fvf & 0x10 != 0 {
@@ -526,6 +618,9 @@ fn draw(m: &mut Machine, n: &str, a: &[u32]) -> Result<u32> {
     let has_uv = uv_count >= 1;
     let has_uv1 = uv_count >= 2;
     if stride < offset + uv_count * 8 || stride > 4096 {
+        if r.api9 {
+            return Ok(INVALID);
+        }
         return Err(format!("invalid stride {stride} FVF {fvf:#x}"));
     }
     m.upload(tex)?;
@@ -547,13 +642,22 @@ fn draw(m: &mut Machine, n: &str, a: &[u32]) -> Result<u32> {
     }
     let [vx, vy, vw, vh, _, _] = r.viewport;
     for j in 0..count {
-        let index = base
-            .checked_add(match idx_size {
-                2 => m.memory.read_u16(idx + 2 * j)? as u32,
-                4 => m.memory.read_u32(idx + j * 4)?,
-                _ => j,
-            })
-            .ok_or("index overflow")?;
+        let relative = match idx_size {
+            2 => m.memory.read_u16(idx + 2 * j)? as u32,
+            4 => m.memory.read_u32(idx + j * 4)?,
+            _ => j,
+        };
+        let index = if r.api9 && indexed && !up {
+            relative.checked_add_signed(base as i32)
+        } else {
+            relative.checked_add(base)
+        };
+        let Some(index) = index else {
+            return Ok(INVALID);
+        };
+        if limit.is_some_and(|n| index >= n) {
+            return Ok(INVALID);
+        }
         let v = addr
             .checked_add(index.checked_mul(stride).ok_or("vertex overflow")?)
             .ok_or("vertex overflow")?;

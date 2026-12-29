@@ -543,3 +543,128 @@ fn directdraw_modes_callback_and_primary_pitch() {
     assert_eq!(method(&mut m, primary, 22, &[desc]), 0);
     assert_eq!(m.memory.read_u32(desc + 16).unwrap(), 1280 * 4);
 }
+
+// Exercise guest-facing slot numbers and stdcall cleanup independently of
+// the Rust method names. Offsets refer to 32-bit D3D9 structures.
+#[test]
+fn d3d9_modes_device_reset_and_fixed_function_triangle() {
+    let mut m = Machine::load(
+        include_bytes!("../../../../../web/public/hello.exe"),
+        Config::default(),
+    )
+    .unwrap();
+    m.enable_gpu();
+    let p = page(&mut m);
+    let bad = 0x8876_086c;
+    assert_eq!(factory(&mut m, "d3d9.dll", "Direct3DCreate9", &[0]), 0);
+    let d = factory(&mut m, "d3d9.dll", "Direct3DCreate9", &[32]);
+    assert_eq!(method(&mut m, d, 4, &[]), 1);
+    let count = method(&mut m, d, 6, &[0, 22]);
+    assert!(count > 0);
+    assert_eq!(method(&mut m, d, 7, &[0, 22, count, p]), bad);
+    assert_eq!(method(&mut m, d, 7, &[0, 22, 0, p]), 0);
+    assert_eq!(m.memory.read_u32(p + 12).unwrap(), 22);
+    m.memory.write_u32(p + 304, 0xdeadbeef).unwrap();
+    assert_eq!(method(&mut m, d, 14, &[0, 1, p]), 0);
+    assert_eq!(m.memory.read_u32(p + 240).unwrap(), 1);
+    assert_eq!(m.memory.read_u32(p + 304).unwrap(), 0xdeadbeef);
+    m.memory.bytes_mut(p, 56).unwrap().fill(0);
+    for (off, v) in [(0, 800), (4, 600), (24, 1), (32, 1)] {
+        m.memory.write_u32(p + off, v).unwrap();
+    }
+    let desktop = m.display.current;
+    assert_eq!(method(&mut m, d, 16, &[0, 1, 0, 32, p, p + 64]), 0);
+    let dev = m.memory.read_u32(p + 64).unwrap();
+    assert_eq!(method(&mut m, d, 2, &[]), 1);
+    assert!(m.display.current == desktop);
+    assert_eq!(m.take_gpu(), [1, 800, 600]);
+    assert_eq!(method(&mut m, dev, 18, &[0, 0, 0, p + 68]), 0);
+    let back = m.memory.read_u32(p + 68).unwrap();
+    assert_eq!(method(&mut m, back, 12, &[p + 72]), 0);
+    assert_eq!(m.memory.read_u32(p + 72 + 16).unwrap(), 0);
+    assert_eq!(m.memory.read_u32(p + 72 + 24).unwrap(), 800);
+    assert_eq!(method(&mut m, back, 2, &[]), 1);
+    m.memory.write_u32(p, 640).unwrap();
+    assert_eq!(method(&mut m, dev, 16, &[p]), 0);
+    assert_eq!(m.take_gpu(), [5, back, 1, 640, 600]);
+    assert_eq!(method(&mut m, dev, 69, &[0, 5, 2]), 0);
+    assert_eq!(method(&mut m, dev, 68, &[0, 5, p + 128]), 0);
+    assert_eq!(m.memory.read_u32(p + 128).unwrap(), 2);
+    assert_eq!(method(&mut m, dev, 89, &[0x44]), 0);
+    for (i, (x, y)) in [(1.0f32, 1.0f32), (1., 99.), (99., 99.)].iter().enumerate() {
+        for (k, v) in [x.to_bits(), y.to_bits(), 0, 1f32.to_bits(), 0xff223344]
+            .into_iter()
+            .enumerate()
+        {
+            m.memory
+                .write_u32(p + 256 + (20 * i + 4 * k) as u32, v)
+                .unwrap();
+        }
+    }
+    assert_eq!(method(&mut m, dev, 43, &[0, 0, 1, 0xff112233, 0, 0]), 0);
+    assert_eq!(method(&mut m, dev, 41, &[]), 0);
+    assert_eq!(method(&mut m, dev, 83, &[4, 1, p + 256, 20]), 0);
+    assert_eq!(method(&mut m, dev, 42, &[]), 0);
+    assert_eq!(method(&mut m, dev, 17, &[0; 4]), 0);
+    let cmds = m.take_gpu();
+    assert_eq!(cmds[..8], [2, 1, 0xff112233, 0, 0, 0, 640, 600]);
+    assert_eq!(cmds[8..12], [7, 4, 3, 0]);
+    assert_eq!(cmds[8 + 41 + 4], 0xff223344);
+    assert_eq!(cmds.last(), Some(&3));
+    assert_eq!(m.frame_count(), 1);
+    assert_eq!(method(&mut m, dev, 2, &[]), 0);
+}
+
+#[test]
+fn d3d9_resource_slots_lifetimes_offsets_and_signed_base() {
+    let mut m = machine();
+    m.enable_gpu();
+    let p = page(&mut m);
+    let d = factory(&mut m, "d3d9.dll", "Direct3DCreate9", &[32]);
+    assert_eq!(method(&mut m, d, 16, &[0, 1, 0, 32, p, p + 64]), 0);
+    let dev = m.memory.read_u32(p + 64).unwrap();
+    assert_eq!(method(&mut m, dev, 23, &[2, 2, 1, 0, 21, 1, p + 68, 0]), 0);
+    let tex = m.memory.read_u32(p + 68).unwrap();
+    assert_eq!(method(&mut m, tex, 18, &[0, p + 72]), 0);
+    let surf = m.memory.read_u32(p + 72).unwrap();
+    assert_eq!(method(&mut m, surf, 13, &[p + 76, 0, 0]), 0);
+    assert_eq!(m.memory.read_u32(p + 76).unwrap(), 8);
+    assert_eq!(method(&mut m, surf, 14, &[]), 0);
+    assert_eq!(method(&mut m, surf, 2, &[]), 0);
+    assert_eq!(method(&mut m, dev, 65, &[0, tex]), 0);
+    assert_eq!(method(&mut m, tex, 2, &[]), 1);
+    assert_eq!(method(&mut m, dev, 65, &[0, 0]), 0);
+    assert_eq!(method(&mut m, dev, 26, &[64, 0, 0x44, 0, p + 84, 0]), 0);
+    assert_eq!(method(&mut m, dev, 27, &[6, 0, 101, 0, p + 88, 0]), 0);
+    let vb = m.memory.read_u32(p + 84).unwrap();
+    let ib = m.memory.read_u32(p + 88).unwrap();
+    for b in [vb, ib] {
+        assert_eq!(method(&mut m, b, 11, &[0, 0, p + 92, 0]), 0);
+        let data = m.memory.read_u32(p + 92).unwrap();
+        if b == ib {
+            m.memory.write(data, &[1, 0, 2, 0, 3, 0]).unwrap();
+        } else {
+            m.memory.write_u32(data + 4 + 16, 0xffabcdef).unwrap();
+        }
+        assert_eq!(method(&mut m, b, 12, &[]), 0);
+    }
+    assert_eq!(method(&mut m, dev, 89, &[0x44]), 0);
+    assert_eq!(method(&mut m, dev, 100, &[0, vb, 4, 20]), 0);
+    assert_eq!(method(&mut m, dev, 104, &[ib]), 0);
+    assert_eq!(method(&mut m, vb, 2, &[]), 1);
+    assert_eq!(method(&mut m, ib, 2, &[]), 1);
+    m.take_gpu();
+    assert_eq!(method(&mut m, dev, 82, &[4, u32::MAX, 1, 3, 0, 1]), 0);
+    assert_eq!(m.take_gpu()[45], 0xffabcdef);
+    assert_eq!(method(&mut m, dev, 82, &[4, 0, 1, 3, 0, 1]), 0x8876086c);
+    assert_eq!(
+        method(&mut m, dev, 82, &[4, 0, 1, 3, u32::MAX, 1]),
+        0x8876086c
+    );
+    assert_eq!(method(&mut m, dev, 2, &[]), 0);
+    // Destroying the old device must drop its bindings exactly once.
+    assert_eq!(method(&mut m, d, 16, &[0, 1, 0, 32, p, p + 64]), 0);
+    let fresh = m.memory.read_u32(p + 64).unwrap();
+    assert_eq!(method(&mut m, fresh, 2, &[]), 0);
+    assert_eq!(method(&mut m, d, 2, &[]), 0);
+}

@@ -87,7 +87,7 @@ export class DirectX {
       antialias: false,
       preserveDrawingBuffer: true,
     });
-    if (!gl) throw Error('WebGL2 is required for Direct3D 8.');
+    if (!gl) throw Error('WebGL2 is required for Direct3D.');
     this.gl = gl;
     const program = (this.program = gl.createProgram()!);
     for (const [type, src] of [

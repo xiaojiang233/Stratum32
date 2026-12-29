@@ -98,9 +98,9 @@ Config.memory_size、Config.image_base 可覆盖默认值。映像必须位于�
 
 ## 显示模式与像素尺寸
 
-[Display](crates/stratum32-core/src/display.rs) 保存单个虚拟显示器的当前模式与进程内保存的模式。USER 的 [DEVMODEA/W](crates/stratum32-core/src/hle/win2k_user/display.rs) 枚举和切换、系统指标、GDI 设备能力、DirectDraw 和 D3D8 共享该状态。标准模式为 60 Hz。切换会通知顶层窗口 `WM_DISPLAYCHANGE`，测试模式不改变当前显示。
+[Display](crates/stratum32-core/src/display.rs) 保存单个虚拟显示器的当前模式与进程内保存的模式。USER 的 [DEVMODEA/W](crates/stratum32-core/src/hle/win2k_user/display.rs) 枚举和切换、系统指标、GDI 设备能力、DirectDraw 和 D3D8/9 共享该状态。标准模式为 60 Hz。切换会通知顶层窗口 `WM_DISPLAYCHANGE`，测试模式不改变当前显示。
 
-固定分辨率下，Classic 按桌面像素宽高分配 RGBA 表面，窗口保留客户坐标。Auto 保留紧凑合成。DirectDraw 重建主表面和后备表面的客体分配及行距，切换时必须先解锁并释放 DC，且需要有足够的堆空间。D3D8 全屏设备更新后备缓冲、视口和 WebGL 输出，旧表面有外部引用时保留原分配。程序显式指定的全屏模式优先，窗口化交换链按程序请求的尺寸运行。
+固定分辨率下，Classic 按桌面像素宽高分配 RGBA 表面，窗口保留客户坐标。Auto 保留紧凑合成。DirectDraw 重建主表面和后备表面的客体分配及行距，切换时必须先解锁并释放 DC，且需要有足够的堆空间。D3D8/9 全屏设备更新后备缓冲、视口和 WebGL 输出，旧表面有外部引用时保留原分配。程序显式指定的全屏模式优先，窗口化交换链按程序请求的尺寸运行。
 
 ## Classic 软件绘制
 
@@ -116,6 +116,7 @@ Config.memory_size、Config.image_base 可覆盖默认值。映像必须位于�
 - **COM vtable ABI**（[dx/mod.rs](crates/stratum32-core/src/dx/mod.rs)、[dx/abi.rs](crates/stratum32-core/src/dx/abi.rs)）：在客户堆分配接口对象，首 DWORD 指向只读 vtable，槽位填入可复用 thunk。支持 `IDirectDraw7`/`IDirectDrawSurface7`/`IDirectDrawPalette`/`IDirectDrawClipper`、`IDirect3D8`/`IDirect3DDevice8`/纹理/表面/顶点与索引缓冲、`IDirectInput8A`/`IDirectInputDevice8A`（键盘与手柄空枚举）、`IDirectSound8`/`IDirectSoundBuffer8`/`IDirectSoundNotify`，共享引用计数并严格按 `接口::方法名` 报错。
 - **DirectDraw 7 → 软件帧缓冲**（[dx/ddraw.rs](crates/stratum32-core/src/dx/ddraw.rs)）：支持 8/16/24/32 bpp 表面、`DDSCAPS_COMPLEX | DDSCAPS_FLIP` 后备缓冲、`Blt`/`BltFast`（填充、色键透明与缩放）、`Flip` 与 `GetDC`/`ReleaseDC` 互通，直接输出到 `graphics.front`。
 - **Direct3D 8 → WebGL2**（[dx/d3d.rs](crates/stratum32-core/src/dx/d3d.rs)、[dx/resources.rs](crates/stratum32-core/src/dx/resources.rs)、[web/src/directx.ts](web/src/directx.ts)）：支持 DXT1/DXT3/DXT5 软解压、双纹理阶段（`op=7` 41 字 header + 9 字/顶点含 `uv1`）、离屏 RenderTarget FBO（`op=8`）、矩阵/UV 变换（保留 `D3DFVF_XYZRHW`）、6 字段 `D3DVIEWPORT8`（`gl.depthRange(minZ, maxZ)`）与相邻 quad 批处理。
+- **Direct3D 9** 的[适配层](crates/stratum32-core/src/dx/d3d9.rs)使用独立的 32 位 COM 虚表和 IID，按 56 字节的 D3DPRESENT_PARAMETERS 和 D3D9 表面描述处理参数。将 FVF、采样状态、流偏移及带符号的 BaseVertexIndex 转入共用固定管线。绑定资源由设备持有引用，解绑、Reset 或销毁时释放。未覆盖的 HRESULT 方法返回 D3DERR_NOTAVAILABLE。[浏览器测试](web/scripts/apis.mjs)从内存构造 PE，经 IAT、虚表和 WebGL2 绘制三角形，回读前景和背景像素。
 - **DirectSound + MMIO 流式 BGM**（[dx/sound.rs](crates/stratum32-core/src/dx/sound.rs)、[hle/winmm.rs](crates/stratum32-core/src/hle/winmm.rs)、[web/src/game.ts](web/src/game.ts)）：`winmm.dll` 从 VFS 直接提供 128 KiB 客体 `MMIO_ALLOCBUF` 窗口并支持按需延迟读取，同时提供 MIDI/手柄/波形设备安全空回退；`IDirectSoundNotify` 按 `audio_us` 真实音频游标触发播放偏移事件及 `DSBPN_OFFSETSTOP`，唤醒工作线程续填缓冲。`Unlock` 在播放中的流式缓冲上发送增量 PCM 补丁（`op=2`），`SetVolume`/`SetPan` 实时更新增益与声像。浏览器端对一次性音效使用 `AudioBufferSourceNode`，对流式 BGM 使用内联 `AudioWorkletNode`（6 秒立体声环形缓冲 + 线性插值重采样）。
 - **SEH 与硬件异常**（[bridge/seh.rs](crates/stratum32-core/src/bridge/seh.rs)）：支持按当前线程 `FS:[0]` 异常链派发 `RaiseException` 以及 `#DE`（除零/商溢出）和访问违例（AV）硬件异常（无处理器时保持显式报错），并应用客体修改后的 `CONTEXT`。
 - **延迟 VFS 与存档**（[vfs.rs](crates/stratum32-core/src/vfs.rs)、[web/src/game.ts](web/src/game.ts)）：用户选择的本地目录只登记路径不预读全部数据；`CreateFileA/W`、`mmioOpenA` 或 `CreateProcessA/W` 命中未加载文件时暂停当前切片并向宿主请求字节，加载完成后继续执行。运行时修改的小型配置文件（`.cfg`/`.ini`/`.sav`/`.save`/`.dat`，≤ 256 KiB）按目录名通过 `localStorage` 持久化。
@@ -123,4 +124,4 @@ Config.memory_size、Config.image_base 可覆盖默认值。映像必须位于�
 
 ## 后续扩展
 
-D3D9、可编程着色器、真正硬件 MIDI 合成、OpenGL/DirectShow/Winsock 及 WASM 热点块的间接跳转优化。
+D3D9 多级贴图、可编程着色器、真正硬件 MIDI 合成、OpenGL/DirectShow/Winsock 及 WASM 热点块的间接跳转优化。

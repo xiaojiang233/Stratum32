@@ -41,6 +41,7 @@ pub(crate) fn is_builtin_dll(name: &str) -> bool {
             | "wsock32.dll"
             | "imm32.dll"
             | "ddraw.dll"
+            | "d3d9.dll"
             | "d3d8.dll"
             | "dinput8.dll"
             | "dsound.dll"
@@ -50,7 +51,7 @@ pub(crate) fn is_builtin_dll(name: &str) -> bool {
 pub(crate) fn signature(s: &Symbol) -> Option<(Abi, u32)> {
     match s.dll.as_str() {
         "advapi32.dll" => advapi32::argc(&s.name).map(|n| (Abi::Stdcall, n)),
-        "d3d8.dll" | "ddraw.dll" | "dinput8.dll" | "dsound.dll" => {
+        "d3d9.dll" | "d3d8.dll" | "ddraw.dll" | "dinput8.dll" | "dsound.dll" => {
             crate::dx::argc(&s.dll, &s.name).map(|n| (Abi::Stdcall, n))
         }
         "ntdll.dll" => ntdll::argc(&s.name).map(|n| (Abi::Stdcall, n)),
@@ -103,7 +104,7 @@ pub(crate) fn invoke(m: &mut Machine, s: &Symbol, args: &[u32]) -> Result<Action
     }
     match s.dll.as_str() {
         "advapi32.dll" => advapi32::invoke(m, &s.name, args).map(Action::Return),
-        "d3d8.dll" | "ddraw.dll" | "dinput8.dll" | "dsound.dll" => {
+        "d3d9.dll" | "d3d8.dll" | "ddraw.dll" | "dinput8.dll" | "dsound.dll" => {
             crate::dx::dispatch(m, &s.name, args)
         }
         "kernel32.dll" if s.name == "RaiseException" => Ok(Action::Raise),
