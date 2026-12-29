@@ -80,7 +80,7 @@ npm run dev
 - **Open folder** / 拖入目录：按需延迟只读挂载整个目录到 `C:\`。根目录仅含一个 `.exe` 时自动运行；含多个 `.exe` 时打开只读文件管理器供选择。
 - **Files**：打开只读 `C:\` 文件管理器，支持目录浏览、文本/图片/音频/十六进制预览及直接运行其中任意 `.exe`。
 - **分辨率切换器**：`Auto` 保留紧凑窗口。9 档固定分辨率从 640×480 到 1920×1080，切换时更新客体桌面、显示模式和全屏缓冲区。窗口化 D3D8 程序仍可指定自己的后备缓冲尺寸。
-- **实验性 WASM JIT** 在地址后追加 `?jit=1`（例如 `?demo=hello&jit=1`）。默认仍使用 `BlockInterpreter`。热点整数与普通访存循环支持模块内跨块直连。跨页、写代码页等访问回到检查路径，频繁换页时自动暂用基本块解释器。
+- **实验性 WASM JIT** 在地址后追加 `?jit=1`（例如 `?demo=hello&jit=1`）。默认仍使用 `BlockInterpreter`。热点循环支持跨块直连。稀疏访问每页先暂存 64 字节，密集访问再升级为整页。跨页操作数、写代码页等访问由解释器检查。
 - **控制与调试**：**Run** (`F5`)、**Pause** (`F6`)、**Step** (`F10`)、**Reset** (`Shift+F5`)、**API Trace** 开关、**HEX/DEC** 寄存器进制切换、全屏切换。挂载目录时自动关闭 `API Trace` 以提高吞吐，并将不超过 256 KiB 的 `.cfg`/`.ini`/`.sav`/`.save`/`.dat` 运行时修改按目录名存入 `localStorage`。
 
 `npm run dev` 和 `npm run build` 都会先运行 `npm run wasm`，将绑定与 WASM 输出到 git 忽略的 `web/src/pkg/`。`web/scripts/wasm.mjs` 会优先使用项目内 `.tools/bin` 与 `.tools/node_modules/wasm-pack/binary`，再回退到 `PATH`。
@@ -99,12 +99,25 @@ cd web
 npm run build
 npm run test:jit
 npm run bench:jit
+npm run bench:pe
 npm test
 STRATUM32_JIT=1 npm test
 npm run preview
 ```
 
-[JIT 验证脚本](web/scripts/jit.mjs) 直接加载上一步构建的绑定。差分测试用计数器确认普通访存和直连分支确实在 WASM 内执行，并比较寄存器、EIP、EFLAGS、步数、内存回读及异常状态。基准覆盖寄存器、压栈出栈、固定地址读写、变址寻址、双块循环、64 KiB 顺序访问和 4 KiB 大步长访问，先预热 10 万条指令，再报告 7 轮各 100 万条指令的耗时中位数。结果只代表对应引擎和微基准，未计入编译开销、绘制或音频。
+[JIT 验证脚本](web/scripts/jit.mjs) 直接加载上一步构建的绑定。差分测试比较寄存器、EIP、EFLAGS、步数、内存回读及异常状态。微基准先预热 10 万条指令，再报告 7 轮各 100 万条指令的耗时中位数。4 KiB 步长测试覆盖原有 64 KiB 工作集、512 KiB 工作集和读写不同页的循环，并检查实际编译执行的访存数量，避免把长期解释回退计为优化成功。
+
+### Win32 程序对比
+
+[程序基准](web/scripts/bench-pe.mjs) 默认运行仓库里的原版 `controls.exe`，启动窗口、点击 Reset 512 次后关闭。还可以用匹配版本的 Win32 命令行 `FASM.EXE` 和源码目录，让汇编器在模拟器内重新构建自身。脚本只在 Stratum32 内执行 PE，不下载或分发第三方二进制文件。
+
+本次使用 [flat assembler 1.73.35 源码](https://github.com/tgrysztar/fasm/tree/225ce90e81e69877ab42505f7713e3d3fd531d42)。在上游 `SOURCE/WIN32` 目录中用同版本宿主汇编器运行 `fasm FASM.ASM FASM.EXE`，再从本仓库的 `web` 目录运行以下命令。大小写敏感的文件系统需为源码中引用的 `.INC` 文件提供小写文件名或软链接。
+
+```sh
+npm run bench:pe -- /path/to/SOURCE/WIN32/FASM.EXE /path/to/SOURCE
+```
+
+每次新建虚拟机，以 16,384 条为一个执行片。两后端先各预热一次，再交替顺序各测 5 次并输出原始耗时和中位数。墙钟计时包含客体运行、动态编译与模拟 API，排除加载 PE、挂载文件、结果校验和浏览器呈现。脚本校验退出码、寄存器、步数与控制台输出，两个后端生成的 PE 必须逐字节一致。仅与宿主构建比较时忽略时间戳和 PE 校验和。FASM 自己打印的秒数来自模拟时钟。运行结果见 [JIT 基准记录](JIT_BENCHMARKS.md)。
 
 静态部署产物位于 `web/dist/`，需通过 HTTP 提供并保证 `.wasm` 使用 `application/wasm` MIME 类型。
 

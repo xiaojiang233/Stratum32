@@ -550,6 +550,10 @@ impl Cpu {
             }
             Sahf => self.eflags = (self.eflags & !0xd5) | ((self.regs[EAX] >> 8) & 0xd5),
             Lahf => self.regs[EAX] = (self.regs[EAX] & !0xff00) | (((self.eflags & 0xd5) | 2) << 8),
+            Cbw => {
+                let ax = signed(self.regs[EAX], 1) as u16;
+                self.regs[EAX] = (self.regs[EAX] & 0xffff_0000) | u32::from(ax);
+            }
             Cwde => self.regs[EAX] = signed(self.regs[EAX], 2) as u32,
             Push if i.stack_pointer_increment() == -4 => {
                 let v =

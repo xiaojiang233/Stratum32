@@ -116,8 +116,17 @@ fn edge(i: &mut InstructionSink, nodes: &[Node], from: usize, target: u32, neste
     });
 }
 
-pub(super) fn emit(f: &mut Function, decoder: &BlockInterpreter, root: usize) {
+pub(super) fn emit(f: &mut Function, decoder: &BlockInterpreter, root: usize) -> bool {
     let nodes = collect(decoder, root);
+    // A straight-line region exits on every dispatch. Entering JS, staging
+    // memory and compiling a module costs more than those few micro-ops.
+    let entry = nodes[0].start();
+    if !nodes.iter().any(|n| {
+        let (target, fall) = n.targets();
+        target == entry || fall == Some(entry)
+    }) {
+        return false;
+    }
     f.instructions().block(Empty).loop_(Empty);
     for _ in 1..nodes.len() {
         f.instructions().block(Empty);
@@ -130,6 +139,7 @@ pub(super) fn emit(f: &mut Function, decoder: &BlockInterpreter, root: usize) {
             instruction(
                 f,
                 op,
+                node.ops[..index].last(),
                 node.block.ips[index],
                 index as u32,
                 (nodes.len() - k) as u32,
@@ -152,4 +162,5 @@ pub(super) fn emit(f: &mut Function, decoder: &BlockInterpreter, root: usize) {
         }
     }
     f.instructions().end().end();
+    true
 }

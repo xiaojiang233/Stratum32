@@ -10,6 +10,7 @@
     "test": "node scripts/smoke.mjs",
     "test:jit": "node scripts/jit.mjs",
     "bench:jit": "node scripts/jit.mjs --bench",
+    "bench:pe": "node scripts/bench-pe.mjs",
     "test:game": "node scripts/game.mjs",
     "preview": "vite preview"
   },
