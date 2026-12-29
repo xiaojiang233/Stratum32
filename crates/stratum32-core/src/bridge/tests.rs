@@ -3,6 +3,7 @@ mod dx;
 mod gui;
 mod gui2;
 mod m2;
+mod ntdll;
 mod stage34;
 mod win2k;
 

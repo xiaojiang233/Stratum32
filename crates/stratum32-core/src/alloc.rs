@@ -2,11 +2,29 @@ use crate::memory::{align, Memory, EXEC, PAGE, READ, RW};
 use crate::Result;
 use std::collections::BTreeMap;
 
+// Metadata bit outside the R/W/X mask. A committed PAGE_NOACCESS page
+// must remain distinguishable from a reserved/unmapped page (flags == 0)
+// even when re-protecting a PE image, stack, or heap outside this arena.
+pub(crate) const NO_ACCESS: u8 = 8;
+
+pub(crate) fn page_access(protection: u32) -> Option<u8> {
+    Some(match protection {
+        1 => NO_ACCESS,
+        2 => READ,
+        4 => RW,
+        0x10 => EXEC,
+        0x20 => READ | EXEC,
+        0x40 => RW | EXEC,
+        _ => return None,
+    })
+}
+
 // First fit over allocated ranges. Freed gaps naturally coalesce.
 pub(crate) struct Arena {
     start: u32,
     end: u32,
     blocks: BTreeMap<u32, u32>,
+    reservations: BTreeMap<u32, u32>, // allocation base -> initial protection
 }
 impl Arena {
     pub fn new(start: u32, end: u32) -> Self {
@@ -14,6 +32,7 @@ impl Arena {
             start,
             end,
             blocks: BTreeMap::new(),
+            reservations: BTreeMap::new(),
         }
     }
 
@@ -103,6 +122,15 @@ impl Arena {
             })
     }
 
+    /// Base address and initial protection of a private virtual allocation.
+    pub fn reservation(&self, addr: u32) -> Option<(u32, u32)> {
+        let (&base, &size) = self.blocks.range(..=addr).next_back()?;
+        if addr - base >= size {
+            return None;
+        }
+        Some((base, *self.reservations.get(&base)?))
+    }
+
     pub fn virtual_alloc(
         &mut self,
         mem: &mut Memory,
@@ -111,14 +139,8 @@ impl Arena {
         flags: u32,
         protect: u32,
     ) -> Result<u32> {
-        let access = match protect {
-            1 => 0,
-            2 => READ,
-            4 => RW,
-            0x10 => EXEC,
-            0x20 => READ | EXEC,
-            0x40 => RW | EXEC,
-            _ => return Ok(0),
+        let Some(access) = page_access(protect) else {
+            return Ok(0);
         };
         if size == 0 || flags & 0x3000 == 0 {
             return Ok(0);
@@ -134,6 +156,7 @@ impl Arena {
             let Some(ptr) = self.reserve(addr, len, PAGE) else {
                 return Ok(0);
             };
+            self.reservations.insert(ptr, protect);
             ptr
         } else if self.contains(addr, len) {
             addr
@@ -165,6 +188,9 @@ impl Arena {
         mem.protect(ptr, len, RW)?;
         mem.bytes_mut(ptr, len as usize)?.fill(0);
         mem.protect(ptr, len, 0)?;
+        if flags == 0x8000 {
+            self.reservations.remove(&ptr);
+        }
         Ok(true)
     }
 }

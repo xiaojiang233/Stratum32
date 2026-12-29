@@ -29,7 +29,10 @@ pub(crate) struct Imports {
 impl Imports {
     pub fn new() -> Self {
         Self {
-            modules: vec![("kernel32.dll".into(), 0x7000_0000)],
+            modules: vec![
+                ("kernel32.dll".into(), 0x7000_0000),
+                ("ntdll.dll".into(), 0x7001_0000),
+            ],
             symbols: vec![],
             lookup: BTreeMap::new(),
         }

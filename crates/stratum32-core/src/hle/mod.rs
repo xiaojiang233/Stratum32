@@ -4,6 +4,7 @@ mod gdi32;
 mod imm32;
 mod kernel32;
 pub(crate) mod msvcrt;
+mod ntdll;
 mod ole32;
 mod oleaut32;
 mod shell;
@@ -23,6 +24,7 @@ pub(crate) fn is_builtin_dll(name: &str) -> bool {
     matches!(
         name,
         "kernel32.dll"
+            | "ntdll.dll"
             | "user32.dll"
             | "gdi32.dll"
             | "advapi32.dll"
@@ -51,6 +53,7 @@ pub(crate) fn signature(s: &Symbol) -> Option<(Abi, u32)> {
         "d3d8.dll" | "ddraw.dll" | "dinput8.dll" | "dsound.dll" => {
             crate::dx::argc(&s.dll, &s.name).map(|n| (Abi::Stdcall, n))
         }
+        "ntdll.dll" => ntdll::argc(&s.name).map(|n| (Abi::Stdcall, n)),
         "kernel32.dll" => kernel32::argc(&s.name).map(|n| (Abi::Stdcall, n)),
         "user32.dll" => user32::argc(&s.name).map(|n| {
             let abi = if matches!(s.name.as_str(), "wsprintfA" | "wsprintfW") {
@@ -181,6 +184,7 @@ pub(crate) fn invoke(m: &mut Machine, s: &Symbol, args: &[u32]) -> Result<Action
                 timeout_ms: args[3],
             })
         }
+        "ntdll.dll" => ntdll::invoke(m, &s.name, args).map(Action::Return),
         "kernel32.dll" => kernel32::invoke(m, &s.name, args).map(Action::Return),
         "user32.dll" => user32::invoke(m, &s.name, args),
         "winmm.dll" => winmm::invoke(m, &s.name, args).map(Action::Return),

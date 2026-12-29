@@ -271,20 +271,6 @@ fn read_str(m: &Machine, p: u32, wide: bool) -> Result<String> {
     }
 }
 
-fn flags_to_protect(flags: u8) -> u32 {
-    match (
-        flags & crate::memory::READ != 0,
-        flags & crate::memory::WRITE != 0,
-        flags & crate::memory::EXEC != 0,
-    ) {
-        (false, false, false) => 0x01, // PAGE_NOACCESS
-        (true, false, false) => 0x02,  // PAGE_READONLY
-        (_, true, false) => 0x04,      // PAGE_READWRITE
-        (_, false, true) => 0x20,      // PAGE_EXECUTE_READ
-        (_, true, true) => 0x40,       // PAGE_EXECUTE_READWRITE
-    }
-}
-
 fn write_str(m: &mut Machine, s: &str, p: u32, cap: u32, wide: bool) -> Result<u32> {
     if wide {
         copy_w(m, s, p, cap)
@@ -504,31 +490,27 @@ pub(crate) fn invoke(m: &mut Machine, n: &str, a: &[u32]) -> Result<u32> {
             if old_ptr == 0 || size == 0 {
                 return fail(m, 87, 0);
             }
-            let Some(old_flags) = m.memory.page_flags(addr) else {
+            // As before, approximate copy-on-write as a private writable page.
+            let protection = match prot & 0xff {
+                0x08 => 4,
+                0x80 => 0x40,
+                other => other,
+            };
+            let Some(new_flags) = crate::alloc::page_access(protection) else {
+                return fail(m, 87, 0);
+            };
+            let start = addr & !(crate::memory::PAGE - 1);
+            let Some(end) = addr
+                .checked_add(size)
+                .and_then(|end| crate::memory::align(end, crate::memory::PAGE).ok())
+            else {
                 return fail(m, 487, 0);
             };
-            let new_flags = match prot & 0xff {
-                0x01 => 0,                                              // PAGE_NOACCESS
-                0x02 => crate::memory::READ,                            // PAGE_READONLY
-                0x04 | 0x08 => crate::memory::RW, // PAGE_READWRITE / WRITECOPY
-                0x10 => crate::memory::READ | crate::memory::EXEC, // PAGE_EXECUTE
-                0x20 => crate::memory::READ | crate::memory::EXEC, // PAGE_EXECUTE_READ
-                0x40 | 0x80 => crate::memory::RW | crate::memory::EXEC, // PAGE_EXECUTE_READWRITE
-                _ => return fail(m, 87, 0),
-            };
-            let page_start = addr & !(crate::memory::PAGE - 1);
-            let Some(end) = addr.checked_add(size) else {
+            let Some(old) = super::ntdll::committed_protection(m, start, end - start) else {
                 return fail(m, 487, 0);
             };
-            let page_end = (end + crate::memory::PAGE - 1) & !(crate::memory::PAGE - 1);
-            // Validate and write lpflOldProtect before removing write access on target pages.
-            m.memory.write_u32(old_ptr, flags_to_protect(old_flags))?;
-            if m.memory
-                .protect(page_start, page_end - page_start, new_flags)
-                .is_err()
-            {
-                return fail(m, 487, 0);
-            }
+            m.memory.write_u32(old_ptr, old)?;
+            m.memory.protect(start, end - start, new_flags)?;
             Ok(1)
         }
         "VirtualQuery" => {
@@ -536,26 +518,10 @@ pub(crate) fn invoke(m: &mut Machine, n: &str, a: &[u32]) -> Result<u32> {
             if len < 28 || buf == 0 {
                 return fail(m, 87, 0);
             }
-            let Some(flags) = m.memory.page_flags(addr) else {
+            let Some(info) = super::ntdll::basic_info(m, addr) else {
                 return fail(m, 87, 0);
             };
-            let base = addr & !(crate::memory::PAGE - 1);
-            let mut end = base + crate::memory::PAGE;
-            while end < m.memory.size() && m.memory.page_flags(end) == Some(flags) {
-                end += crate::memory::PAGE;
-            }
-            let prot = flags_to_protect(flags);
-            let state = if flags == 0 { 0x10000 } else { 0x1000 }; // MEM_FREE / MEM_COMMIT
-            m.memory.bytes_mut(buf, 28)?.fill(0);
-            m.memory.write_u32(buf, base)?;
-            m.memory
-                .write_u32(buf + 4, if flags == 0 { 0 } else { base })?;
-            m.memory.write_u32(buf + 8, prot)?;
-            m.memory.write_u32(buf + 12, end - base)?;
-            m.memory.write_u32(buf + 16, state)?;
-            m.memory.write_u32(buf + 20, prot)?;
-            m.memory
-                .write_u32(buf + 24, if flags == 0 { 0 } else { 0x20000 })?; // MEM_PRIVATE
+            super::ntdll::write_words(&mut m.memory, buf, &info)?;
             Ok(28)
         }
         "DisableThreadLibraryCalls" => {

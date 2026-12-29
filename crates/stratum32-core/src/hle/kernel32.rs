@@ -229,15 +229,7 @@ pub(super) fn invoke(m: &mut Machine, name: &str, a: &[u32]) -> Result<u32> {
             _ => fail(m, 87, INVALID),
         },
         "CloseHandle" => {
-            if let Some(handle) = m.handles.table.remove(&a[0]) {
-                if let Handle::File {
-                    path,
-                    writable: true,
-                    ..
-                } = handle
-                {
-                    m.vfs.changed.insert(path);
-                }
+            if close_handle(m, a[0]) {
                 Ok(1)
             } else {
                 fail(m, 6, 0)
@@ -272,6 +264,21 @@ pub(super) fn invoke(m: &mut Machine, name: &str, a: &[u32]) -> Result<u32> {
         }
         _ => crate::win::invoke(m, name, a),
     }
+}
+
+pub(super) fn close_handle(m: &mut Machine, h: u32) -> bool {
+    let Some(handle) = m.handles.table.remove(&h) else {
+        return false;
+    };
+    if let Handle::File {
+        path,
+        writable: true,
+        ..
+    } = handle
+    {
+        m.vfs.changed.insert(path);
+    }
+    true
 }
 
 fn open(m: &mut Machine, a: &[u32], wide: bool) -> Result<u32> {
