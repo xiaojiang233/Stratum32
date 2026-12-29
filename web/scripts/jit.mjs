@@ -31,7 +31,7 @@ function state(vm) {
   return { regs: [...vm.registers()], steps: vm.steps, exit: vm.exit_code };
 }
 
-function compare(code, budgets, { writable = false, failures = 0 } = {}) {
+function compare(code, budgets, { writable = false, failures = 0, memory = false, links = false } = {}) {
   const ref = machine(code, 'interpreter', writable);
   const jit = machine(code, 'jit', writable);
   try {
@@ -47,9 +47,11 @@ function compare(code, budgets, { writable = false, failures = 0 } = {}) {
       }
       assert.deepEqual(state(jit), state(ref), 'budget ' + n + ' code ' + Buffer.from(code).toString('hex'));
     }
-    const [compiled, retired, errors] = jit.jit_stats();
+    const [compiled, retired, errors, accesses, edges] = jit.jit_stats();
     assert.equal(errors, failures);
     if (!failures) assert.ok(compiled && retired, 'did not execute generated Wasm');
+    if (memory) assert.ok(accesses > 0, 'no compiled memory operations');
+    if (links) assert.ok(edges > 0, 'no direct transfers between distinct Wasm blocks');
     return state(jit);
   } finally {
     ref.free();
@@ -57,12 +59,161 @@ function compare(code, budgets, { writable = false, failures = 0 } = {}) {
   }
 }
 
-const loop = body => [...body, 0xeb, 254 - body.length];
+const loop = (body, branch = 0xeb) => [...body, branch, 254 - body.length];
+const le32 = n => [n & 255, (n >>> 8) & 255, (n >>> 16) & 255, n >>> 24];
 const count64 = [0xb9, 64, 0, 0, 0];
 const counted = [...count64, 0x40, 0x49, 0x75, 0xfc]; // inc eax / dec ecx / jne -4
 const exit = [0x50, 0xff, 0x15, 0x60, 0x20, 0x40, 0]; // ExitProcess(eax)
 
+// INC + store in A, load + XOR in B. The skipped INT3 prevents treating
+// A and B as consecutive instructions. Each lap has six instructions.
+const linked = loop([0x40, 0x89, 0x44, 0x24, 0xfc, 0xeb, 1, 0xcc, 0x8b, 0x5c, 0x24, 0xfc, 0x31, 0xda]);
+// Rotate over 256 DWORDs via [esp + ecx*4 - 2048] instead of one fixed slot.
+const indexed = loop([0x40, 0x41, 0x81, 0xe1, ...le32(255), 0x89, 0x84, 0x8c, ...le32(-2048),
+  0x03, 0x94, 0x8c, ...le32(-2048)]);
+
+// Same 64 KiB working set, visited sequentially or one DWORD per page.
+// The stride case deliberately exceeds the four-page window every lap.
+const scan = increment => loop([0x40, 0x81, 0xc1, ...le32(increment), 0x81, 0xe1, ...le32(16383),
+  0x89, 0x84, 0x8c, ...le32(-65536), 0x03, 0x94, 0x8c, ...le32(-65536)]);
+
+function memoryAndLinks() {
+  const cuts = [4096, 0, 1, 'step', 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 4095];
+  compare(linked, cuts, { memory: true, links: true });
+  compare(indexed, cuts, { memory: true });
+  compare(scan(1), [131072, ...cuts], { memory: true });
+  compare(scan(1024), [4096, 16384, 65536, ...cuts]);
+  // Conditional backedge eventually falls through to an IAT thunk.
+  const counting = loop([0x40, 0xeb, 1, 0xcc, 0x49], 0x75);
+  assert.equal(compare([0xb9, ...le32(512), ...counting, ...exit],
+    [1024, 1024, 1, 2, 20], { links: true }).exit, 512);
+
+  // Compare 0x7ffffffd..0x80000000 against 0x7ffffffe. This covers both
+  // outcomes of all 16 conditions, including signed overflow on subtraction.
+  for (let cc = 0; cc < 16; ++cc) {
+    const fork = [0x42, 0x89, 0xd0, 0x83, 0xe0, 3, 5, ...le32(0x7ffffffd), 0x3d, ...le32(0x7ffffffe),
+      0x70 + cc, 3, 0x43, 0xeb, 0xeb, 0x41, 0xeb, 0xe8];
+    const { regs } = compare(fork, cuts, { links: true });
+    assert.ok(regs[1] && regs[3], 'one-sided Jcc test ' + cc);
+  }
+
+  // PUSH/POP and ordinary memory ops must see the same stack bytes.
+  compare(loop([0x40, 0x50, 0x8b, 0x1c, 0x24, 0xff, 4, 0x24, 0x5a]), cuts, { memory: true });
+  // Aliasing byte, word, unaligned DWORD, MOVZX/MOVSX and destination
+  // register also used as the address. Check both values and preserved bits.
+  const widths = loop([0x8d, 0x7c, 0x24, 0xe1, 0xb8, ...le32(0x11223344), 0x89, 7,
+    0x66, 0xc7, 0x47, 1, 0xfe, 0x80, 0xc6, 0x47, 3, 0x7f, 0x0f, 0xbf, 0x5f, 1,
+    0x0f, 0xb6, 0x4f, 1, 0x0f, 0xbe, 0x57, 2, 0x0f, 0xb7, 0x77, 1,
+    0x8a, 0x47, 3, 0x66, 0x8b, 0x47, 2, 0x8b, 0x3f]);
+  const values = compare(widths, [13 * 128, 10, 3], { memory: true }).regs;
+  assert.deepEqual(values.slice(0, 4), [0x11227f80, 254, 0xffffff80, 0xffff80fe]);
+  assert.deepEqual(values.slice(6, 8), [0x80fe, 0x7f80fe44]);
+  assert.equal(compare(loop([0x64, 0xa1, 0x30, 0, 0, 0]), cuts, { memory: true }).regs[0], 0x11000);
+
+  // Exercise RMW flags, preserved CF on INC/DEC, sign-extended immediates,
+  // CMP/TEST without writes and reads after stores through a second address.
+  for (const op of [[0xff, 7], [0xff, 0x0f], [1, 7], [0x83, 0x2f, 0xff],
+                    [0x83, 0x3f, 0xff], [0x85, 7], [0x31, 7], [0x03, 7]]) {
+    compare(loop([0x8d, 0x7c, 0x24, 0xe0, 0xb8, ...le32(0x80000001),
+      0xc7, 7, ...le32(0x7fffffff), 0x39, 7, ...op, 0x8b, 0x5c, 0x24, 0xe0]), cuts, { memory: true });
+  }
+  // Force an unaligned read and write across two valid pages, then keep
+  // running in the following page. EDI changes inside a single long slice.
+  const walk = loop([0x40, 0x89, 7, 0x8b, 0x1f, 0x83, 0xc7, 3]);
+  compare([0xbf, ...le32(0x3f00e00), ...walk], [2501, 17], { memory: true });
+
+  // Visit more pages than the scratch window can hold. Read the evicted
+  // first and last pages back through Interpreter.step after all stores.
+  const first = 0x3f10000;
+  const inner = loop([0x40, 0x89, 7, 0x8b, 0x17, 1, 0xd3, 0x49], 0x75);
+  const outer = loop([0xb9, ...le32(128), ...inner, 0x81, 0xc7, ...le32(4096), 0x4e], 0x75);
+  const walkPages = [0xbf, ...le32(first), 0xbe, ...le32(7), ...outer,
+    0x8b, 0x15, ...le32(first), 0x8b, 0x35, ...le32(first + 6 * 4096)];
+  const pages = compare(walkPages, [2 + 7 * (4 + 128 * 6), 'step', 'step'], { memory: true });
+  assert.equal(pages.regs[2], 128);
+  assert.equal(pages.regs[6], 896);
+
+  // Change the destination of a hot byte store to the INC opcode in its
+  // linked successor. That very iteration must observe DEC instead.
+  const patch = loop([0xc6, 7, 0x48, 0xeb, 1, 0xcc, 0x40, 0x49], 0x75);
+  const changed = compare([0xbf, ...le32(0x3f01000), 0xb9, ...le32(256), ...patch,
+    0xbf, ...le32(entry + 16), 0xeb, 256 - patch.length - 7], [1282, 5],
+    { writable: true, memory: true, links: true });
+  assert.equal(changed.regs[0], 255);
+
+  // The failing instruction is itself hot, after a committed store and INC.
+  // Comparing to single steps catches stale EIP, flags or lost step counts.
+  const rmw = loop([0x40, 0x89, 0x44, 0x24, 0xe0, 1, 7, 0x49], 0x75);
+  const data = 0x3f01000;
+  const hot = [0xbf, ...le32(data), 0xb9, ...le32(256), ...rmw];
+  const back = entry + 10;
+  for (const [target, reason] of [
+    [0x401000, /access violation.*required 0x2/], // RX
+    [0x3effffe, /access violation.*required 0x1/], // guard
+    [0x3ffffff, /out of bounds/],
+    [0xffffffff, /out of bounds/],
+    [data, /access violation.*required 0x2/], // VirtualProtect(data, PAGE_READONLY)
+  ]) {
+    const protect = target === data;
+    const tail = protect
+      ? [0x6a, 0, 0x54, 0x6a, 2, 0x68, ...le32(4096), 0x68, ...le32(data),
+          0x68, ...le32(back), 0xff, 0x25, 0x64, 0x20, 0x40, 0]
+      : [0xbf, ...le32(target), 0xeb, 256 - rmw.length - 7];
+    const code = [...hot, ...tail];
+    const ref = machine(code, 'interpreter', false, protect);
+    const jit = machine(code, 'jit', false, protect);
+    try {
+      for (let i = 0; i < 1282 + (protect ? 8 : 2) + 2; ++i) ref.step();
+      assert.throws(() => ref.step(), reason);
+      assert.throws(() => jit.run_slice(2000), reason);
+      assert.deepEqual(state(jit), state(ref));
+      assert.equal(jit.registers()[8], back + 5);
+      assert.ok(jit.jit_stats()[3] > 0);
+      assert.equal(jit.jit_stats()[2], 0);
+    } finally {
+      ref.free();
+      jit.free();
+    }
+  }
+}
+
+// The last iteration writes two bytes past the end of guest memory.
+// The preceding store must commit and neither in-range byte may be
+// modified by the failed store. One bulk slice spans the fault and SEH.
+function linkedFault() {
+  const end = 0x4000000;
+  const body = loop([0x40, 0x89, 0x44, 0x24, 0x80, 0xeb, 1, 0xcc, 0x89, 7, 0x83, 0xc7, 4]);
+  const code = [0xbc, ...le32(end - 8192), // Keep registration clear of the stores.
+    0x68, ...le32(entry + 128), 0x6a, 0xff, 0x64, 0x89, 0x25, ...le32(0),
+    0x66, 0xc7, 5, ...le32(end - 2), 0x22, 0x11, 0xbf, ...le32(end - 2 - 128 * 4), ...body];
+  while (code.length < 128) code.push(0x90);
+  code.push(0x8b, 0x44, 0x24, 0x0c, 0xc7, 0x80, ...le32(184), ...le32(entry + 160),
+    0x31, 0xc0, 0xc3); // CONTEXT.Eip = landing
+  while (code.length < 160) code.push(0x90);
+  code.push(0x0f, 0xb7, 0x1d, ...le32(end - 2), 0x8b, 0x74, 0x24, 0x80, 0xeb, 0xfe);
+  const ref = machine(code, 'interpreter');
+  const jit = machine(code, 'jit');
+  try {
+    const beforeFault = 6 + 128 * 6 + 3;
+    ref.run_slice(beforeFault);
+    ref.run_slice(7);
+    jit.run_slice(beforeFault + 7);
+    assert.deepEqual(state(jit), state(ref));
+    assert.equal(jit.registers()[3], 0x1122);
+    assert.equal(jit.registers()[6], 129);
+    assert.equal(jit.registers()[8], entry + 171);
+    const [, , failures, accesses, edges] = jit.jit_stats();
+    assert.equal(failures, 0);
+    assert.ok(accesses && edges);
+  } finally {
+    ref.free();
+    jit.free();
+  }
+}
+
 function differential() {
+  memoryAndLinks();
+  linkedFault();
   const budgets = [0, 1, 2, 511, 1, 'step', 3, 97, 1023, 5];
   const cases = [
     [0x40], [0x48], [0xf7, 0xd0], [0x01, 0xd8], [0x29, 0xd8], [0x39, 0xd8],
@@ -191,6 +342,28 @@ function differential() {
       WebAssembly[key] = original;
     }
   }
+  // Trap after generated code has written its private page copy. A retry
+  // must not increment the guest DWORD twice.
+  const original = WebAssembly.Instance;
+  let trapped = false;
+  try {
+    WebAssembly.Instance = function (...args) {
+      const { run } = new original(...args).exports;
+      return { exports: { run(budget) {
+        const n = run(budget);
+        if (!trapped && n && new Uint32Array(args[1].env.scratch.buffer)[11]) {
+          trapped = true;
+          throw Error('trap after staged store');
+        }
+        return n;
+      } } };
+    };
+    const update = loop([0xff, 0x44, 0x24, 0xe0, 0x8b, 0x44, 0x24, 0xe0]);
+    assert.equal(compare(update, [3 * 512], { failures: 1 }).regs[0], 512);
+    assert.ok(trapped);
+  } finally {
+    WebAssembly.Instance = original;
+  }
   console.log('JIT differential checks passed on ' + process.version);
 }
 
@@ -201,6 +374,10 @@ function bench() {
     ['register', loop([0x01, 0xc3, 0x83, 0xc0, 3, 0x31, 0xda, 0x49])],
     ['stack', loop([0x40, 0x50, 0x5b, 0x31, 0xda])],
     ['memory', loop([0x40, 0x89, 0x44, 0x24, 0xfc, 0x8b, 0x5c, 0x24, 0xfc, 0x31, 0xda])],
+    ['indexed', indexed],
+    ['linked', linked],
+    ['stream', scan(1)],
+    ['page-stride', scan(1024)],
   ]) {
     let expected;
     for (const backend of ['interpreter', 'block', 'jit']) {
@@ -216,11 +393,15 @@ function bench() {
         assert.equal(vm.steps, 100_000 + iterations * budget);
         expected ??= state(vm);
         assert.deepEqual(state(vm), expected);
-        const [compiled, retired, failures] = vm.jit_stats();
-        if (backend === 'jit') assert.ok(compiled && retired && !failures);
+        const [compiled, retired, failures, accesses, edges] = vm.jit_stats();
+        if (backend === 'jit') {
+          assert.ok(compiled && retired && !failures);
+          if (['memory', 'indexed', 'linked', 'stream'].includes(workload)) assert.ok(accesses > 0);
+          if (workload === 'linked') assert.ok(edges > 0);
+        }
         const median = times.sort((a, b) => a - b)[iterations >> 1];
         console.log(workload, backend, median.toFixed(2), 'ms / 1M instructions,',
-          (budget / median / 1000).toFixed(2), 'MIPS, JIT retired', retired);
+          (budget / median / 1000).toFixed(2), 'MIPS, JIT retired', retired, 'memory', accesses, 'links', edges);
       } finally {
         vm.free();
       }

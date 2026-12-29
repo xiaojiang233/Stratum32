@@ -1,13 +1,11 @@
-//! Opt-in tier for browser Wasm. Share the exact decoder and micro-ops
-//! with BlockInterpreter. Each dispatch retires a non-faulting prefix OR
-//! one checked instruction, so Result::Err never loses a retired count.
+//! Opt-in Wasm tier. Compiled regions use isolated, checked page copies.
+//! Return the retired prefix before retrying a potentially faulting instruction.
 mod emit;
+mod pages;
 
-use super::{BlockInterpreter, Cpu, CpuBackend, Memory, Result};
-use crate::{
-    cpu::{Interpreter, ESP},
-    memory::{EXEC, PAGE, RW},
-};
+use super::{BlockInterpreter, Cpu, CpuBackend, Kind, Memory, Result};
+use crate::cpu::Interpreter;
+use pages::*;
 use std::{cell::Cell, rc::Rc, sync::Arc};
 use wasm_bindgen::prelude::*;
 
@@ -19,26 +17,52 @@ extern "C" {
     #[wasm_bindgen(catch, js_name = runBlock)]
     fn run(
         block: &JsValue,
-        registers: &mut [u32],
+        header: &mut [u32],
+        pages: &mut [u8],
         budget: u32,
     ) -> std::result::Result<u32, JsValue>;
 }
 
 const HOT: u8 = 32;
 const MAX_COMPILED: usize = 512;
+const SHORT_RUN: u32 = 128;
+const MISS_LIMIT: u8 = 8;
+const RETRY_AFTER: u32 = 16_384;
 
 #[derive(Clone, Copy, Default)]
 pub struct JitStats {
     pub compiled: u64,
     pub retired: u64,
     pub failures: u64,
+    pub memory_ops: u64,
+    pub links: u64,
 }
 
 struct Profile {
     len: u32,
-    words: usize,
+    self_loop: bool,
+    short_misses: u8,
+    cooldown: u32,
     hits: u8,
     code: Option<JsValue>,
+    pages: Pages,
+}
+
+impl Profile {
+    fn observe_run(&mut self, page: u32, retired: u32) {
+        self.pages.observe(page);
+        // Rapid page churn can cost more in copies and host transitions
+        // than interpreting the same micro-ops. Retry after a bounded pause.
+        if page != INVALID && retired < SHORT_RUN {
+            self.short_misses += 1;
+            if self.short_misses == MISS_LIMIT {
+                self.cooldown = RETRY_AFTER;
+                self.short_misses = 0;
+            }
+        } else {
+            self.short_misses = 0;
+        }
+    }
 }
 
 #[derive(Default)]
@@ -51,6 +75,7 @@ pub struct WasmJit {
     compiled: usize,
     disabled: bool,
     stats: Rc<Cell<JitStats>>,
+    data: Vec<u8>,
 }
 
 impl WasmJit {
@@ -99,39 +124,25 @@ impl CpuBackend for WasmJit {
         }
         let block = &self.decoder.blocks[id];
         if id == self.profiles.len() {
-            let (len, words) = emit::prefix(&block.ops);
+            let ops = emit::prefix(block);
             self.profiles.push(Profile {
-                len,
-                words,
+                len: ops.len() as u32,
+                self_loop: ops
+                    .last()
+                    .is_some_and(|op| matches!(op.k, Kind::JmpRel | Kind::JccRel) && op.disp == ip),
+                short_misses: 0,
+                cooldown: 0,
                 hits: 0,
                 code: None,
+                pages: Pages::default(),
             });
         }
         let p = &mut self.profiles[id];
-        // Guard every entry, including cache hits. Reject page crossings,
-        // executable aliases and wrapping ESP. A failed guard is not itself
-        // a guest fault: a preceding instruction might still need to retire.
-        let sp = cpu.regs[ESP];
-        let bottom = sp.wrapping_sub(4 * p.words as u32);
-        let safe_stack = p.words == 0
-            || (bottom / PAGE == sp.wrapping_sub(1) / PAGE
-                && mem
-                    .page_flags(bottom)
-                    .is_some_and(|flags| flags & (RW | EXEC) == RW));
-        if p.len == 0 || !safe_stack {
-            // No linear guest loads/stores in generated code. Re-fetch and
-            // execute at the exact fault IP through Memory (including FS,
-            // KUSER, cross-page checks, REP iterations and code_gen writes).
-            self.step(cpu, mem)?;
-            return Ok(1);
-        }
-
-        if budget >= p.len && !self.disabled {
+        if p.len != 0 && budget >= p.len && !self.disabled && p.cooldown == 0 {
             p.hits = p.hits.saturating_add(1);
             let mut stats = self.stats.get();
             if p.hits == HOT && self.compiled < MAX_COMPILED {
-                let n = p.len as usize;
-                let bytes = emit::module(ip, block.ips[n], &block.ops[..n], p.words);
+                let bytes = emit::module(&self.decoder, id);
                 match compile(&bytes) {
                     Ok(code) => {
                         p.code = Some(code);
@@ -139,7 +150,6 @@ impl CpuBackend for WasmJit {
                         stats.compiled += 1;
                     }
                     Err(_) => {
-                        // CSP or unsupported engine. Avoid repeated attempts.
                         self.disabled = true;
                         stats.failures += 1;
                     }
@@ -147,35 +157,53 @@ impl CpuBackend for WasmJit {
                 self.stats.set(stats);
             }
             if let Some(code) = &p.code {
-                let mut scratch = [0; 10 + emit::STACK_WORDS];
-                let regs = &mut scratch[..10 + p.words];
-                regs[..10].copy_from_slice(&cpu.snapshot()[..10]);
-                if let Ok(n) = run(code, regs, budget) {
-                    if n != 0 && n <= budget && n.is_multiple_of(p.len) {
-                        if p.words != 0 {
-                            let stack = mem.bytes_mut(bottom, 4 * p.words)?;
-                            for (slot, word) in
-                                stack.as_chunks_mut::<4>().0.iter_mut().zip(&regs[10..])
-                            {
-                                slot.copy_from_slice(&word.to_le_bytes());
-                            }
+                let mut header = [0; HEADER];
+                header[..11].copy_from_slice(&cpu.snapshot());
+                header[MISS] = INVALID;
+                p.pages.stage(mem, &mut header, &mut self.data);
+                match run(code, &mut header, &mut self.data, budget) {
+                    Ok(n) if n <= budget && (n > 0 || header[MISS] != INVALID) => {
+                        if n > 0 {
+                            p.pages.commit(mem, &self.data, header[DIRTY])?;
+                            cpu.regs.copy_from_slice(&header[..8]);
+                            cpu.eip = header[8];
+                            cpu.eflags = header[9];
+                            stats.retired += u64::from(n);
+                            stats.memory_ops += u64::from(header[ACCESSES]);
+                            stats.links += u64::from(header[LINKS]);
+                            self.stats.set(stats);
                         }
-                        cpu.regs.copy_from_slice(&regs[..8]);
-                        cpu.eip = regs[8];
-                        cpu.eflags = regs[9];
-                        stats.retired += u64::from(n);
+                        p.observe_run(header[MISS], n);
+                        if n != 0 {
+                            return Ok(n);
+                        }
+                        // Miss at the first instruction. Fall through to a
+                        // checked prefix, avoiding a zero-progress return to Machine.
+                    }
+                    _ => {
+                        // Host trap: no staged writes or registers committed.
+                        p.code = None;
+                        stats.failures += 1;
                         self.stats.set(stats);
-                        return Ok(n);
                     }
                 }
-                // No guest writes and no CPU state committed on a host trap.
-                p.code = None;
-                stats.failures += 1;
-                self.stats.set(stats);
             }
         }
-        // Cold or partial prefix. Never cross the checked exit, even when
-        // there is budget left: Machine must account for these steps first.
-        self.decoder.run_blocks(cpu, mem, budget.min(p.len), limit)
+        if p.len != 0 {
+            let cap = if p.self_loop && p.cooldown != 0 {
+                budget.min(p.cooldown)
+            } else {
+                budget.min(p.len)
+            };
+            let n = self.decoder.execute_blocks(cpu, mem, cap, limit, true)?;
+            p.cooldown = p.cooldown.saturating_sub(n);
+            if n != 0 {
+                return Ok(n);
+            }
+        }
+        // Unsupported op or first-op fault: reproduce the reference error
+        // (including bytes, instruction and access type) for SEH.
+        self.step(cpu, mem)?;
+        Ok(1)
     }
 }

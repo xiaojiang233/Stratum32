@@ -1,22 +1,33 @@
-//! One function per hot prefix: run(budget) -> retired instructions.
-//! Snapshot words 0..10 followed by staged stack writes. Only constant offsets
-//! in a separate scratch memory are used, never addresses from guest registers.
-use super::super::{Kind, Op, ESP};
+//! A bounded region of previously decoded basic blocks. Compiled code sees
+//! only the register header and validated page copies in private scratch.
+mod memory;
+mod region;
+
+use super::super::{Block, BlockInterpreter, Kind, Op, ESP};
+use super::pages;
 use crate::cpu::alu::{AF, CF, OF, PF, SF, ZF};
 use wasm_encoder::{
-    BlockType, CodeSection, ExportKind, ExportSection, Function, FunctionSection, ImportSection,
-    Instruction::*, MemArg, MemoryType, Module, TypeSection, ValType::I32,
+    BlockType::Empty, CodeSection, ExportKind, ExportSection, Function, FunctionSection,
+    ImportSection, InstructionSink, MemArg, MemoryType, Module, TypeSection, ValType::I32,
 };
 
-// Wasm locals: parameter 0, snapshot words 1..=10, then temporaries.
+// Parameter zero is the slice budget. Header word n maps to local n+1.
 const BUDGET: u32 = 0;
 const GPR: u32 = 1;
+const SP: u32 = GPR + ESP as u32;
 const IP: u32 = 9;
 const FLAGS: u32 = 10;
-const LHS: u32 = 11;
-const RHS: u32 = 12;
-const RES: u32 = 13;
-const RAN: u32 = 14;
+const FS: u32 = 11;
+const DIRTY: u32 = 1 + pages::DIRTY as u32;
+const MISS: u32 = 1 + pages::MISS as u32;
+const ACCESSES: u32 = 1 + pages::ACCESSES as u32;
+const LINKS: u32 = 1 + pages::LINKS as u32;
+const LHS: u32 = pages::HEADER as u32 + 1;
+const RHS: u32 = LHS + 1;
+const RES: u32 = RHS + 1;
+const RAN: u32 = RES + 1;
+const ADDR: u32 = RAN + 1;
+const SLOT: u32 = ADDR + 1;
 
 fn slot(local: u32) -> MemArg {
     MemArg {
@@ -26,86 +37,106 @@ fn slot(local: u32) -> MemArg {
     }
 }
 
-pub(super) const STACK_WORDS: usize = 16;
-
-// Only include balanced pushes/pops. Every read is then satisfied by an
-// earlier push, and every iteration touches exactly the same stack range.
-// Never admit an unrelated write to ESP in a prefix using that range.
-pub(super) fn prefix(ops: &[Op]) -> (u32, usize) {
+fn access(op: &Op) -> bool {
     use Kind::*;
-    let (mut depth, mut peak) = (0, 0);
-    let mut changed_sp = false;
-    let mut result = (0, 0);
-    for (index, op) in ops.iter().enumerate() {
-        match op.k {
-            PushR | PushI if !changed_sp && depth < STACK_WORDS => {
-                depth += 1;
-                peak = peak.max(depth);
-            }
-            PopR if depth != 0 && op.r as usize != ESP => depth -= 1,
-            _ if supported(op) => {
-                if op.r as usize == ESP && !matches!(op.k, JccRel) {
-                    if peak != 0 {
-                        break;
-                    }
-                    changed_sp = true;
-                }
-            }
-            _ => break,
-        }
-        if depth == 0 {
-            result = (index as u32 + 1, peak);
-        }
-    }
-    result
+    matches!(
+        op.k,
+        MovRM
+            | MovMR
+            | MovMI
+            | MovsxRM
+            | MovzxRM
+            | AluRM
+            | AluMR
+            | AluMI
+            | IncM
+            | DecM
+            | PushR
+            | PushI
+            | PopR
+    )
 }
 
-fn supported(op: &Op) -> bool {
+pub(super) fn prefix(block: &Block) -> &[Op] {
     use Kind::*;
-    match op.k {
-        Nop | JmpRel => true,
-        JccRel => matches!(op.r, 4 | 5), // JE and JNE
-        MovRR | MovRI | AluRR | AluRI | IncR | DecR | NotR => op.w() == 4,
-        _ => false,
-    }
+    let n = block
+        .ops
+        .iter()
+        .take_while(|op| match op.k {
+            Nop | JmpRel | JccRel | Lea | MovRR | MovRI | MovRM | MovMR | MovMI | MovzxRM
+            | MovsxRM | PushR | PushI | PopR => true,
+            AluRR | AluRI | AluRM | AluMR | AluMI | IncR | DecR | IncM | DecM | NotR => op.w() == 4,
+            _ => false,
+        })
+        .count();
+    &block.ops[..n]
 }
 
-fn alu(f: &mut Function, op: &Op, dst: u32) {
+fn write_reg(i: &mut InstructionSink, dst: u32, width: usize) {
+    if width != 4 {
+        let mask = if width == 1 { 0xff } else { 0xffff };
+        i.i32_const(mask)
+            .i32_and()
+            .local_get(dst)
+            .i32_const(!mask)
+            .i32_and()
+            .i32_or();
+    }
+    i.local_set(dst);
+}
+
+fn alu(f: &mut Function, op: &Op, reg: u32) {
     use Kind::*;
-    let inc_dec = matches!(op.k, IncR | DecR);
+    let inc_dec = matches!(op.k, IncR | DecR | IncM | DecM);
     let sub = match op.k {
-        IncR => 0,
-        DecR => 1,
+        IncR | IncM => 0,
+        DecR | DecM => 1,
         _ => op.sub(),
     };
     let logic = sub >= 3;
-    let rhs = match op.k {
-        AluRR => LocalGet(GPR + u32::from(op.b)),
-        AluRI => I32Const(op.imm as i32),
-        _ => I32Const(1),
-    };
-    let instr = match sub {
-        0 => I32Add,
-        1 | 2 => I32Sub,
-        3 | 6 => I32And,
-        4 => I32Or,
-        5 => I32Xor,
-        _ => unreachable!(),
-    };
-    f.instructions().local_get(dst).local_tee(LHS);
-    f.instruction(&rhs)
-        .instruction(&LocalTee(RHS))
-        .instruction(&instr);
-    if matches!(sub, 2 | 6) {
-        // CMP, TEST
-        f.instruction(&LocalSet(RES));
+    let mem_dst = matches!(op.k, AluMR | AluMI | IncM | DecM);
+    let mut i = f.instructions();
+    if mem_dst {
+        memory::load(&mut i, 4, false);
     } else {
-        f.instructions().local_tee(RES).local_set(dst);
+        i.local_get(reg);
     }
-
+    i.local_tee(LHS);
+    match op.k {
+        AluRR => {
+            i.local_get(GPR + u32::from(op.b));
+        }
+        AluRI | AluMI => {
+            i.i32_const(op.imm as i32);
+        }
+        AluMR => {
+            i.local_get(reg);
+        }
+        AluRM => memory::load(&mut i, 4, false),
+        _ => {
+            i.i32_const(1);
+        }
+    }
+    i.local_tee(RHS);
+    match sub {
+        0 => i.i32_add(),
+        1 | 2 => i.i32_sub(),
+        3 | 6 => i.i32_and(),
+        4 => i.i32_or(),
+        5 => i.i32_xor(),
+        _ => unreachable!(),
+    }
+    .local_set(RES);
+    if !matches!(sub, 2 | 6) {
+        if mem_dst {
+            i.local_get(ADDR).local_get(RES);
+            memory::store(&mut i, 4);
+        } else {
+            i.local_get(RES).local_set(reg);
+        }
+    }
     // Match Cpu::alu, including preserved CF on INC/DEC and AF on logic.
     let clear = OF | SF | ZF | PF | if inc_dec { 0 } else { CF } | if logic { 0 } else { AF };
-    let mut i = f.instructions();
     i.local_get(FLAGS).i32_const(!clear as i32).i32_and();
     if !logic {
         if !inc_dec {
@@ -162,119 +193,72 @@ fn alu(f: &mut Function, op: &Op, dst: u32) {
         .local_set(FLAGS);
 }
 
-pub(super) fn module(start: u32, end: u32, ops: &[Op], words: usize) -> Vec<u8> {
+fn instruction(f: &mut Function, op: &Op, ip: u32, retired: u32, exit: u32) {
     use Kind::*;
-    const SP: u32 = GPR + ESP as u32;
-    let mut depth = 0;
-    let mut f = Function::new([(RAN + words as u32, I32)]);
-    let cost = ops.len() as i32;
-    for r in GPR..=FLAGS {
+    let reg = GPR + u32::from(op.r);
+    let mut i = f.instructions();
+    if access(op) {
+        memory::guard(&mut i, op, ip, retired, exit);
+    }
+    match op.k {
+        Nop | JmpRel | JccRel => {}
+        MovRR | MovRI => {
+            if matches!(op.k, MovRR) {
+                i.local_get(GPR + u32::from(op.b));
+            } else {
+                i.i32_const(op.imm as i32);
+            }
+            write_reg(&mut i, reg, op.w());
+        }
+        MovRM | MovzxRM | MovsxRM => {
+            memory::load(&mut i, op.w(), matches!(op.k, MovsxRM));
+            write_reg(&mut i, reg, if matches!(op.k, MovRM) { op.w() } else { 4 });
+        }
+        MovMR | MovMI | PushR | PushI => {
+            i.local_get(ADDR);
+            if matches!(op.k, MovMI | PushI) {
+                i.i32_const(op.imm as i32);
+            } else {
+                i.local_get(reg);
+            }
+            if matches!(op.k, PushR | PushI) {
+                memory::store(&mut i, 4);
+                i.local_get(SP).i32_const(4).i32_sub().local_set(SP);
+            } else {
+                memory::store(&mut i, op.w());
+            }
+        }
+        PopR => {
+            memory::load(&mut i, 4, false);
+            i.local_get(SP)
+                .i32_const(4)
+                .i32_add()
+                .local_set(SP)
+                .local_set(reg);
+        }
+        Lea => {
+            memory::address(&mut i, op);
+            i.local_set(reg);
+        }
+        NotR => {
+            i.local_get(reg).i32_const(-1).i32_xor().local_set(reg);
+        }
+        AluRR | AluRI | AluRM | AluMR | AluMI | IncR | DecR | IncM | DecM => alu(f, op, reg),
+        _ => unreachable!(),
+    }
+}
+
+pub(super) fn module(decoder: &BlockInterpreter, root: usize) -> Vec<u8> {
+    let mut f = Function::new([(SLOT, I32)]);
+    for r in GPR..=pages::HEADER as u32 {
         f.instructions().i32_const(0).i32_load(slot(r)).local_set(r);
     }
-
-    // The caller guarantees one complete iteration fits. Back edges to
-    // the same entry can stay in Wasm while the remaining budget permits.
-    let last = ops.last().unwrap();
-    let repeats = matches!(last.k, JmpRel | JccRel) && last.disp == start;
-    if repeats {
-        f.instructions().loop_(BlockType::Empty);
-    }
-    for op in ops {
-        let dst = GPR + u32::from(op.r);
-        match op.k {
-            Nop | JmpRel | JccRel => {}
-            PushR | PushI => {
-                depth += 1;
-                let mut i = f.instructions();
-                if matches!(op.k, PushR) {
-                    i.local_get(dst);
-                } else {
-                    i.i32_const(op.imm as i32);
-                }
-                i.local_set(RAN + depth)
-                    .local_get(SP)
-                    .i32_const(4)
-                    .i32_sub()
-                    .local_set(SP);
-            }
-            PopR => {
-                f.instructions()
-                    .local_get(RAN + depth)
-                    .local_set(dst)
-                    .local_get(SP)
-                    .i32_const(4)
-                    .i32_add()
-                    .local_set(SP);
-                depth -= 1;
-            }
-            MovRI => {
-                f.instructions().i32_const(op.imm as i32).local_set(dst);
-            }
-            MovRR => {
-                f.instructions()
-                    .local_get(GPR + u32::from(op.b))
-                    .local_set(dst);
-            }
-            NotR => {
-                f.instructions()
-                    .local_get(dst)
-                    .i32_const(-1)
-                    .i32_xor()
-                    .local_set(dst);
-            }
-            AluRR | AluRI | IncR | DecR => alu(&mut f, op, dst),
-            _ => unreachable!(),
-        }
-    }
+    region::emit(&mut f, decoder, root);
     let mut i = f.instructions();
-    match last.k {
-        JmpRel => {
-            i.i32_const(last.disp as i32);
-        }
-        JccRel => {
-            i.i32_const(last.disp as i32)
-                .i32_const(end as i32)
-                .local_get(FLAGS)
-                .i32_const(ZF as i32)
-                .i32_and();
-            if last.r == 5 {
-                i.i32_eqz();
-            }
-            i.select();
-        }
-        _ => {
-            i.i32_const(end as i32);
-        }
-    }
-    i.local_set(IP)
-        .local_get(RAN)
-        .i32_const(cost)
-        .i32_add()
-        .local_set(RAN);
-    if repeats {
-        i.local_get(IP)
-            .i32_const(start as i32)
-            .i32_eq()
-            .local_get(BUDGET)
-            .local_get(RAN)
-            .i32_sub()
-            .i32_const(cost)
-            .i32_ge_u()
-            .i32_and()
-            .br_if(0)
-            .end();
-    }
-    for r in GPR..=FLAGS {
+    for r in GPR..=LINKS {
         i.i32_const(0).local_get(r).i32_store(slot(r));
     }
-    for d in 1..=words as u32 {
-        // Store deepest first, matching ascending guest addresses.
-        i.i32_const(0)
-            .local_get(RAN + d)
-            .i32_store(slot(FLAGS + 1 + words as u32 - d));
-    }
     i.local_get(RAN).end();
-
     let mut types = TypeSection::new();
     types.ty().function([I32], [I32]);
     let mut imports = ImportSection::new();

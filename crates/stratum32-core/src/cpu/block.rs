@@ -1212,6 +1212,22 @@ impl CpuBackend for BlockInterpreter {
         budget: u32,
         thunk_limit: u32,
     ) -> Result<u32> {
+        self.execute_blocks(cpu, mem, budget, thunk_limit, false)
+    }
+}
+
+impl BlockInterpreter {
+    // The JIT supplies only a supported prefix, or a complete self-loop.
+    // In that mode do not decode successors or reset a cache owned by the
+    // JIT. Return any completed work before reporting a fault on re-entry.
+    fn execute_blocks(
+        &mut self,
+        cpu: &mut Cpu,
+        mem: &mut Memory,
+        budget: u32,
+        thunk_limit: u32,
+        jit_prefix: bool,
+    ) -> Result<u32> {
         if budget == 0 {
             return Ok(0);
         }
@@ -1361,33 +1377,27 @@ impl CpuBackend for BlockInterpreter {
                             }
                         })
                     }
-                    Kind::AluMR => {
-                        wrote_mem = true;
+                    Kind::AluMR | Kind::AluMI => {
                         let w = op.w();
                         let sub = op.sub();
                         let ea = op.ea(&cpu.regs, cpu.fs_base);
                         load_w(mem, ea, w).and_then(|a| {
-                            let b = read_gpr(&cpu.regs, op.r as usize, w);
-                            let v = lflags.record_alu(&mut cpu.eflags, sub, w, a, b);
-                            if sub != 2 && sub != 6 {
-                                store_w(mem, ea, w, v)
+                            let b = if matches!(op.k, Kind::AluMR) {
+                                read_gpr(&cpu.regs, op.r as usize, w)
                             } else {
-                                Ok(())
-                            }
-                        })
-                    }
-                    Kind::AluMI => {
-                        wrote_mem = true;
-                        let w = op.w();
-                        let sub = op.sub();
-                        let ea = op.ea(&cpu.regs, cpu.fs_base);
-                        load_w(mem, ea, w).and_then(|a| {
-                            let v = lflags.record_alu(&mut cpu.eflags, sub, w, a, op.imm);
+                                op.imm
+                            };
+                            // A failed RMW must preserve the flags of the
+                            // preceding instruction, including a pending AF.
+                            let (mut next, mut flags) = (lflags, cpu.eflags);
+                            let v = next.record_alu(&mut flags, sub, w, a, b);
                             if sub != 2 && sub != 6 {
-                                store_w(mem, ea, w, v)
-                            } else {
-                                Ok(())
+                                store_w(mem, ea, w, v)?;
+                                wrote_mem = true;
                             }
+                            lflags = next;
+                            cpu.eflags = flags;
+                            Ok(())
                         })
                     }
                     Kind::IncR | Kind::DecR => {
@@ -1428,6 +1438,7 @@ impl CpuBackend for BlockInterpreter {
                             } else {
                                 a.wrapping_sub(1) & m
                             };
+                            store_w(mem, ea, w, res)?;
                             lflags = LazyFlags {
                                 op: if inc { FlagOp::Inc } else { FlagOp::Dec },
                                 width: w as u8,
@@ -1436,7 +1447,7 @@ impl CpuBackend for BlockInterpreter {
                                 rhs: 1,
                                 res,
                             };
-                            store_w(mem, ea, w, res)
+                            Ok(())
                         })
                     }
                     Kind::ShiftRI | Kind::ShiftRC => {
@@ -1783,6 +1794,9 @@ impl CpuBackend for BlockInterpreter {
                 if let Err(err) = res {
                     lflags.flush(&mut cpu.eflags);
                     cpu.eip = ip;
+                    if jit_prefix {
+                        return Ok(ran);
+                    }
                     if matches!(op.k, Kind::Fallback | Kind::FallbackTerm) {
                         let fb = &self.fallbacks[op.imm as usize];
                         let len = fb.ins.len().max(1);
@@ -1816,6 +1830,11 @@ impl CpuBackend for BlockInterpreter {
                         cpu.eip = next_ip;
                     }
                     lflags.flush(&mut cpu.eflags);
+                    if jit_prefix {
+                        // Keep the old generation so the next JIT dispatch
+                        // discards profiles and linked code with the decoder.
+                        return Ok(ran);
+                    }
                     self.reset_cache(mem.code_gen());
                     gen = self.code_gen;
                     if stop_outer || ran >= budget || cpu.eip >= thunk_limit {
@@ -1836,6 +1855,12 @@ impl CpuBackend for BlockInterpreter {
             }
             if cpu.eip >= thunk_limit || ran >= budget {
                 break 'outer;
+            }
+            if jit_prefix {
+                if cpu.eip == self.blocks[cur].ips[0] {
+                    continue 'outer;
+                }
+                break;
             }
             if let Some(target_id) = next_cur {
                 cur = target_id;
@@ -1890,6 +1915,58 @@ mod tests {
         assert_eq!(c1.eflags, c2.eflags, "eflags mismatch");
         assert_eq!(c1.eip, c2.eip, "eip mismatch");
         (c1, m1)
+    }
+
+    #[test]
+    fn jit_prefix_keeps_prior_flags_and_steps_on_failed_rmw() {
+        use crate::memory::{EXEC, PAGE, READ, RW};
+        for op in [
+            &[0x01, 0x07][..],   // add [edi],eax
+            &[0x83, 0x37, 0x01], // xor [edi],1
+            &[0xff, 0x07],       // inc [edi]
+            &[0xff, 0x0f],       // dec [edi]
+        ] {
+            let mut mem = Memory::new(2 * PAGE as usize).unwrap();
+            mem.protect(0, PAGE, RW | EXEC).unwrap();
+            mem.protect(PAGE, PAGE, READ).unwrap();
+            mem.write(0, &[0x40]).unwrap(); // INC EAX leaves a pending AF
+            mem.write(1, op).unwrap();
+            let mut cpu = Cpu::default();
+            cpu.regs[EAX] = 15;
+            cpu.regs[EDI] = PAGE;
+            let mut expected = cpu.clone();
+            Interpreter.step(&mut expected, &mut mem).unwrap();
+            let mut decoder = BlockInterpreter::default();
+            let n = decoder
+                .execute_blocks(&mut cpu, &mut mem, 2, PAGE, true)
+                .unwrap();
+            assert_eq!(n, 1);
+            assert_eq!(cpu.snapshot(), expected.snapshot());
+            assert_eq!(mem.read_u32(PAGE).unwrap(), 0);
+            assert!(Interpreter.step(&mut cpu, &mut mem).is_err());
+            assert_eq!(cpu.snapshot(), expected.snapshot());
+        }
+    }
+
+    #[test]
+    fn jit_prefix_returns_before_fetching_modified_successor() {
+        use crate::memory::{EXEC, PAGE, RW};
+        let mut mem = Memory::new(PAGE as usize).unwrap();
+        mem.protect(0, PAGE, RW | EXEC).unwrap();
+        // Replace INC EAX at offset 7 with DEC EAX.
+        mem.write(0, &[0xc6, 5, 7, 0, 0, 0, 0x48, 0x40]).unwrap();
+        let mut cpu = Cpu::default();
+        let mut decoder = BlockInterpreter::default();
+        assert_eq!(
+            decoder
+                .execute_blocks(&mut cpu, &mut mem, 2, PAGE, true)
+                .unwrap(),
+            1
+        );
+        assert_eq!(cpu.eip, 7);
+        assert_ne!(decoder.code_gen, mem.code_gen());
+        decoder.run_blocks(&mut cpu, &mut mem, 1, PAGE).unwrap();
+        assert_eq!(cpu.regs[EAX], u32::MAX);
     }
 
     #[test]

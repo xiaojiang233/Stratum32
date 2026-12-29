@@ -80,7 +80,7 @@ npm run dev
 - **Open folder** / 拖入目录：按需延迟只读挂载整个目录到 `C:\`。根目录仅含一个 `.exe` 时自动运行；含多个 `.exe` 时打开只读文件管理器供选择。
 - **Files**：打开只读 `C:\` 文件管理器，支持目录浏览、文本/图片/音频/十六进制预览及直接运行其中任意 `.exe`。
 - **分辨率切换器**：`Auto` 保留紧凑窗口。9 档固定分辨率从 640×480 到 1920×1080，切换时更新客体桌面、显示模式和全屏缓冲区。窗口化 D3D8 程序仍可指定自己的后备缓冲尺寸。
-- **实验性 WASM JIT** 在地址后追加 `?jit=1`（例如 `?demo=hello&jit=1`）。默认仍使用 `BlockInterpreter`。热点整数循环可在 WASM 内回跳，频繁读写普通内存的程序可能比默认后端慢。
+- **实验性 WASM JIT** 在地址后追加 `?jit=1`（例如 `?demo=hello&jit=1`）。默认仍使用 `BlockInterpreter`。热点整数与普通访存循环支持模块内跨块直连。跨页、写代码页等访问回到检查路径，频繁换页时自动暂用基本块解释器。
 - **控制与调试**：**Run** (`F5`)、**Pause** (`F6`)、**Step** (`F10`)、**Reset** (`Shift+F5`)、**API Trace** 开关、**HEX/DEC** 寄存器进制切换、全屏切换。挂载目录时自动关闭 `API Trace` 以提高吞吐，并将不超过 256 KiB 的 `.cfg`/`.ini`/`.sav`/`.save`/`.dat` 运行时修改按目录名存入 `localStorage`。
 
 `npm run dev` 和 `npm run build` 都会先运行 `npm run wasm`，将绑定与 WASM 输出到 git 忽略的 `web/src/pkg/`。`web/scripts/wasm.mjs` 会优先使用项目内 `.tools/bin` 与 `.tools/node_modules/wasm-pack/binary`，再回退到 `PATH`。
@@ -104,7 +104,7 @@ STRATUM32_JIT=1 npm test
 npm run preview
 ```
 
-[JIT 验证脚本](web/scripts/jit.mjs) 直接加载上一步构建的绑定。差分测试会检查生成的 WASM 确实执行过，并与逐指令解释器比较寄存器、EIP、EFLAGS、步数和退出码。基准分别测寄存器循环、配对压栈出栈、一般内存读写，先预热 10 万条指令，再报告 7 轮各 100 万条指令的耗时中位数。结果只代表对应引擎和微基准，未计入编译开销、绘制或音频。
+[JIT 验证脚本](web/scripts/jit.mjs) 直接加载上一步构建的绑定。差分测试用计数器确认普通访存和直连分支确实在 WASM 内执行，并比较寄存器、EIP、EFLAGS、步数、内存回读及异常状态。基准覆盖寄存器、压栈出栈、固定地址读写、变址寻址、双块循环、64 KiB 顺序访问和 4 KiB 大步长访问，先预热 10 万条指令，再报告 7 轮各 100 万条指令的耗时中位数。结果只代表对应引擎和微基准，未计入编译开销、绘制或音频。
 
 静态部署产物位于 `web/dist/`，需通过 HTTP 提供并保证 `.wasm` 使用 `application/wasm` MIME 类型。
 

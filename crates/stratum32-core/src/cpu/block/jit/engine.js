@@ -1,6 +1,5 @@
-// Generated modules share only a register scratchpad. They cannot address
-// Rust linear memory or guest pages. Execution is synchronous and import-free
-// apart from this memory, so there is no re-entry while registers are live.
+// Only this scratchpad is visible to generated code. No Rust linear memory,
+// reentrant imports, or guest virtual addresses as host pointers.
 let scratch;
 export function compileBlock(bytes) {
   scratch ??= new WebAssembly.Memory({ initial: 1, maximum: 1 });
@@ -8,10 +7,13 @@ export function compileBlock(bytes) {
   return new WebAssembly.Instance(module, { env: { scratch } }).exports.run;
 }
 
-export function runBlock(run, registers, budget) {
-  const state = new Uint32Array(scratch.buffer, 0, registers.length);
-  state.set(registers);
+export function runBlock(run, header, pages, budget) {
+  const state = new Uint32Array(scratch.buffer, 0, header.length);
+  const data = new Uint8Array(scratch.buffer, 4096, pages.length);
+  state.set(header);
+  data.set(pages);
   const count = run(budget);
-  registers.set(state);
+  header.set(state);
+  if (state[11]) pages.set(data); // dirty mask, see pages.rs
   return count;
 }

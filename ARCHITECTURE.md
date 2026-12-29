@@ -52,12 +52,20 @@ Config.memory_size、Config.image_base 可覆盖默认值。映像必须位于�
 
 ## x86 → WASM 热点基本块
 
-[WasmJit](crates/stratum32-core/src/cpu/block/jit.rs) 仅在 wasm32 构建。Web 用 `?jit=1` 启用，也可调用 `Emulator.set_cpu_backend("jit" | "block" | "interpreter")`。派生进程继承选择，各自持有缓存。`jit_stats()` 依次返回各进程合计的编译块数、动态代码执行的客体指令数、宿主编译或执行失败次数，切换后端后清零。
+[WasmJit](crates/stratum32-core/src/cpu/block/jit.rs) 仅在 wasm32 构建。Web 用 `?jit=1` 启用，也可调用 `Emulator.set_cpu_backend("jit" | "block" | "interpreter")`。派生进程继承选择，各自持有缓存。`jit_stats()` 依次返回编译模块数、动态代码完成的客体指令数、宿主编译或执行失败次数、编译执行的普通访存指令数（不含 PUSH/POP）和模块内不同基本块之间的直连跳转次数。这些计数跨进程汇总，切换后端后清零。
 
-- **编译** 复用 BlockInterpreter 解码的 Op 和指令地址表。可编译前缀在预算足够时累计命中 32 次后，由 [emit.rs](crates/stratum32-core/src/cpu/block/jit/emit.rs) 生成独立的 WASM 模块。支持 32 位寄存器 MOV、ADD、SUB、CMP、AND、OR、XOR、TEST、INC、DEC、NOT，另有 NOP、直接 JMP、JE、JNE 和受限栈操作。每轮缓存最多编译 512 个模块。
-- **预算与异常** 入口预算必须容纳完整前缀，回到同一 EIP 的跳转在每次回跳前重新检查剩余预算。冷块和剩余的短预算由 BlockInterpreter 执行安全前缀。遇到可能出错的下一条指令先返回已完成步数，由 Machine 结算时钟和调度，再从故障 EIP 调用 Interpreter 单步。单步和 REP 保留原粒度，thunk 由 Machine 处理。
-- **访存** [宿主](crates/stratum32-core/src/cpu/block/jit/engine.js) 只把独立的一页暂存区传给生成的模块。最多 16 层配对 PUSH/POP 可以暂存，前提是块内没有额外 ESP 写入，每次进入时栈范围同页、可读写且不可执行。执行成功后一次性写回栈和寄存器。一般访存、跨页或不满足条件的栈访问交给解释器，继续检查页权限、FS、KUSER 和可执行页写入。
-- **失效与回退** 内存实例、`Memory::code_gen`、thunk 上界变化或解码缓存重置时，清除编译结果及计数表。宿主拒绝动态编译时停用本实例的编译路径。运行时陷阱丢弃暂存结果、移除相应模块并重放安全前缀。
+### 编译与直连
+
+[代码生成器](crates/stratum32-core/src/cpu/block/jit/emit.rs) 复用 BlockInterpreter 的 Op 和指令地址表。入口在预算足够时累计命中 32 次触发编译。支持 8/16/32 位 MOV、内存到 32 位寄存器的 MOVZX/MOVSX、LEA、32 位寄存器与内存 ADD、SUB、CMP、AND、OR、XOR、TEST、INC、DEC，以及寄存器 NOT、PUSH 寄存器或立即数、POP 寄存器、NOP、直接 JMP 和全部 16 个条件的直接 Jcc。遇到不支持的指令时只编译前缀。
+
+[区域生成](crates/stratum32-core/src/cpu/block/jit/emit/region.rs) 从热点入口跟随已解码的直接目标和顺序后继，最多纳入 8 个基本块、128 条指令，每代缓存最多 512 个模块。前向边通过嵌套的 WASM `block` 和 `br` 直连，回到入口的边跳到 `loop`。寄存器和标志位保留在 WASM 局部变量中。其余后向边、未收录目标和 thunk 返回调度器。进入每个后继前先检查剩余预算，放不下完整前缀时由解释器执行剩余指令。
+
+### 访存、异常与失效
+
+- **页检查** 每个区域记录最近未命中的 4 个客体页号。每次进入时，[Rust 侧](crates/stratum32-core/src/cpu/block/jit/pages.rs) 按当前页权限读取 4 KiB 页副本。只有可读写且不可执行的页获得写标记。[宿主](crates/stratum32-core/src/cpu/block/jit/engine.js) 向生成代码提供独立的 64 KiB 暂存区，客体地址无法直接索引 Rust 线性内存。
+- **寻址与写回** [访存代码](crates/stratum32-core/src/cpu/block/jit/emit/memory.rs) 按 32 位回绕计算基址、变址、比例、位移和 FS，检查页号、访问类型及整个操作数的页内范围。栈和普通访存共享同一份页副本。成功退出时写回脏页、寄存器、EIP 和 EFLAGS。宿主陷阱丢弃全部暂存状态，移除故障模块后由解释器重试。
+- **精确退出** 遇到页未命中、跨页、特殊映射或权限不符时，生成代码在该指令改变状态前退出，先提交已完成指令及其步数。解释器在相应 EIP 重试，使用 Memory 校验并按需派发 SEH。读改写只有成功写入后才提交标志位。短执行连续 8 次因页检查退出时，该入口暂用基本块解释器执行 16,384 条指令后再试，避免在大步长访问中反复搬运页面。
+- **缓存失效** 可执行页写入经 Memory 完成并立即结束当前执行段。内存实例、`Memory::code_gen`、thunk 上界变化或解码缓存重置时，一并清除区域和直连关系。CSP 禁止动态编译时该实例保持解释执行。单步、REP 和 thunk 保持原有粒度。
 
 ## NT 用户态 ABI
 
@@ -113,4 +121,4 @@ Config.memory_size、Config.image_base 可覆盖默认值。映像必须位于�
 
 ## 后续扩展
 
-D3D9、可编程着色器、真正硬件 MIDI 合成、OpenGL/DirectShow/Winsock 与WASM 热点块的一般访存与更多跳转条件。
+D3D9、可编程着色器、真正硬件 MIDI 合成、OpenGL/DirectShow/Winsock 及 WASM 热点块的间接跳转优化。

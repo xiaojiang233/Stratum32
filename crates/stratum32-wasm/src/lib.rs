@@ -160,15 +160,18 @@ impl Emulator {
         Ok(())
     }
 
-    /// Totals across processes: compiled blocks, JIT instructions, host failures.
+    /// Totals across processes: compiled blocks, JIT instructions, host failures,
+    /// ordinary memory instructions, direct inter-block transfers.
     #[cfg(target_arch = "wasm32")]
     pub fn jit_stats(&self) -> Vec<f64> {
-        let mut totals = vec![0.0; 3];
+        let mut totals = vec![0.0; 5];
         for counters in &self.backend.stats {
             let s = counters.get();
             totals[0] += s.compiled as f64;
             totals[1] += s.retired as f64;
             totals[2] += s.failures as f64;
+            totals[3] += s.memory_ops as f64;
+            totals[4] += s.links as f64;
         }
         totals
     }
