@@ -400,3 +400,146 @@ fn ddraw_v1_and_dsound_caps_and_format() {
     assert_eq!(m.memory.read_u32(p + 512 + 4).unwrap(), 22050);
     assert_eq!(m.memory.read_u16(p + 512 + 12).unwrap(), 4);
 }
+
+#[test]
+fn d3d8_adapter_modes_and_live_fullscreen_backbuffer() {
+    let mut m = Machine::load(
+        include_bytes!("../../../../../web/public/hello.exe"),
+        Config::default(),
+    )
+    .unwrap();
+    m.enable_gpu();
+    m.set_resolution(800, 600).unwrap();
+    let p = page(&mut m);
+    let d = factory(&mut m, "d3d8.dll", "Direct3DCreate8", &[220]);
+    let count = method(&mut m, d, 6, &[0]);
+    assert!(count >= 4);
+    assert_eq!(method(&mut m, d, 6, &[1]), 0);
+    assert_ne!(method(&mut m, d, 7, &[0, count, p + 80]), 0);
+    assert_eq!(method(&mut m, d, 8, &[0, p + 80]), 0);
+    assert_eq!(m.memory.read_u32(p + 80).unwrap(), 800);
+    assert_eq!(m.memory.read_u32(p + 84).unwrap(), 600);
+    assert_eq!(method(&mut m, d, 15, &[0, 1, 0, 32, p, p + 64]), 0);
+    let dev = m.memory.read_u32(p + 64).unwrap();
+    assert_eq!(m.take_gpu(), [1, 800, 600]);
+    assert_eq!(method(&mut m, dev, 16, &[0, 0, p + 68]), 0);
+    let old = m.memory.read_u32(p + 68).unwrap();
+    m.set_resolution(1280, 720).unwrap();
+    assert_eq!(m.take_gpu(), [1, 1280, 720]);
+    assert_eq!(method(&mut m, dev, 41, &[p + 80]), 0);
+    assert_eq!(m.memory.read_u32(p + 88).unwrap(), 1280);
+    assert_eq!(m.memory.read_u32(p + 92).unwrap(), 720);
+    assert_eq!(method(&mut m, dev, 16, &[0, 0, p + 68]), 0);
+    let new = m.memory.read_u32(p + 68).unwrap();
+    assert_ne!(old, new);
+    for (surface, w, h) in [(old, 800, 600), (new, 1280, 720)] {
+        assert_eq!(method(&mut m, surface, 8, &[p + 80]), 0);
+        assert_eq!(m.memory.read_u32(p + 104).unwrap(), w);
+        assert_eq!(m.memory.read_u32(p + 108).unwrap(), h);
+        assert_eq!(method(&mut m, surface, 9, &[p + 80, 0, 0]), 0);
+        assert_eq!(m.memory.read_u32(p + 80).unwrap(), w * 4);
+        assert_eq!(method(&mut m, surface, 10, &[]), 0);
+        method(&mut m, surface, 2, &[]);
+    }
+    // An explicitly sized windowed swap chain keeps its client resolution.
+    m.memory.write_u32(p + 28, 1).unwrap();
+    assert_eq!(method(&mut m, dev, 14, &[p]), 0);
+    assert!(m.take_gpu().ends_with(&[1, 800, 600]));
+    m.set_resolution(1024, 768).unwrap();
+    assert!(m.take_gpu().is_empty());
+    // Invalid fullscreen sizes must not replace the active swap chain.
+    m.memory.write_u32(p + 28, 0).unwrap();
+    m.memory.write_u32(p, 4096).unwrap();
+    m.memory.write_u32(p + 4, 4096).unwrap();
+    assert_ne!(method(&mut m, dev, 14, &[p]), 0);
+    assert!(m.take_gpu().is_empty());
+    assert_eq!(m.desktop_size(), (1024, 768));
+    m.memory.write_u32(p, 640).unwrap();
+    m.memory.write_u32(p + 4, 480).unwrap();
+    assert_eq!(method(&mut m, dev, 14, &[p]), 0);
+    assert_eq!(m.desktop_size(), (640, 480));
+    assert_eq!(method(&mut m, dev, 2, &[]), 0);
+    assert_eq!(m.desktop_size(), (1024, 768));
+}
+
+#[test]
+fn directdraw_modes_callback_and_primary_pitch() {
+    let mut m = Machine::load(
+        include_bytes!("../../../../../web/public/hello.exe"),
+        Config::default(),
+    )
+    .unwrap();
+    let p = page(&mut m);
+    m.set_resolution(1280, 720).unwrap();
+    assert_eq!(
+        factory(&mut m, "ddraw.dll", "DirectDrawCreateEx", &[0, p, 0, 0]),
+        0
+    );
+    let dd = m.memory.read_u32(p).unwrap();
+    let desc = p + 64;
+    m.memory.write_u32(desc, 124).unwrap();
+    assert_eq!(method(&mut m, dd, 12, &[desc]), 0);
+    assert_eq!(m.memory.read_u32(desc + 12).unwrap(), 1280);
+    let callback = call(&mut m, "VirtualAlloc", &[0, 4096, 0x3000, 0x40]);
+    // ++ctx[0]; ctx[1] = desc->dwWidth; return ctx[0] < 2;
+    m.memory
+        .write(
+            callback,
+            &[
+                0x8b, 0x54, 0x24, 8, 0xff, 0x02, 0x8b, 0x44, 0x24, 4, 0x8b, 0x40, 12, 0x89, 0x42,
+                4, 0x31, 0xc0, 0x83, 0x3a, 2, 0x0f, 0x92, 0xc0, 0xc2, 8, 0,
+            ],
+        )
+        .unwrap();
+    let table = m.memory.read_u32(dd).unwrap();
+    let enumerate = m.memory.read_u32(table + 8 * 4).unwrap();
+    let sp = m.cpu.regs[ESP];
+    m.call_guest(enumerate, &[dd, 0, 0, p + 8, callback], Abi::Stdcall)
+        .unwrap();
+    assert_eq!(m.run_slice(100).unwrap(), State::CallbackReturned(0));
+    assert_eq!(m.cpu.regs[ESP], sp);
+    assert_eq!(m.memory.read_u32(p + 8).unwrap(), 2);
+    assert_eq!(m.memory.read_u32(p + 12).unwrap(), 800);
+    // A small owner must not clip an exclusive primary to its client area.
+    m.memory
+        .write(callback, &[0x31, 0xc0, 0xc2, 16, 0])
+        .unwrap();
+    m.memory.write(p + 400, b"DDraw\0").unwrap();
+    m.memory.write_u32(p + 260, callback).unwrap();
+    m.memory.write_u32(p + 256 + 36, p + 400).unwrap();
+    let atom = factory(&mut m, "user32.dll", "RegisterClassA", &[p + 256]);
+    let create = m.imports.bind("user32.dll", "CreateWindowExA").unwrap();
+    m.call_guest(
+        create,
+        &[0, atom, p + 400, 0x10cf0000, 0, 0, 160, 80, 0, 0, 0, 0],
+        Abi::Stdcall,
+    )
+    .unwrap();
+    let State::CallbackReturned(hwnd) = m.run_slice(128).unwrap() else {
+        panic!("window not created")
+    };
+    assert_ne!(hwnd, 0);
+    assert_eq!(method(&mut m, dd, 20, &[hwnd, 0x11]), 0);
+    assert_eq!(method(&mut m, dd, 21, &[640, 480, 16, 60, 0]), 0);
+    assert_eq!(m.desktop_size(), (640, 480));
+    m.memory.write_u32(desc + 4, 1).unwrap();
+    m.memory.write_u32(desc + 104, 0x200).unwrap();
+    assert_eq!(method(&mut m, dd, 6, &[desc, p + 4, 0]), 0);
+    let primary = m.memory.read_u32(p + 4).unwrap();
+    assert_eq!(method(&mut m, primary, 25, &[0, desc, 0, 0]), 0);
+    assert_eq!(m.memory.read_u32(desc + 16).unwrap(), 640 * 2);
+    assert!(m.set_resolution(800, 600).is_err());
+    assert_eq!(m.desktop_size(), (640, 480));
+    let data = m.memory.read_u32(desc + 36).unwrap();
+    m.memory
+        .write_u16(data + 640 * 480 * 2 - 2, 0xf800)
+        .unwrap();
+    assert_eq!(method(&mut m, primary, 32, &[0]), 0);
+    let (w, h, rgba) = m.framebuffer().unwrap();
+    assert_eq!((w, h), (640, 480));
+    assert_eq!(&rgba[rgba.len() - 4..], &[255, 0, 0, 255]);
+    assert_eq!(method(&mut m, dd, 19, &[]), 0);
+    assert_eq!(m.desktop_size(), (1280, 720));
+    assert_eq!(method(&mut m, primary, 22, &[desc]), 0);
+    assert_eq!(m.memory.read_u32(desc + 16).unwrap(), 1280 * 4);
+}

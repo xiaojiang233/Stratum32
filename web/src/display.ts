@@ -12,23 +12,29 @@ const close = document.querySelector<HTMLButtonElement>('#window-close')!;
 let active = false;
 let dx: DirectX | undefined;
 
-export type ResolutionKey = 'auto' | '640x480' | '800x600' | '1024x768' | '1280x720';
-const PRESETS: Record<
-  ResolutionKey,
-  { width: number; height: number; desktop: readonly [number, number]; fixed: boolean }
-> = {
-  auto: { width: 640, height: 320, desktop: [1024, 768], fixed: false },
-  '640x480': { width: 640, height: 480, desktop: [640, 480], fixed: true },
-  '800x600': { width: 800, height: 600, desktop: [800, 600], fixed: true },
-  '1024x768': { width: 1024, height: 768, desktop: [1024, 768], fixed: true },
-  '1280x720': { width: 1280, height: 720, desktop: [1280, 720], fixed: true },
-};
+const PRESETS = {
+  auto: [640, 320],
+  '640x480': [640, 480],
+  '800x600': [800, 600],
+  '1024x768': [1024, 768],
+  '1280x720': [1280, 720],
+  '1280x960': [1280, 960],
+  '1280x1024': [1280, 1024],
+  '1366x768': [1366, 768],
+  '1600x900': [1600, 900],
+  '1920x1080': [1920, 1080],
+} as const;
+export type ResolutionKey = keyof typeof PRESETS;
+const select = document.querySelector<HTMLSelectElement>('#resolution')!;
+for (const [key, [w, h]] of Object.entries(PRESETS)) {
+  select.add(new Option(key === 'auto' ? 'Auto' : `${w}×${h}`, key));
+}
 const STORAGE_KEY = 'stratum32:resolution';
 
 function loadResolution(): ResolutionKey {
   try {
     const saved = localStorage.getItem(STORAGE_KEY);
-    if (saved && saved in PRESETS) return saved as ResolutionKey;
+    if (saved && Object.hasOwn(PRESETS, saved)) return saved as ResolutionKey;
   } catch {
     /* Storage may be unavailable. */
   }
@@ -38,9 +44,9 @@ function loadResolution(): ResolutionKey {
 let resolution: ResolutionKey = loadResolution();
 
 function syncStage() {
-  const preset = PRESETS[resolution];
-  stage.dataset.fixed = String(preset.fixed);
-  if (preset.fixed) stage.style.setProperty('--stage-ratio', `${preset.width} / ${preset.height}`);
+  const [w, h] = PRESETS[resolution];
+  stage.dataset.fixed = String(resolution !== 'auto');
+  if (resolution !== 'auto') stage.style.setProperty('--stage-ratio', `${w} / ${h}`);
   else stage.style.removeProperty('--stage-ratio');
 }
 
@@ -48,20 +54,23 @@ export function currentResolution(): ResolutionKey {
   return resolution;
 }
 
-export function desktopResolution(): readonly [number, number] {
-  return PRESETS[resolution].desktop;
+export function applyResolution(vm: Emulator, key = resolution) {
+  if (key === 'auto') vm.set_auto_resolution();
+  else {
+    const [w, h] = PRESETS[key];
+    vm.set_resolution(w, h);
+  }
 }
 
 export function setResolution(next: string, vm?: Emulator): ResolutionKey {
-  const key: ResolutionKey = next in PRESETS ? (next as ResolutionKey) : 'auto';
+  const key: ResolutionKey = Object.hasOwn(PRESETS, next) ? (next as ResolutionKey) : 'auto';
+  if (vm) applyResolution(vm, key);
   resolution = key;
   try {
     localStorage.setItem(STORAGE_KEY, key);
   } catch {
     /* Ignore quota/privacy errors. */
   }
-  const [w, h] = PRESETS[key].desktop;
-  vm?.set_resolution(w, h);
   syncStage();
   if (!active) standby();
   return key;
@@ -71,16 +80,16 @@ export function standby() {
   dx?.destroy();
   dx = undefined;
   active = false;
-  const preset = PRESETS[resolution];
+  const [width, height] = PRESETS[resolution];
   syncStage();
-  canvas.width = preset.width;
-  canvas.height = preset.height;
+  canvas.width = width;
+  canvas.height = height;
   canvas.style.removeProperty('--native-width');
   canvas.tabIndex = -1;
   canvas.setAttribute('aria-label', 'Windows 2000 standby desktop');
   label.textContent = 'Display';
   tag.textContent = 'Standby';
-  size.textContent = `${preset.width} × ${preset.height}`;
+  size.textContent = `${width} × ${height}`;
   close.hidden = true;
   drawStandby(canvas);
 }

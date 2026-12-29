@@ -104,7 +104,7 @@ pub(crate) fn invoke(m: &mut Machine, s: &Symbol, args: &[u32]) -> Result<Action
     match s.dll.as_str() {
         "advapi32.dll" => advapi32::invoke(m, &s.name, args).map(Action::Return),
         "d3d8.dll" | "ddraw.dll" | "dinput8.dll" | "dsound.dll" => {
-            crate::dx::invoke(m, &s.name, args).map(Action::Return)
+            crate::dx::dispatch(m, &s.name, args)
         }
         "kernel32.dll" if s.name == "RaiseException" => Ok(Action::Raise),
         "kernel32.dll" if s.name == "Sleep" && !m.sched.threads.is_empty() && args[0] > 0 => {

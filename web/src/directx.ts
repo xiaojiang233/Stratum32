@@ -232,6 +232,8 @@ export class DirectX {
     while (i < data.length) {
       const op = data[i++];
       if (op === 1) {
+        gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+        this.targetSize = null;
         this.surface.width = data[i++];
         this.surface.height = data[i++];
       } else if (op === 2) {

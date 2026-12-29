@@ -10,6 +10,7 @@ pub const WM_PAINT: u32 = 15;
 pub const WM_CLOSE: u32 = 16;
 pub const WM_QUIT: u32 = 18;
 pub const WM_ACTIVATEAPP: u32 = 0x1c;
+pub const WM_DISPLAYCHANGE: u32 = 0x7e;
 pub const WM_KEYDOWN: u32 = 0x100;
 pub const WM_KEYUP: u32 = 0x101;
 pub const WM_CHAR: u32 = 0x102;
@@ -212,6 +213,10 @@ impl Machine {
         let Some(hwnd) = self.gui.top_visible().map(|w| w.hwnd) else {
             return false;
         };
+        self.post_input_to(hwnd, id, wp, lp)
+    }
+
+    pub(crate) fn post_input_to(&mut self, hwnd: u32, id: u32, wp: u32, lp: u32) -> bool {
         match id {
             WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONUP => {
                 self.gui.point = [lp as i16 as i32 as u32, (lp as i32 >> 16) as u32];
@@ -240,12 +245,18 @@ impl Machine {
 
     pub fn framebuffer(&self) -> Option<(u32, u32, &[u8])> {
         self.window_title()?;
+        if self.direct_primary() {
+            return self.graphics.framebuffer();
+        }
         self.composed().or_else(|| self.graphics.framebuffer())
     }
 
     /// Consume the damage rectangle, expressed as [x, y, width, height].
     pub fn take_dirty_rect(&mut self) -> Option<[u32; 4]> {
         self.window_title()?;
+        if self.direct_primary() {
+            return self.graphics.take_dirty();
+        }
         if let Some(s) = &mut self.classic.screen {
             let r = s.dirty.take()?;
             return Some([r.left as u32, r.top as u32, r.w() as u32, r.h() as u32]);

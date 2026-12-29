@@ -27,7 +27,7 @@ import {
   connectInput,
   focusWindow,
   currentResolution,
-  desktopResolution,
+  applyResolution,
   setResolution,
 } from './display';
 import {
@@ -479,8 +479,7 @@ function load(file: Resource, mounts: Map<string, Resource>, folder?: MountedFol
       trace.checked = false;
     }
     next.set_trace(trace.checked);
-    const [dw, dh] = desktopResolution();
-    next.set_resolution(dw, dh);
+    applyResolution(next);
     for (const resource of mounts.values()) next.mount(resource.name, resource.bytes);
   } catch (e) {
     next.free();
@@ -495,7 +494,6 @@ function load(file: Resource, mounts: Map<string, Resource>, folder?: MountedFol
   el('perf').textContent = '';
   lastPerf = performance.now();
   lastSteps = lastFrames = lastAudio = 0;
-  const resSelect = document.getElementById('resolution') as HTMLSelectElement;
   resSelect.value = currentResolution();
   standby();
   idleSince = 0;
@@ -589,7 +587,16 @@ button('reset').onclick = () =>
 button('clear').onclick = () => log.replaceChildren();
 trace.onchange = () => vm?.set_trace(trace.checked);
 resSelect.onchange = () => {
-  resSelect.value = setResolution(resSelect.value, vm);
+  try {
+    resSelect.value = setResolution(resSelect.value, vm);
+    if (vm) {
+      present(vm, memory);
+      schedule(); // Wake an idle GetMessage to dispatch WM_DISPLAYCHANGE.
+    }
+  } catch (error) {
+    resSelect.value = currentResolution();
+    message('stderr', String(error));
+  }
 };
 button('base').onclick = () => {
   hex = !hex;

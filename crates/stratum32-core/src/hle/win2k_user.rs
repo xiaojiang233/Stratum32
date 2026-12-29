@@ -1,6 +1,7 @@
 //! Additional Win2000 user32.dll APIs: PE resources (strings, menus, bitmaps,
 //! accelerators, dialog templates), menu operations, rect/point geometry,
 //! wsprintfA/W, and common desktop helpers used by winmine/sol/freecell/calc/pinball.
+mod display;
 use crate::{
     bridge::{Abi, Action},
     classic::{self, Item},
@@ -32,6 +33,9 @@ pub(super) fn argc(n: &str) -> Option<u32> {
         | "MessageBoxIndirectA" => 1,
         "WaitForInputIdle" | "ValidateRect" | "WindowFromPoint" | "MapDialogRect"
         | "ExitWindowsEx" => 2,
+        "EnumDisplaySettingsA" | "EnumDisplaySettingsW" => 3,
+        "EnumDisplaySettingsExA" | "EnumDisplaySettingsExW" => 4,
+        "ChangeDisplaySettingsExA" | "ChangeDisplaySettingsExW" => 5,
         "GetUpdateRect" | "CharToOemBuffA" | "GetNextDlgTabItem" => 3,
         "AdjustWindowRectEx" | "ChildWindowFromPointEx" | "RegisterHotKey" => 4,
         "CallWindowProcA" | "ToAscii" => 5,
@@ -97,6 +101,7 @@ pub(super) fn argc(n: &str) -> Option<u32> {
         | "IsDialogMessageW"
         | "FlashWindow"
         | "ChangeDisplaySettingsA"
+        | "ChangeDisplaySettingsW"
         | "MapVirtualKeyA"
         | "MapVirtualKeyW" => 2,
         "CheckMenuItem"
@@ -494,7 +499,14 @@ pub(super) fn invoke(m: &mut Machine, name: &str, a: &[u32]) -> Result<Action> {
         "MessageBeep" | "FlashWindow" | "WinHelpA" | "WinHelpW" | "DestroyIcon"
         | "UnregisterClassA" | "UnregisterClassW" | "SetCursorPos" | "DrawMenuBar"
         | "RedrawWindow" => 1,
-        "ChangeDisplaySettingsA" => 0,
+        "EnumDisplaySettingsA"
+        | "EnumDisplaySettingsW"
+        | "EnumDisplaySettingsExA"
+        | "EnumDisplaySettingsExW" => display::enumerate(m, wide, a),
+        "ChangeDisplaySettingsA"
+        | "ChangeDisplaySettingsW"
+        | "ChangeDisplaySettingsExA"
+        | "ChangeDisplaySettingsExW" => display::change(m, wide, a)?,
         "RegisterWindowMessageA"
         | "RegisterWindowMessageW"
         | "RegisterClipboardFormatA"

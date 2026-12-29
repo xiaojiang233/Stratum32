@@ -192,16 +192,21 @@ impl Machine {
             return Ok(());
         }
         let ui = &mut self.classic;
-        let Some(screen) = &ui.screen else {
-            return Ok(());
-        };
-        let bounds = screen.layout.bounds();
         if id == 0 {
             ui.minimized = !ui.minimized;
         } else {
             ui.maximized = !ui.maximized;
             ui.minimized = false;
         }
+        self.apply_caption_rect()
+    }
+
+    pub(super) fn apply_caption_rect(&mut self) -> Result<()> {
+        let ui = &mut self.classic;
+        let Some(screen) = &ui.screen else {
+            return Ok(());
+        };
+        let bounds = screen.layout.bounds();
         ui.outer = if ui.minimized {
             Rect::xywh(2, bounds.bottom - 29, ui.normal.w().min(192), 27)
         } else if ui.maximized {
@@ -213,6 +218,7 @@ impl Machine {
             let r = ui.client();
             if let Some(w) = self.gui.window.as_mut() {
                 let hwnd = w.hwnd;
+                w.outer = ui.outer;
                 if w.bounds.w() != r.w() || w.bounds.h() != r.h() {
                     let mut bitmap = Bitmap::host(r.w(), r.h())?;
                     if let Some((old_width, old_height, data)) = self.graphics.framebuffer() {
@@ -224,6 +230,15 @@ impl Machine {
                     }
                     self.graphics.front = Some(bitmap);
                     w.bounds = Rect::xywh(0, 0, r.w(), r.h());
+                    self.gui.post(
+                        [
+                            hwnd,
+                            5,
+                            if ui.maximized { 2 } else { 0 },
+                            r.w() as u32 | ((r.h() as u32) << 16),
+                        ],
+                        (self.clock_us / 1000) as u32,
+                    );
                 }
                 self.gui
                     .invalidate(hwnd, None, true, (self.clock_us / 1000) as u32);
@@ -519,6 +534,30 @@ impl Machine {
             return Ok(false);
         }
         let (x, y) = (x.clamp(-65536, 65536), y.clamp(-65536, 65536));
+        if self.direct_primary() {
+            return Ok(self.post_input(id, wp, x as u16 as u32 | ((y as u32) << 16)));
+        }
+        // WebGL presents the device backbuffer directly, without a non-client frame.
+        let r = &self.dx.render;
+        if self.classic.dialog.is_none()
+            && r.enabled
+            && r.frames != 0
+            && r.width > 0
+            && r.height > 0
+        {
+            if let Some(w) = self.gui.window.as_ref().filter(|w| w.visible) {
+                let (cx, cy) = if r.fullscreen {
+                    (x, y)
+                } else {
+                    (
+                        x * w.bounds.w() / r.width as i32,
+                        y * w.bounds.h() / r.height as i32,
+                    )
+                };
+                let lp = cx as u16 as u32 | ((cy as u32) << 16);
+                return Ok(self.post_input_to(w.hwnd, id, wp, lp));
+            }
+        }
         if self.classic.dialog.is_none() && self.handle_secondary_pointer(id, wp, x, y)? {
             return Ok(true);
         }
@@ -688,7 +727,9 @@ impl Machine {
         }
         if hit == Hit::Client && ui.popup.is_none() {
             let lp = (x - area.left) as u16 as u32 | (((y - area.top) as u32) << 16);
-            self.post_input(id, wp, lp);
+            if let Some(w) = self.gui.window.as_ref().filter(|w| w.visible) {
+                self.post_input_to(w.hwnd, id, wp, lp);
+            }
         }
         Ok(true)
     }

@@ -132,6 +132,7 @@ impl Machine {
             return Ok(o.refs);
         }
         self.dx.objects.remove(&h);
+        self.drop_device(h)?;
         self.drop_resource(h)?;
         self.drop_buffer(h)?;
         self.drop_ddraw(h);
@@ -150,7 +151,17 @@ impl Machine {
         self.dx.render.frames
     }
 }
-pub(crate) fn invoke(m: &mut Machine, name: &str, a: &[u32]) -> Result<u32> {
+pub(crate) fn dispatch(m: &mut Machine, name: &str, args: &[u32]) -> Result<crate::bridge::Action> {
+    if matches!(
+        name,
+        "IDirectDraw::EnumDisplayModes" | "IDirectDraw7::EnumDisplayModes"
+    ) {
+        return ddraw::enumerate(m, name, args);
+    }
+    invoke(m, name, args).map(crate::bridge::Action::Return)
+}
+
+fn invoke(m: &mut Machine, name: &str, a: &[u32]) -> Result<u32> {
     let h = a[0];
     match name {
         "Direct3DCreate8" => return m.object(D3d),

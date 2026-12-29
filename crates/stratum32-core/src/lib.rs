@@ -3,6 +3,7 @@ mod alloc;
 pub mod bridge;
 mod classic;
 pub mod cpu;
+mod display;
 mod dx;
 mod gdi;
 pub mod gui;
@@ -91,7 +92,7 @@ pub struct Machine {
     gui: gui::Gui,
     graphics: gdi::Graphics,
     classic: classic::Classic,
-    desktop: (i32, i32),
+    display: display::Display,
     heap_handle: u32,
     heap: Arena,
     virtual_mem: Arena,
@@ -159,10 +160,7 @@ impl Machine {
             gui: gui::Gui::default(),
             graphics: gdi::Graphics::default(),
             classic: classic::Classic::default(),
-            desktop: (
-                config.desktop.0.clamp(320, 3840),
-                config.desktop.1.clamp(200, 2160),
-            ),
+            display: display::Display::new(config.desktop),
             heap_handle,
             heap: Arena::new(heap_handle + PAGE, split),
             virtual_mem: Arena::new(split, limit),
@@ -200,13 +198,6 @@ impl Machine {
     }
     pub fn drain_output(&mut self) -> Vec<Output> {
         std::mem::take(&mut self.output)
-    }
-    pub fn desktop_size(&self) -> (i32, i32) {
-        self.desktop
-    }
-    pub fn set_resolution(&mut self, width: i32, height: i32) {
-        self.desktop = (width.clamp(320, 3840), height.clamp(200, 2160));
-        self.classic.dirty = true;
     }
     pub fn state(&self) -> State {
         self.state
@@ -429,9 +420,10 @@ impl Machine {
                 image_base: None,
                 path: display_path,
                 args,
-                desktop: self.desktop,
+                desktop: self.desktop_size(),
             },
         )?;
+        child.display = self.display;
         child.trace = self.trace;
         child.vfs = std::mem::take(&mut self.vfs);
         child.win.pid = pid;

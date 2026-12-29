@@ -327,8 +327,10 @@ impl Classic {
             if self.client_edge {
                 p.draw_edge(area.inset(-EDGE_WIDTH), Edge::Sunken);
             }
-            if let Some((w, _, data)) = client {
-                p.client_rgba(area, w as usize, data);
+            if let Some((w, h, data)) = client {
+                // A DirectDraw front buffer can have a different extent from the window.
+                let source = Rect::xywh(area.left, area.top, w as i32, h as i32);
+                p.client_rgba(area.intersection(source), w as usize, data);
             }
             p.clipped(area, |p| {
                 for (i, c) in self.controls.iter().enumerate().filter(|(_, c)| {
@@ -583,8 +585,73 @@ impl Machine {
             }
         }
     }
+    fn resize_screen(&mut self, w: i32, h: i32) -> Result<()> {
+        let ui = &mut self.classic;
+        if ui
+            .screen
+            .as_ref()
+            .is_some_and(|s| (s.layout.width, s.layout.height) == (w, h))
+        {
+            return Ok(());
+        }
+        ui.screen = Some(Bitmap::host(w, h)?);
+        ui.dirty = true;
+        if let Some(d) = &mut ui.dialog {
+            let dw = d.bounds.w().min(w);
+            let dh = d.bounds.h().min(h);
+            d.bounds = Rect::xywh((w - dw) / 2, (h - dh) / 2, dw, dh);
+            d.previous_screen = None;
+        }
+        if ui.maximized || ui.minimized {
+            self.apply_caption_rect()?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn restore_compact_screen(&mut self) -> Result<()> {
+        let ui = &self.classic;
+        if ui.screen.is_none() {
+            return Ok(());
+        }
+        let r = ui.normal;
+        let pad = if ui.border() != 0 || ui.menu != 0 || ui.client_edge {
+            20
+        } else {
+            0
+        };
+        let mut w = r.right + pad;
+        let mut h = r.bottom + pad;
+        for win in self.gui.secondary.values() {
+            w = w.max(win.outer.right);
+            h = h.max(win.outer.bottom);
+        }
+        if let Some(dialog) = &ui.dialog {
+            w = w.max(dialog.bounds.w() + 20);
+            h = h.max(dialog.bounds.h() + 20);
+        }
+        if pad == 0
+            && self.gui.secondary.is_empty()
+            && ui.controls.is_empty()
+            && ui.dialog.is_none()
+        {
+            self.classic.screen = None;
+            if let Some(front) = &mut self.graphics.front {
+                front.dirty = Some(front.layout.bounds());
+            }
+            return Ok(());
+        }
+        self.resize_screen(w.clamp(1, 4096), h.clamp(1, 4096))
+    }
+
     pub(crate) fn compose_frame(&mut self) -> Result<()> {
-        if self.classic.screen.is_none() || self.window_title().is_none() {
+        if self.window_title().is_none() || self.direct_primary() {
+            return Ok(());
+        }
+        if self.display.fixed {
+            let (w, h) = self.desktop_size();
+            self.resize_screen(w, h)?;
+        }
+        if self.classic.screen.is_none() {
             return Ok(());
         }
         let damage = self.graphics.take_dirty();

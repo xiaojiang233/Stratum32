@@ -374,7 +374,7 @@ fn shell_comctl_comdlg_and_classic_cjk_fallback() {
 fn desktop_resolution_updates_metrics_and_rects() {
     let mut m = machine();
     assert_eq!(m.desktop_size(), (1024, 768));
-    m.set_resolution(800, 600);
+    m.set_resolution(800, 600).unwrap();
     assert_eq!(m.desktop_size(), (800, 600));
     assert_eq!(user(&mut m, "GetSystemMetrics", &[0]), 800);
     assert_eq!(user(&mut m, "GetSystemMetrics", &[1]), 600);
@@ -407,7 +407,7 @@ fn desktop_resolution_updates_metrics_and_rects() {
         Rect::new(0, 0, 800, 600)
     );
     // Clamp out-of-range sizes to safe bounds.
-    m.set_resolution(10, 9999);
+    m.set_resolution(10, 9999).unwrap();
     assert_eq!(m.desktop_size(), (320, 2160));
 }
 
@@ -590,4 +590,88 @@ fn child_paint_rects_dlgproc_and_transparent_child_dialog() {
     assert_eq!(user(&mut m, "EndPaint", &[st, ps]), 1);
     assert_eq!(user(&mut m, "GetUpdateRect", &[st, rc, 0]), 0);
     assert_ne!(btn, 0);
+}
+
+#[test]
+fn fixed_desktop_recomposes_without_rescaling_clients() {
+    let (mut m, primary, secondary, _) = setup_two_windows();
+    let client = m.gui.window(primary).unwrap().bounds;
+    let origin = m.client_origin();
+    let compact = m.framebuffer().map(|(w, h, _)| (w, h));
+    let caption = pixel(&m, 24, 24);
+    m.gui.queue.clear();
+    for (w, h) in [(1280, 720), (800, 600), (1920, 1080)] {
+        m.set_resolution(w, h).unwrap();
+        let (fw, fh, rgba) = m.framebuffer().unwrap();
+        assert_eq!((fw, fh), (w as u32, h as u32));
+        assert_eq!(rgba.len(), (w * h * 4) as usize);
+        assert_eq!(
+            pixel(&m, w as usize - 1, h as usize - 1),
+            [58, 110, 165, 255]
+        );
+        assert_eq!(pixel(&m, 24, 24), caption);
+        assert_eq!(m.take_dirty_rect(), Some([0, 0, fw, fh]));
+        assert_eq!(m.gui.window(primary).unwrap().bounds, client);
+        for hwnd in [primary, secondary] {
+            let msg = m.gui.queue.pop_front().unwrap();
+            assert_eq!(msg.fields, [hwnd, WM_DISPLAYCHANGE, 32, fw | (fh << 16)]);
+        }
+    }
+    m.post_pointer(WM_LBUTTONDOWN, 1, origin.0 + 3, origin.1 + 4)
+        .unwrap();
+    assert_eq!(
+        m.gui.queue.pop_front().unwrap().fields,
+        [primary, WM_LBUTTONDOWN, 1, 3 | (4 << 16)]
+    );
+    m.set_auto_resolution().unwrap();
+    assert_eq!(m.framebuffer().map(|(w, h, _)| (w, h)), compact);
+}
+
+#[test]
+fn devmode_ansi_unicode_validation_test_and_restore() {
+    let (mut m, _, _, _) = setup_two_windows();
+    m.set_resolution(1280, 720).unwrap();
+    m.gui.queue.clear();
+    for (name, offset) in [("EnumDisplaySettingsA", 32), ("EnumDisplaySettingsW", 64)] {
+        let bits = offset * 2 + 40;
+        let size = bits + 52;
+        m.memory.write_u16(DATA + offset + 4, size as u16).unwrap();
+        m.memory.write_u32(DATA + size, 0xdeadbeef).unwrap();
+        assert_eq!(user(&mut m, name, &[0, u32::MAX, DATA]), 1);
+        assert_eq!(
+            m.memory.string(DATA, offset == 64).unwrap(),
+            r"\\.\DISPLAY1"
+        );
+        assert_eq!(m.memory.read_u32(DATA + bits + 4).unwrap(), 1280);
+        assert_eq!(m.memory.read_u32(DATA + bits + 8).unwrap(), 720);
+        assert_eq!(m.memory.read_u32(DATA + bits + 16).unwrap(), 60);
+        assert_eq!(m.memory.read_u32(DATA + size).unwrap(), 0xdeadbeef);
+        assert_eq!(user(&mut m, name, &[0, 0x4000, DATA]), 0);
+    }
+    assert_eq!(user(&mut m, "EnumDisplaySettingsExW", &[0, 1, DATA, 0]), 1);
+    m.memory.write_u32(DATA + 168, 16).unwrap();
+    assert_eq!(user(&mut m, "ChangeDisplaySettingsW", &[DATA, 2]), 0);
+    assert_eq!(m.desktop_size(), (1280, 720));
+    assert!(m.gui.queue.is_empty());
+    assert_eq!(
+        user(&mut m, "ChangeDisplaySettingsExW", &[0, DATA, 0, 4, 0]),
+        0
+    );
+    assert_eq!(m.desktop_size(), (800, 600));
+    assert_eq!(m.framebuffer().map(|(w, h, _)| (w, h)), Some((800, 600)));
+    assert_eq!(gdi(&mut m, "GetDeviceCaps", &[0, 12]), 16);
+    assert_eq!(gdi(&mut m, "GetDeviceCaps", &[0, 118]), 800);
+    m.memory.write_u32(DATA + 172, 9999).unwrap();
+    assert_eq!(
+        user(&mut m, "ChangeDisplaySettingsW", &[DATA, 0]),
+        (-2i32) as u32
+    );
+    assert_eq!(
+        user(&mut m, "ChangeDisplaySettingsW", &[0xffff_fff0, 0]),
+        (-5i32) as u32
+    );
+    assert_eq!(m.desktop_size(), (800, 600));
+    assert_eq!(user(&mut m, "ChangeDisplaySettingsA", &[0, 0]), 0);
+    assert_eq!(m.desktop_size(), (1280, 720));
+    assert_eq!(gdi(&mut m, "GetDeviceCaps", &[0, 12]), 32);
 }

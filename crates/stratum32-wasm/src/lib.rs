@@ -126,10 +126,18 @@ impl Emulator {
         }
     }
 
-    pub fn set_resolution(&mut self, width: i32, height: i32) {
+    pub fn set_resolution(&mut self, width: i32, height: i32) -> Result<(), String> {
         for p in &mut self.procs {
-            p.set_resolution(width, height);
+            p.set_resolution(width, height)?;
         }
+        Ok(())
+    }
+
+    pub fn set_auto_resolution(&mut self) -> Result<(), String> {
+        for p in &mut self.procs {
+            p.set_auto_resolution()?;
+        }
+        Ok(())
     }
 
     pub fn step(&mut self) -> Result<(), String> {

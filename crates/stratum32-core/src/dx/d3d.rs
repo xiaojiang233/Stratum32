@@ -1,4 +1,13 @@
 use super::*;
+use crate::display::Mode;
+
+fn display_format(bits: u32) -> u32 {
+    match bits {
+        16 => 23, // D3DFMT_R5G6B5
+        _ => 22,  // D3DFMT_X8R8G8B8
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Render {
     pub(super) resources: BTreeMap<u32, resources::Resource>,
@@ -25,8 +34,67 @@ pub(crate) struct Render {
     pub(super) render_target: u32,
     pub(super) depth_stencil: u32,
     scene: bool,
+    pub fullscreen: bool,
 }
 impl Machine {
+    pub(super) fn drop_device(&mut self, handle: u32) -> Result<()> {
+        let r = &mut self.dx.render;
+        if r.device != handle {
+            return Ok(());
+        }
+        r.device = 0;
+        r.width = 0;
+        r.height = 0;
+        let fullscreen = std::mem::take(&mut r.fullscreen);
+        let old = std::mem::take(&mut r.back);
+        if old != 0 {
+            self.release(old)?;
+        }
+        if fullscreen {
+            self.change_mode(self.display.saved)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn resize_fullscreen_device(&mut self, mode: Mode) -> Result<()> {
+        let Mode { w, h, bpp } = mode;
+        let r = &self.dx.render;
+        let depth_changed = self.display.current.bpp != bpp;
+        if r.fullscreen && ((r.width, r.height) != (w, h) || depth_changed) {
+            self.replace_backbuffer(w, h)?;
+            if depth_changed {
+                self.dx.render.format = display_format(bpp);
+            }
+            if let Some(window) = &self.gui.window {
+                self.gui.post(
+                    [window.hwnd, 5, 0, w | (h << 16)],
+                    (self.clock_us / 1000) as u32,
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn replace_backbuffer(&mut self, w: u32, h: u32) -> Result<()> {
+        // Release just the device's reference. A guest holding the old
+        // surface must retain its original allocation and pitch until Release.
+        let old = std::mem::take(&mut self.dx.render.back);
+        if old != 0 {
+            self.release(old)?;
+        }
+        let r = &mut self.dx.render;
+        r.batch = None;
+        r.width = w;
+        r.height = h;
+        r.viewport = [0, 0, w, h, 0, 1f32.to_bits()];
+        r.render_target = 0;
+        r.depth_stencil = 0;
+        if r.enabled {
+            r.commands.extend([1, w, h]);
+        }
+        Ok(())
+    }
+
     pub fn enable_gpu(&mut self) {
         self.dx.render.enabled = true;
     }
@@ -84,41 +152,57 @@ fn caps(m: &mut Machine, p: u32) -> Result<()> {
     c[48] = 256;
     words(m, p, &c)
 }
-fn reset(m: &mut Machine, p: u32) -> Result<()> {
+fn reset(m: &mut Machine, p: u32) -> Result<bool> {
     m.memory.bytes(p, 52)?;
     let w = m.memory.read_u32(p)?;
     let h = m.memory.read_u32(p + 4)?;
-    let (cw, ch) = m.gui.window.as_ref().map_or((640, 480), |win| {
-        (win.bounds.w() as u32, win.bounds.h() as u32)
-    });
+    let windowed = m.memory.read_u32(p + 28)? != 0;
+    let desktop = m.display.current;
+    let client = m
+        .gui
+        .window
+        .as_ref()
+        .map(|win| (win.bounds.w() as u32, win.bounds.h() as u32));
+    let (cw, ch) = if windowed {
+        client.unwrap_or((desktop.w, desktop.h))
+    } else if !m.display.fixed && desktop == m.display.saved {
+        // Legacy compact mode has a VGA fallback when no HWND exists.
+        client.unwrap_or((640, 480))
+    } else {
+        (desktop.w, desktop.h)
+    };
     let w = if w == 0 { cw } else { w };
     let h = if h == 0 { ch } else { h };
-    if !(1..=4096).contains(&w) || !(1..=4096).contains(&h) {
-        return Err(format!("invalid backbuffer {w}x{h}"));
+    if !(1..=4096).contains(&w) || !(1..=4096).contains(&h) || w * h > 8_388_608 {
+        return Ok(false);
     }
-    m.memory.write_u32(p, w)?;
-    m.memory.write_u32(p + 4, h)?;
-    let old = std::mem::take(&mut m.dx.render.back);
-    if old != 0 {
-        m.release(old)?;
-    }
-    let r = &mut m.dx.render;
-    r.format = match m.memory.read_u32(p + 8)? {
-        0 => 22,
+    let format = match m.memory.read_u32(p + 8)? {
+        0 => display_format(desktop.bpp),
         f => f,
     };
-    r.width = w;
-    r.height = h;
-    r.viewport = [0, 0, w, h, 0, 1f32.to_bits()];
-    if r.enabled {
-        r.commands.extend([1, w, h]);
+    m.memory.bytes_mut(p, 12)?;
+    let was_fullscreen = std::mem::take(&mut m.dx.render.fullscreen);
+    let mode_change = if !windowed {
+        let bpp = if matches!(format, 23..=26) { 16 } else { 32 };
+        m.change_mode(Mode { w, h, bpp })
+    } else if was_fullscreen {
+        m.change_mode(m.display.saved)
+    } else {
+        Ok(())
+    };
+    if mode_change.is_err() {
+        m.dx.render.fullscreen = was_fullscreen;
+        return Ok(false);
     }
+    words(m, p, &[w, h, format])?;
+    m.replace_backbuffer(w, h)?;
+    let r = &mut m.dx.render;
+    r.format = format;
+    r.fullscreen = !windowed;
     r.states.clear();
     r.stages.clear();
     r.matrices.clear();
     r.textures = [0, 0];
-    r.render_target = 0;
-    r.depth_stencil = 0;
     r.states.extend([
         (14, 1),
         (19, 2),
@@ -145,7 +229,7 @@ fn reset(m: &mut Machine, p: u32) -> Result<()> {
             m.memory.read_u32(p + 28)?
         )))
     }
-    Ok(())
+    Ok(true)
 }
 pub(super) fn invoke(m: &mut Machine, kind: Interface, n: &str, a: &[u32]) -> Result<u32> {
     let h = a[0];
@@ -169,7 +253,14 @@ pub(super) fn invoke(m: &mut Machine, kind: Interface, n: &str, a: &[u32]) -> Re
             r.last_present_us = m.clock_us;
             m.state = crate::State::Yield(crate::Yield::Poll);
         }
-        (D3d, "GetAdapterCount" | "GetAdapterModeCount") => return Ok(1),
+        (D3d, "GetAdapterCount") => return Ok(1),
+        (D3d, "GetAdapterModeCount") => {
+            return Ok(if a[1] == 0 {
+                m.display.modes().count() as u32
+            } else {
+                0
+            })
+        }
         (D3d, "GetAdapterIdentifier") => {
             let p = a[3];
             m.memory.bytes_mut(p, 1068)?.fill(0);
@@ -177,7 +268,19 @@ pub(super) fn invoke(m: &mut Machine, kind: Interface, n: &str, a: &[u32]) -> Re
             m.memory.write(p + 512, b"Stratum32 WebGL2")?;
         }
         (D3d, "GetAdapterDisplayMode") | (Device, "GetDisplayMode") | (D3d, "EnumAdapterModes") => {
-            words(m, *a.last().unwrap(), &[640, 480, 60, 22])?
+            let p = *a.last().unwrap();
+            if (kind == D3d && a[1] != 0) || p == 0 {
+                return Ok(INVALID);
+            }
+            let mode = if n == "EnumAdapterModes" {
+                let Some(mode) = m.display.modes().nth(a[2] as usize) else {
+                    return Ok(INVALID);
+                };
+                mode
+            } else {
+                m.display.current
+            };
+            words(m, p, &[mode.w, mode.h, 60, display_format(mode.bpp)])?
         }
         (
             D3d,
@@ -192,7 +295,9 @@ pub(super) fn invoke(m: &mut Machine, kind: Interface, n: &str, a: &[u32]) -> Re
         }
         (_, "GetDeviceCaps") => caps(m, *a.last().unwrap())?,
         (D3d, "CreateDevice") => {
-            reset(m, a[5])?;
+            if a[1] != 0 || a[6] == 0 || !reset(m, a[5])? {
+                return Ok(INVALID);
+            }
             m.dx.render.root = h;
             m.dx.render.device = m.give(Device, a[6])?;
             if let Some(window) = m.gui.window.as_mut() {
@@ -210,7 +315,11 @@ pub(super) fn invoke(m: &mut Machine, kind: Interface, n: &str, a: &[u32]) -> Re
                 }
             }
         }
-        (Device, "Reset") => reset(m, a[1])?,
+        (Device, "Reset") => {
+            if !reset(m, a[1])? {
+                return Ok(INVALID);
+            }
+        }
         (Device, "GetAvailableTextureMem") => return Ok(64 << 20),
         (Device, "TestCooperativeLevel") => {}
         (Device, "ResourceManagerDiscardBytes") => {

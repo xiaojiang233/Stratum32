@@ -166,9 +166,10 @@ pub(super) fn invoke(m: &mut Machine, name: &str, a: &[u32]) -> Result<u32> {
         }
         "GetDeviceCaps" => Ok(match a[1] {
             2 => 2,                          // DT_RASDISPLAY
-            8 => m.desktop_size().0 as u32,  // HORZRES
-            10 => m.desktop_size().1 as u32, // VERTRES
-            12 => 32,                        // BITSPIXEL
+            8 | 118 => m.display.current.w,  // HORZRES / DESKTOPHORZRES
+            10 | 117 => m.display.current.h, // VERTRES / DESKTOPVERTRES
+            12 => m.display.current.bpp,     // BITSPIXEL
+            116 => 60,                       // VREFRESH
             14 => 1,                         // PLANES
             24 => 256,                       // NUMCOLORS
             38 => 0,                         // RASTERCAPS

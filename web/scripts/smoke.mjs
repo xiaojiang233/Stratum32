@@ -135,6 +135,18 @@ try {
     shadow = [128, 128, 128],
     white = [255, 255, 255],
     black = [0, 0, 0];
+  // Switch modes while blocked in GetMessage. The existing controls retain
+  // their native pixel positions and the new desktop has an opaque far corner.
+  const dimensions = () => canvas.evaluate((c) => [c.width, c.height]);
+  for (const [w, h] of [[800, 600], [1280, 720], [1920, 1080]]) {
+    await page.selectOption('#resolution', w + 'x' + h);
+    assert.deepEqual(await dimensions(), [w, h]);
+    await waitPixel(active, 24, 24);
+    await waitPixel([58, 110, 165, 255], w - 1, h - 1);
+  }
+  await page.selectOption('#resolution', 'auto');
+  assert.deepEqual(await dimensions(), [592, 382]);
+  await waitPixel(active, 24, 24);
   const box = await canvas.boundingBox();
   assert.deepEqual([box.width, box.height], [592, 382]);
   const tick = () =>

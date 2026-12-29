@@ -1,6 +1,9 @@
 //! Minimal DirectDraw 7 COM implementation backed by the guest heap and software framebuffer.
 use super::*;
 use crate::{
+    bridge::{Abi, Action, Call, InvokeOutcome},
+    cpu::ESP,
+    display::Mode,
     gdi::{Bitmap, Rect, Storage},
     State, Yield,
 };
@@ -49,7 +52,9 @@ pub(super) struct DDrawState {
     pub palettes: BTreeMap<u32, Vec<u32>>,
     pub clippers: BTreeMap<u32, u32>,
     pub coop_hwnd: u32,
-    pub mode: (u32, u32, u32),
+    enumerations: BTreeMap<u32, Enumeration>,
+    exclusive: bool,
+    presented: u32,
     pub ddraw_obj: u32,
     pub uniqueness: u32,
 }
@@ -61,7 +66,9 @@ impl Default for DDrawState {
             palettes: BTreeMap::new(),
             clippers: BTreeMap::new(),
             coop_hwnd: 0,
-            mode: (640, 480, 32),
+            enumerations: BTreeMap::new(),
+            exclusive: false,
+            presented: 0,
             ddraw_obj: 0,
             uniqueness: 1,
         }
@@ -106,6 +113,109 @@ fn write_surface_desc(m: &mut Machine, p: u32, s: &DdSurface, include_ptr: bool)
     Ok(())
 }
 
+const DDSD_REFRESHRATE: u32 = 0x40000;
+
+fn write_mode(m: &mut Machine, p: u32, mode: Mode) -> Result<()> {
+    let surface = self::DdSurface {
+        w: mode.w,
+        h: mode.h,
+        bpp: mode.bpp,
+        pitch: mode.w * (mode.bpp / 8),
+        ..Default::default()
+    };
+    write_surface_desc(m, p, &surface, false)?;
+    let flags = m.memory.read_u32(p + 4)?;
+    m.memory.write_u32(p + 4, flags | DDSD_REFRESHRATE)?;
+    m.memory.write_u32(p + 24, 60)
+}
+
+struct Enumeration {
+    desc: u32,
+    size: u32,
+    remaining: std::vec::IntoIter<Mode>,
+}
+
+pub(super) fn enumerate(m: &mut Machine, name: &str, a: &[u32]) -> Result<Action> {
+    let Some(object) = m.dx.objects.get(&a[0]) else {
+        return Ok(Action::Return(DDERR_INVALIDPARAMS));
+    };
+    if !name.starts_with(&format!("{}::", object.kind.name())) || a[4] == 0 {
+        return Ok(Action::Return(DDERR_INVALIDPARAMS));
+    }
+    let size = if object.kind == Draw1 { 108 } else { 124 };
+    let filter = a[2];
+    let mut modes: Vec<_> = [32, 16, 8, 24]
+        .into_iter()
+        .flat_map(|bpp| m.display.sizes().map(move |(w, h)| Mode { w, h, bpp }))
+        .collect();
+    if filter != 0 {
+        if m.memory.read_u32(filter)? != size {
+            return Ok(Action::Return(DDERR_INVALIDPARAMS));
+        }
+        m.memory.bytes(filter, size as usize)?;
+        let flags = m.memory.read_u32(filter + 4)?;
+        let (w, h, bpp, hz) = (
+            m.memory.read_u32(filter + 12)?,
+            m.memory.read_u32(filter + 8)?,
+            m.memory.read_u32(filter + 84)?,
+            m.memory.read_u32(filter + 24)?,
+        );
+        modes.retain(|mode| {
+            (flags & DDSD_WIDTH == 0 || mode.w == w)
+                && (flags & DDSD_HEIGHT == 0 || mode.h == h)
+                && (flags & DDSD_PIXELFORMAT == 0 || mode.bpp == bpp)
+                && (flags & DDSD_REFRESHRATE == 0 || hz == 60)
+        });
+    }
+    let mut remaining = modes.into_iter();
+    let Some(first) = remaining.next() else {
+        return Ok(Action::Return(DD_OK));
+    };
+    let desc = m.allocate(size)?;
+    m.memory.write_u32(desc, size)?;
+    write_mode(m, desc, first)?;
+    // Callback return restores the caller's ESP. Each nested (or suspended)
+    // call owns a separate cursor, independent of changes to the guest desc.
+    m.dx.ddraw.enumerations.insert(
+        m.cpu.regs[ESP],
+        Enumeration {
+            desc,
+            size,
+            remaining,
+        },
+    );
+    Ok(Action::Invoke {
+        addr: a[4],
+        args: vec![desc, a[3]],
+        abi: Abi::Stdcall,
+        finish: next_mode,
+    })
+}
+
+fn next_mode(m: &mut Machine, call: &Call, keep_going: u32) -> Result<InvokeOutcome> {
+    let sp = m.cpu.regs[ESP];
+    let cursor =
+        m.dx.ddraw
+            .enumerations
+            .get_mut(&sp)
+            .ok_or("missing DirectDraw enumeration")?;
+    let desc = cursor.desc;
+    if keep_going != 0 {
+        if let Some(mode) = cursor.remaining.next() {
+            m.memory.write_u32(desc, cursor.size)?;
+            write_mode(m, desc, mode)?;
+            return Ok(InvokeOutcome::Next {
+                addr: call.args[4],
+                args: vec![desc, call.args[3]],
+                abi: Abi::Stdcall,
+            });
+        }
+    }
+    m.dx.ddraw.enumerations.remove(&sp);
+    m.heap.free(desc);
+    Ok(InvokeOutcome::Done(DD_OK))
+}
+
 fn read_pixel_value(src: &[u8], off: usize, bpp: u32) -> u32 {
     match bpp {
         8 => src[off] as u32,
@@ -148,7 +258,54 @@ fn decode_rgba(val: u32, bpp: u32, palette: Option<&[u32]>) -> [u8; 4] {
 }
 
 impl Machine {
+    pub(crate) fn direct_primary(&self) -> bool {
+        self.dx.ddraw.exclusive && self.dx.ddraw.presented != 0 && self.classic.dialog.is_none()
+    }
+
+    pub(crate) fn resize_ddraw(&mut self, mode: Mode) -> Result<()> {
+        let surfaces = &mut self.dx.ddraw.surfaces;
+        let mut targets: Vec<_> = surfaces
+            .iter_mut()
+            .filter_map(|(_, s)| {
+                (s.caps & (DDSCAPS_PRIMARYSURFACE | DDSCAPS_BACKBUFFER) != 0).then_some(s)
+            })
+            .collect();
+        if targets.iter().any(|s| s.locked || s.temp_dc.is_some()) {
+            return Err("DirectDraw primary or backbuffer still in use".into());
+        }
+        let pitch = mode.w * (mode.bpp / 8);
+        let mut replacements = Vec::new();
+        for _ in &targets {
+            match self.heap.alloc(&mut self.memory, pitch * mode.h, true) {
+                Ok(p) if p != 0 => replacements.push(p),
+                result => {
+                    for p in replacements {
+                        self.heap.free(p);
+                    }
+                    result?;
+                    return Err("out of guest memory resizing DirectDraw buffers".into());
+                }
+            }
+        }
+        for (s, data) in targets.iter_mut().zip(replacements) {
+            self.heap.free(s.data);
+            s.w = mode.w;
+            s.h = mode.h;
+            s.bpp = mode.bpp;
+            s.data = data;
+            s.pitch = pitch;
+        }
+        if self.dx.ddraw.presented != 0 {
+            self.flush_dd_primary(self.dx.ddraw.presented)?;
+        }
+        Ok(())
+    }
+
     pub(super) fn drop_ddraw(&mut self, h: u32) {
+        if self.dx.ddraw.presented == h {
+            self.dx.ddraw.presented = 0;
+            self.classic.dirty = true;
+        }
         if let Some(s) = self.dx.ddraw.surfaces.remove(&h) {
             if s.data != 0 {
                 self.heap.free(s.data);
@@ -229,6 +386,7 @@ impl Machine {
         if let Some(w) = self.gui.window.as_mut() {
             w.visible = true;
         }
+        self.dx.ddraw.presented = h;
         self.classic.dirty = true;
         Ok(())
     }
@@ -363,13 +521,13 @@ pub(super) fn invoke(m: &mut Machine, kind: Interface, n: &str, a: &[u32]) -> Re
             "Compact"
             | "FlipToGDISurface"
             | "Initialize"
-            | "RestoreDisplayMode"
             | "RestoreAllSurfaces"
             | "TestCooperativeLevel"
             | "WaitForVerticalBlank",
         ) => {}
         (Draw1 | Draw, "SetCooperativeLevel") => {
             m.dx.ddraw.coop_hwnd = a[1];
+            m.dx.ddraw.exclusive = a[2] & 0x10 != 0; // DDSCL_EXCLUSIVE
             m.dx.ddraw.ddraw_obj = h;
         }
         (Draw1 | Draw, "GetFourCCCodes") => {
@@ -416,18 +574,24 @@ pub(super) fn invoke(m: &mut Machine, kind: Interface, n: &str, a: &[u32]) -> Re
             {
                 return Ok(DDERR_INVALIDPARAMS);
             }
-            m.dx.ddraw.mode = (w, hgt, bpp);
+            if w * hgt > 8_388_608 || kind == Draw && !matches!(a[4], 0 | 60) {
+                return Ok(DDERR_INVALIDPARAMS);
+            }
+            if m.change_mode(Mode { w, h: hgt, bpp }).is_err() {
+                return Ok(DDERR_SURFACEBUSY);
+            }
+        }
+        (Draw1 | Draw, "RestoreDisplayMode") => {
+            if m.change_mode(m.display.saved).is_err() {
+                return Ok(DDERR_SURFACEBUSY);
+            }
+            m.dx.ddraw.exclusive = false;
         }
         (Draw1 | Draw, "GetDisplayMode") => {
-            let (w, hgt, bpp) = m.dx.ddraw.mode;
-            let s = self::DdSurface {
-                w,
-                h: hgt,
-                bpp,
-                pitch: w * (bpp / 8),
-                ..Default::default()
-            };
-            write_surface_desc(m, a[1], &s, false)?;
+            if a[1] == 0 || !matches!(m.memory.read_u32(a[1])?, 108 | 124) {
+                return Ok(DDERR_INVALIDPARAMS);
+            }
+            write_mode(m, a[1], m.display.current)?;
         }
         (Draw1 | Draw, "GetMonitorFrequency") => m.memory.write_u32(a[1], 60)?,
         (Draw1 | Draw, "GetScanLine") => m.memory.write_u32(a[1], 0)?,
@@ -481,7 +645,11 @@ pub(super) fn invoke(m: &mut Machine, kind: Interface, n: &str, a: &[u32]) -> Re
             } else {
                 0
             };
-            let (mw, mh, mbpp) = m.dx.ddraw.mode;
+            let Mode {
+                w: mw,
+                h: mh,
+                bpp: mbpp,
+            } = m.display.current;
             let is_primary = caps & DDSCAPS_PRIMARYSURFACE != 0;
             let w = if !is_primary && flags & DDSD_WIDTH != 0 {
                 m.memory.read_u32(desc + 12)?
@@ -796,8 +964,24 @@ pub(super) fn invoke(m: &mut Machine, kind: Interface, n: &str, a: &[u32]) -> Re
                     .ok_or("invalid surface")?
                     .attached;
             if attached != 0 {
-                let p_data = m.dx.ddraw.surfaces[&h].data;
-                let b_data = m.dx.ddraw.surfaces[&attached].data;
+                let primary = &m.dx.ddraw.surfaces[&h];
+                let Some(back) = m.dx.ddraw.surfaces.get(&attached) else {
+                    return Ok(DDERR_INVALIDPARAMS);
+                };
+                if (primary.w, primary.h, primary.pitch, primary.bpp)
+                    != (back.w, back.h, back.pitch, back.bpp)
+                {
+                    return Ok(DDERR_INVALIDPARAMS);
+                }
+                if primary.locked
+                    || back.locked
+                    || primary.temp_dc.is_some()
+                    || back.temp_dc.is_some()
+                {
+                    return Ok(DDERR_SURFACEBUSY);
+                }
+                let p_data = primary.data;
+                let b_data = back.data;
                 m.dx.ddraw.surfaces.get_mut(&h).unwrap().data = b_data;
                 m.dx.ddraw.surfaces.get_mut(&attached).unwrap().data = p_data;
             }
