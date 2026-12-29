@@ -79,7 +79,8 @@ npm run dev
 - **Open files** / 拖入文件：加载单个 `.exe` 及附加资源到 `C:\` 根目录。
 - **Open folder** / 拖入目录：按需延迟只读挂载整个目录到 `C:\`。根目录仅含一个 `.exe` 时自动运行；含多个 `.exe` 时打开只读文件管理器供选择。
 - **Files**：打开只读 `C:\` 文件管理器，支持目录浏览、文本/图片/音频/十六进制预览及直接运行其中任意 `.exe`。
-- **分辨率切换器**：工具栏提供 `Auto` / `640×480` / `800×600` / `1024×768` / `1280×720` 虚拟桌面分辨率选择，默认使用经典 Windows 2000 `#3A6EA5` 桌面背景。
+- **分辨率切换器**：`Auto` 保留紧凑窗口。9 档固定分辨率从 640×480 到 1920×1080，切换时更新客体桌面、显示模式和全屏缓冲区。窗口化 D3D8 程序仍可指定自己的后备缓冲尺寸。
+- **实验性 WASM JIT** 在地址后追加 `?jit=1`（例如 `?demo=hello&jit=1`）。默认仍使用 `BlockInterpreter`。热点整数循环可在 WASM 内回跳，频繁读写普通内存的程序可能比默认后端慢。
 - **控制与调试**：**Run** (`F5`)、**Pause** (`F6`)、**Step** (`F10`)、**Reset** (`Shift+F5`)、**API Trace** 开关、**HEX/DEC** 寄存器进制切换、全屏切换。挂载目录时自动关闭 `API Trace` 以提高吞吐，并将不超过 256 KiB 的 `.cfg`/`.ini`/`.sav`/`.save`/`.dat` 运行时修改按目录名存入 `localStorage`。
 
 `npm run dev` 和 `npm run build` 都会先运行 `npm run wasm`，将绑定与 WASM 输出到 git 忽略的 `web/src/pkg/`。`web/scripts/wasm.mjs` 会优先使用项目内 `.tools/bin` 与 `.tools/node_modules/wasm-pack/binary`，再回退到 `PATH`。
@@ -96,9 +97,14 @@ cargo check --locked --workspace --target wasm32-unknown-unknown
 # Web 构建与 Playwright 冒烟测试（使用 Edge 时设置 BROWSER_CHANNEL=msedge）
 cd web
 npm run build
+npm run test:jit
+npm run bench:jit
 npm test
+STRATUM32_JIT=1 npm test
 npm run preview
 ```
+
+[JIT 验证脚本](web/scripts/jit.mjs) 直接加载上一步构建的绑定。差分测试会检查生成的 WASM 确实执行过，并与逐指令解释器比较寄存器、EIP、EFLAGS、步数和退出码。基准分别测寄存器循环、配对压栈出栈、一般内存读写，先预热 10 万条指令，再报告 7 轮各 100 万条指令的耗时中位数。结果只代表对应引擎和微基准，未计入编译开销、绘制或音频。
 
 静态部署产物位于 `web/dist/`，需通过 HTTP 提供并保证 `.wasm` 使用 `application/wasm` MIME 类型。
 
@@ -125,6 +131,7 @@ i686-w64-mingw32-clang -Os -mno-sse -nostdlib -fno-stack-protector fixtures/hell
 | PE32 | i386、页对齐节、HIGHLOW 重定位、名称与序号 IAT、导出表与前向转发、`.rsrc` 资源目录（`RT_BITMAP`、`RT_MENU`、`RT_STRING`、`RT_DIALOG` 含 `DLGTEMPLATEEX`、`RT_ACCELERATOR`）及进程附加 TLS 回调 |
 | CPU | 整数运算、位/移位、控制流、串指令、平坦模式段寄存器、x87 浮点、MMX1、`CPUID`/`RDTSC` 与常用 SSE/SSE2（默认 `BlockInterpreter` 基本块微指令后端） |
 | 进程与调度 | 协作式多线程（独立 256 KiB 栈/TEB/消息队列）、多进程派生（`CreateProcessA/W` + 共享 IPC）、`FS:[0]` SEH 异常链与 `#DE`/AV 硬件异常派发、确定性虚拟时钟与独立音频时钟 |
+| [ntdll](crates/stratum32-core/src/hle/ntdll.rs) | i386 用户态 `Nt*` / `Zw*` 入口，支持当前进程虚拟内存、进程与线程基本信息、系统基本信息、计时和关闭句柄，另含 `Rtl*` 堆、版本和线程错误码操作 |
 | [kernel32 / win2k](crates/stratum32-core/src/hle/win2k.rs) | 模块加载与释放、内存、同步文件 I/O、内存映射、INI 读写、通配搜索、延迟 VFS、事件/线程/互斥量/`WaitFor*`、`Interlocked*`、环境与错误码 |
 | [user32 / win2k_user / controls](crates/stratum32-core/src/hle/user32.rs) | 多顶层窗口与 Z 序、模态/非模态与 `WS_CHILD` 透明对话框（含 `DWL_DLGPROC`）、子控件子类化与更新矩形（`InvalidateRect`/`GetUpdateRect`/`ValidateRect`/`BeginPaint`/`UpdateWindow`）、`WM_ACTIVATEAPP`/`WM_ACTIVATE`/`WM_DRAWITEM`、菜单、定时器、剪贴板、常见标准与通用控件 |
 | [gdi32](crates/stratum32-core/src/hle/gdi32.rs) | 软件 DC（主窗口与次级表面）、画笔/画刷/调色板、文本（含宿主 Canvas 字体回退）、矩形/椭圆/线条、兼容位图、1–32 位 DIB、`BitBlt`/`StretchBlt`/`PatBlt` 常用光栅操作 |

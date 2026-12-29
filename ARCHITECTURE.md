@@ -6,8 +6,8 @@
 CLI ──────────┐
               ├─ Machine::load ── PE32 映射 → 重定位 → IAT → 页保护 → 进程环境
 Vite → WASM ──┘       │
-                      └─ Machine::run_slice → step
-                             ├─ 普通 EIP → CpuBackend::step → Interpreter
+                      └─ Machine::run_slice → 批量执行或单步
+                             ├─ 普通 EIP → CpuBackend::run_blocks / step
                              ├─ thunk     → bridge::dispatch → hle → 内存 / VFS / Output
                              └─ 返回哨兵 → 恢复回调上下文 / 下一条 TLS 回调 / 入口 / 退出
 ```
@@ -46,9 +46,25 @@ Config.memory_size、Config.image_base 可覆盖默认值。映像必须位于�
 
 ## 执行和调试
 
-[CpuBackend](crates/stratum32-core/src/cpu/mod.rs) 接收 Cpu 和 Memory。默认后端为 [BlockInterpreter](crates/stratum32-core/src/cpu/block.rs)：按基本块将 `iced-x86` 解码结果降维为紧凑微指令（支持常用整数、x87 热点指令、冷门指令回退槽与 `FallbackTerm`），通过 `Memory::code_gen` 代际计数替代每指令字节比对，并在块内直连跳转目标、使用局部 `LazyFlags` 延迟计算算术标志位、对前向无重叠 `rep movs*` / `rep stos*` 做整块快路径拷贝；内存 1/2/4 字节读写在单页内走内联快路径，移位改为 O(1) 位运算。单步、断点与 `--trace-from` 仍走精确单指令路径。同时保留 `CachedInterpreter` 与 `Interpreter` 便于对照验证。通过 `Machine::set_backend` 替换后端。未来的 JIT 或 WebAssembly 动态编译后端需要保留单步模式、访存检查和 thunk 边界。
+[CpuBackend](crates/stratum32-core/src/cpu/mod.rs) 接收 Cpu 和 Memory。默认后端为 [BlockInterpreter](crates/stratum32-core/src/cpu/block.rs)：按基本块将 `iced-x86` 解码结果降维为紧凑微指令（支持常用整数、x87 热点指令、冷门指令回退槽与 `FallbackTerm`），通过 `Memory::code_gen` 代际计数替代每指令字节比对，并在块内直连跳转目标、使用局部 `LazyFlags` 延迟计算算术标志位、对前向无重叠 `rep movs*` / `rep stos*` 做整块快路径拷贝；内存 1/2/4 字节读写在单页内走内联快路径，移位改为 O(1) 位运算。单步、断点与 `--trace-from` 仍走精确单指令路径。同时保留 `CachedInterpreter` 与 `Interpreter` 便于对照验证。通过 `Machine::set_backend` 替换后端。浏览器另外提供可选的 WASM 动态编译后端。
 
 `run_slice(budget)` 在预算耗尽、让出执行权、回调结束、退出或错误时返回，并在入口处轮询音频通知。默认每步推进虚拟时钟 1 微秒（启用 Direct3D 帧后按每 256 步推进 1 微秒以配合 `Present` 节奏）；音频流游标可通过 `advance_audio(ms)` 独立按墙钟推进，保证帧率低于 60 FPS 时 BGM 仍维持 1× 音高和速度。Sleep 额外计入请求的时长，消息泵空闲时由宿主通过 `advance_time` 计入经过的时间。`drain_output` 取走按产生顺序排队的 stdout、stderr 和 API Trace。WriteFile 的输出先于该调用的返回值日志。
+
+## x86 → WASM 热点基本块
+
+[WasmJit](crates/stratum32-core/src/cpu/block/jit.rs) 仅在 wasm32 构建。Web 用 `?jit=1` 启用，也可调用 `Emulator.set_cpu_backend("jit" | "block" | "interpreter")`。派生进程继承选择，各自持有缓存。`jit_stats()` 依次返回各进程合计的编译块数、动态代码执行的客体指令数、宿主编译或执行失败次数，切换后端后清零。
+
+- **编译** 复用 BlockInterpreter 解码的 Op 和指令地址表。可编译前缀在预算足够时累计命中 32 次后，由 [emit.rs](crates/stratum32-core/src/cpu/block/jit/emit.rs) 生成独立的 WASM 模块。支持 32 位寄存器 MOV、ADD、SUB、CMP、AND、OR、XOR、TEST、INC、DEC、NOT，另有 NOP、直接 JMP、JE、JNE 和受限栈操作。每轮缓存最多编译 512 个模块。
+- **预算与异常** 入口预算必须容纳完整前缀，回到同一 EIP 的跳转在每次回跳前重新检查剩余预算。冷块和剩余的短预算由 BlockInterpreter 执行安全前缀。遇到可能出错的下一条指令先返回已完成步数，由 Machine 结算时钟和调度，再从故障 EIP 调用 Interpreter 单步。单步和 REP 保留原粒度，thunk 由 Machine 处理。
+- **访存** [宿主](crates/stratum32-core/src/cpu/block/jit/engine.js) 只把独立的一页暂存区传给生成的模块。最多 16 层配对 PUSH/POP 可以暂存，前提是块内没有额外 ESP 写入，每次进入时栈范围同页、可读写且不可执行。执行成功后一次性写回栈和寄存器。一般访存、跨页或不满足条件的栈访问交给解释器，继续检查页权限、FS、KUSER 和可执行页写入。
+- **失效与回退** 内存实例、`Memory::code_gen`、thunk 上界变化或解码缓存重置时，清除编译结果及计数表。宿主拒绝动态编译时停用本实例的编译路径。运行时陷阱丢弃暂存结果、移除相应模块并重放安全前缀。
+
+## NT 用户态 ABI
+
+[ntdll.dll](crates/stratum32-core/src/hle/ntdll.rs) 通过现有 IAT 和 GetProcAddress 绑定，i386 stdcall 以 32 位槽传参。Nt 与 Zw 共用 10 个服务，返回 NTSTATUS，失败时保留调用线程的 LastError。另有 7 个 Rtl 入口。这里只实现用户态导入，不解析系统调用号或执行宿主内核调用。
+
+- `NtAllocateVirtualMemory`、`NtProtectVirtualMemory`、`NtFreeVirtualMemory` 和 `NtQueryVirtualMemory` 使用当前进程伪句柄，分配支持 ZeroBits 为 0。与 kernel32 共用虚拟分配记录和页权限，分别表示保留、已提交及 PAGE_NOACCESS。基本信息查询可区分映像、映射视图和私有区域。
+- 进程查询支持基本信息和调试端口，线程与系统查询支持基本信息。时钟与性能计数器来自虚拟时间。句柄和堆与 Win32 API 互通。实际栈调用测试见 [ntdll.rs](crates/stratum32-core/src/bridge/tests/ntdll.rs)。
 
 ## 新增 Win32 DLL 或 API
 
@@ -69,6 +85,12 @@ Config.memory_size、Config.image_base 可覆盖默认值。映像必须位于�
 | Yield::Poll | 空 PeekMessage 或 `IDirect3DDevice8::Present` 后交还宿主，下一帧继续执行 |
 | Yield::Sleep(ms) | Sleep 已完成平栈，CLI 等待或浏览器到达唤醒时间后继续 |
 | Yield::Wait | 线程阻塞在 `WaitForSingleObject` / `MsgWaitForMultipleObjects`，由事件置位、线程退出、消息投递或超时唤醒 |
+
+## 显示模式与像素尺寸
+
+[Display](crates/stratum32-core/src/display.rs) 保存单个虚拟显示器的当前模式与进程内保存的模式。USER 的 [DEVMODEA/W](crates/stratum32-core/src/hle/win2k_user/display.rs) 枚举和切换、系统指标、GDI 设备能力、DirectDraw 和 D3D8 共享该状态。标准模式为 60 Hz。切换会通知顶层窗口 `WM_DISPLAYCHANGE`，测试模式不改变当前显示。
+
+固定分辨率下，Classic 按桌面像素宽高分配 RGBA 表面，窗口保留客户坐标。Auto 保留紧凑合成。DirectDraw 重建主表面和后备表面的客体分配及行距，切换时必须先解锁并释放 DC，且需要有足够的堆空间。D3D8 全屏设备更新后备缓冲、视口和 WebGL 输出，旧表面有外部引用时保留原分配。程序显式指定的全屏模式优先，窗口化交换链按程序请求的尺寸运行。
 
 ## Classic 软件绘制
 
@@ -91,4 +113,4 @@ Config.memory_size、Config.image_base 可覆盖默认值。映像必须位于�
 
 ## 后续扩展
 
-D3D9、可编程着色器、真正硬件 MIDI 合成、OpenGL/DirectShow/Winsock 与更高吞吐的 CPU 后端（如热点基本块动态编译为 WASM）。
+D3D9、可编程着色器、真正硬件 MIDI 合成、OpenGL/DirectShow/Winsock 与WASM 热点块的一般访存与更多跳转条件。
