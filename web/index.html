@@ -14,6 +14,9 @@
         <span class="subtitle">Win32 Emulator</span>
         <span class="spacer"></span>
         <span id="engine" class="indicator">Loading WASM</span>
+        <label class="toggle" title="Experimental x86 to WebAssembly JIT. Switch off to use the block interpreter.">
+          JIT<input type="checkbox" id="jit" role="switch" />
+        </label>
         <button class="plain" id="guide"><i data-lucide="book-open"></i>Quick guide</button>
       </div>
     </header>
@@ -156,6 +159,10 @@
         <p>
           点击文件名可切换 GUI 和控制台示例。将一个 PE32 程序和资源拖入页面，或用 Open files
           选择，然后点击 Run。文件只在本地处理。Reset 会重新载入原始文件，丢弃运行时改动。
+        </p>
+        <p>
+          顶栏的 JIT 开关可在运行中切换 CPU 后端，保留程序进度。开启后会尝试将热点循环编译为
+          WebAssembly，关闭后使用基本块解释器。部分程序开启后可能更慢。
         </p>
         <p>
           API Trace 记录之后的调用。点击 HEX 可切换数值进制。Step 每次执行一条指令、一次 REP

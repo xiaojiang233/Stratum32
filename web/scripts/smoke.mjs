@@ -28,12 +28,18 @@ try {
   const jit = process.env.STRATUM32_JIT === '1';
   await page.goto(server.resolvedUrls.local[0] + '?demo=hello' + (jit ? '&jit=1' : ''));
   await status('Ready');
+  const toggle = page.getByRole('switch', { name: 'JIT', exact: true });
+  assert.equal(await toggle.isChecked(), jit);
   await page.evaluate(() => document.fonts.ready);
   await capture('ready');
   assert.equal(await text('#reg-EIP'), '0x00401000');
   await page.click('#step');
   await status('Paused');
   assert.equal(await text('#reg-EIP'), '0x00401001');
+  await toggle.click();
+  assert.equal(await text('#reg-EIP'), '0x00401001');
+  assert.equal(await text('#steps'), '1 step');
+  await toggle.click();
   await page.click('#run');
   await status('Exited (0)');
   assert.equal(await text('#log .stdout span'), 'Hello from Stratum32!');
@@ -83,15 +89,42 @@ try {
     await status('Ready');
     await page.click('#run');
   }
+  // Observe real, synchronous compilation of hot loops after the main WASM
+  // module has loaded. Keep the browser's original constructor and result.
+  await page.evaluate(() => {
+    window.jitCompiles = 0;
+    WebAssembly.Module = new Proxy(WebAssembly.Module, {
+      construct(target, args) {
+        const module = Reflect.construct(target, args);
+        if (target.imports(module).some(i => i.name === 'scratch')) window.jitCompiles++;
+        return module;
+      },
+    });
+  });
+  await toggle.uncheck();
   await load('loop.exe', [0xeb, 0xfe]);
   await page.waitForFunction(() => document.querySelector('#steps').textContent !== '0 steps');
+  assert.equal(await page.evaluate(() => window.jitCompiles), 0);
+  await toggle.check();
+  await page.waitForFunction(() => window.jitCompiles > 0);
+  await status('Running');
   await page.click('#pause');
   await status('Paused');
   const count = await text('#steps');
+  await toggle.uncheck();
   await page.evaluate(
     () => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))),
   );
   assert.equal(await text('#steps'), count);
+  await toggle.check();
+  await page.click('#reset');
+  await status('Ready');
+  assert.ok(await toggle.isChecked());
+  const compiled = await page.evaluate(() => window.jitCompiles);
+  await page.click('#run');
+  await page.waitForFunction(n => window.jitCompiles > n, compiled);
+  await page.click('#pause');
+  await toggle.setChecked(jit);
   await load('unsupported.exe', [0x0f, 0x0b]);
   await status('Fault');
   assert.match(await text('#log'), /EIP=0x00401000 \[0F, 0B\]/);
@@ -104,15 +137,31 @@ try {
   await page.click('#current');
   await page.click('#sample');
   await status('Ready');
-  await page.setViewportSize({ width: 390, height: 844 });
+  for (const width of [768, 320, 390]) {
+    await page.setViewportSize({ width, height: 844 });
+    assert.ok(await toggle.isVisible());
+    assert.ok(await page.evaluate(() => document.body.scrollWidth <= innerWidth));
+  }
   await page.click('#run');
   await status('Exited (0)');
   assert.ok(await page.evaluate(() => document.body.scrollWidth <= innerWidth));
   await capture('mobile');
 
+  await toggle.check();
+  await page.goto(server.resolvedUrls.local[0] + '?demo=hello');
+  await status('Ready');
+  assert.ok(await toggle.isChecked());
+  await page.goto(server.resolvedUrls.local[0] + '?demo=hello&jit=0');
+  await status('Ready');
+  assert.equal(await toggle.isChecked(), false);
+  await toggle.check();
+  assert.equal(new URL(page.url()).searchParams.get('jit'), '1');
+  await toggle.uncheck();
+  assert.equal(new URL(page.url()).searchParams.get('jit'), '0');
   await page.setViewportSize({ width: 1440, height: 900 });
   await page.goto(server.resolvedUrls.local[0] + (jit ? '?jit=1' : ''));
   await status('Waiting for input');
+  assert.equal(await toggle.isChecked(), jit);
   await page.evaluate(() => document.fonts.ready);
   assert.equal(await text('#display-title'), 'Controls Showcase');
   const canvas = page.locator('canvas');
@@ -307,7 +356,7 @@ try {
   assert.deepEqual(errors, []);
   console.log('Chrome · hello.exe · 25 steps · ExitProcess(0) · EIP=00401038');
   console.log(
-    'Step, reset, drag/drop, VFS, Sleep, trace switch, pause, invalid PE, UD2 and mobile layout passed.',
+    'Step, reset, drag/drop, VFS, Sleep, live JIT switch, preferences, trace switch, pause, invalid PE, UD2 and mobile layout passed.',
   );
 } finally {
   await browser?.close();

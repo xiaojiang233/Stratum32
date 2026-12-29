@@ -72,6 +72,18 @@ standby();
 const el = (id: string) => document.getElementById(id)!;
 const button = (id: string) => el(id) as HTMLButtonElement;
 const trace = el('trace') as HTMLInputElement;
+const jit = el('jit') as HTMLInputElement;
+const jitKey = 'stratum32:jit';
+const query = new URLSearchParams(location.search);
+function initialJit(): boolean {
+  if (query.has('jit')) return query.get('jit') === '1';
+  try {
+    return localStorage.getItem(jitKey) === '1';
+  } catch {
+    return false;
+  }
+}
+jit.checked = initialJit();
 const picker = el('picker') as HTMLInputElement;
 const folderPicker = el('folder-picker') as HTMLInputElement;
 const mixer = new Mixer();
@@ -478,7 +490,7 @@ function load(file: Resource, mounts: Map<string, Resource>, folder?: MountedFol
       mountFolder(next, folder);
       trace.checked = false;
     }
-    if (new URLSearchParams(location.search).get('jit') === '1') next.set_cpu_backend('jit');
+    if (jit.checked) next.set_cpu_backend('jit');
     next.set_trace(trace.checked);
     applyResolution(next);
     for (const resource of mounts.values()) next.mount(resource.name, resource.bytes);
@@ -587,6 +599,26 @@ button('reset').onclick = () =>
   changeFiles(async () => load(program!, resources, mountedFolder, programKey));
 button('clear').onclick = () => log.replaceChildren();
 trace.onchange = () => vm?.set_trace(trace.checked);
+jit.onchange = () => {
+  try {
+    vm?.set_cpu_backend(jit.checked ? 'jit' : 'block');
+  } catch (error) {
+    jit.checked = !jit.checked;
+    message('stderr', 'CPU backend switch failed · ' + String(error));
+    return;
+  }
+  const value = jit.checked ? '1' : '0';
+  try {
+    localStorage.setItem(jitKey, value);
+  } catch {
+    // Keep the current selection even if the browser disallows storage.
+  }
+  if (query.has('jit')) {
+    const url = new URL(location.href);
+    url.searchParams.set('jit', value);
+    history.replaceState(history.state, '', url);
+  }
+};
 resSelect.onchange = () => {
   try {
     resSelect.value = setResolution(resSelect.value, vm);
@@ -711,7 +743,7 @@ init()
     busy = false;
     el('engine').classList.add('good');
     el('engine').textContent = 'WASM ready';
-    const demo = new URLSearchParams(location.search).get('demo');
+    const demo = query.get('demo');
     const name = demo === 'hello' ? 'hello.exe' : 'controls.exe';
     await sample(name);
     if (name !== 'hello.exe' && program?.name === name) button('run').click();

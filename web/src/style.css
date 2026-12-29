@@ -184,6 +184,9 @@ button:active:enabled {
   gap: 9px;
   min-width: 0;
 }
+.controls {
+  flex-shrink: 0;
+}
 #run {
   color: #101735;
   background: #9baafe;
@@ -385,6 +388,10 @@ canvas {
   gap: 10px;
   cursor: pointer;
   margin-right: 3px;
+}
+.top .toggle {
+  min-height: 40px;
+  flex: none;
 }
 .toggle input {
   appearance: none;
@@ -899,7 +906,7 @@ ul {
   }
   .top .wrap {
     height: 60px;
-    gap: 10px;
+    gap: 8px;
   }
   .wrap {
     width: 92%;
@@ -977,9 +984,21 @@ ul {
     font-size: 11px;
   }
 }
-@media (max-width: 380px) {
+@media (min-width: 761px) and (max-width: 850px), (max-width: 380px) {
   .controls svg {
     display: none;
+  }
+}
+@media (max-width: 380px) {
+  .top .wrap {
+    gap: 6px;
+  }
+  #engine {
+    font-size: 11px;
+    gap: 5px;
+  }
+  #engine:before {
+    flex: none;
   }
   #general {
     grid-template-columns: 1fr;

@@ -52,7 +52,7 @@ Config.memory_size、Config.image_base 可覆盖默认值。映像必须位于�
 
 ## x86 → WASM 热点基本块
 
-[WasmJit](crates/stratum32-core/src/cpu/block/jit.rs) 仅在 wasm32 构建。Web 用 `?jit=1` 启用，也可调用 `Emulator.set_cpu_backend("jit" | "block" | "interpreter")`。派生进程继承选择，各自持有缓存。`jit_stats()` 依次返回编译模块数、动态代码完成的客体指令数、宿主编译或执行失败次数、编译执行的普通访存指令数（不含 PUSH/POP）和模块内不同基本块之间的直连跳转次数。这些计数跨进程汇总，切换后端后清零。
+[WasmJit](crates/stratum32-core/src/cpu/block/jit.rs) 仅在 wasm32 构建。Web 顶栏的 JIT 开关通过 `Emulator.set_cpu_backend("jit" | "block")` 切换所有现有进程的后端，保留 CPU 状态和客体内存。派生进程继承选择，各自持有缓存。Web 启动时优先读取 `?jit=1` 或 `?jit=0`，其次读取本地偏好，默认使用基本块解释器。差分测试也可通过 `set_cpu_backend("interpreter")` 选择单指令解释器。`jit_stats()` 依次返回编译模块数、动态代码完成的客体指令数、宿主编译或执行失败次数、编译执行的普通访存指令数（不含 PUSH/POP）和模块内不同基本块之间的直连跳转次数。这些计数跨进程汇总，切换后端后清零。
 
 ### 编译与直连
 
