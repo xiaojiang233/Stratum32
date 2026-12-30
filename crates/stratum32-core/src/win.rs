@@ -89,7 +89,7 @@ pub(crate) struct Process {
     pub sockets: crate::hle::wsock::native::Sockets,
     pub pending_spawn: Option<(String, String, u32, bool)>,
     pub com_stack: Vec<ComActivation>,
-    pub class_objects: std::collections::BTreeMap<u32, (String, u32)>,
+    pub class_objects: std::collections::BTreeMap<u32, ClassObject>,
     pub enum_child_queue: Vec<u32>,
     pub enum_child_param: u32,
 }
@@ -135,8 +135,15 @@ impl Default for Process {
         }
     }
 }
+pub(crate) struct ClassObject {
+    pub clsid: String,
+    pub unknown: u32,
+    pub context: u32,
+    pub flags: u32,
+    pub consumed: bool,
+}
 pub(crate) struct ComActivation {
-    pub stage: u8, // 0=DllMain, 1=DllGetClassObject, 2=CreateInstance, 3=Release
+    pub stage: u8, // 0=DllMain, 1=DllGetClassObject/QueryInterface, 2=CreateInstance, 3=Release
     pub scratch: u32,
     pub rclsid: u32,
     pub unk_outer: u32,

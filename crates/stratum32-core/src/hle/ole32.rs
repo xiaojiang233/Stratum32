@@ -1,7 +1,7 @@
 //! Minimal Windows 2000 ole32.dll services including registry-backed in-process COM activation.
 use crate::{
     bridge::{Abi, Action, Call, InvokeOutcome},
-    win::ComActivation,
+    win::{ClassObject, ComActivation},
     Machine, Output, Result,
 };
 
@@ -12,7 +12,7 @@ const IID_ICLASSFACTORY: [u8; 16] = [
 
 pub(crate) fn argc(n: &str) -> Option<u32> {
     Some(match n {
-        "OleUninitialize" | "CoUninitialize" => 0,
+        "OleUninitialize" | "CoUninitialize" | "CoResumeClassObjects" => 0,
         "OleInitialize"
         | "CoInitialize"
         | "CoTaskMemFree"
@@ -69,6 +69,18 @@ fn parse_guid(s: &str) -> Option<[u8; 16]> {
     Some(out)
 }
 
+fn method(m: &Machine, object: u32, slot: u32) -> Result<u32> {
+    let vtable = m.memory.read_u32(object)?;
+    m.memory
+        .read_u32(vtable.checked_add(slot * 4).ok_or("invalid COM vtable")?)
+}
+
+const REGCLS_MULTIPLEUSE: u32 = 1;
+const REGCLS_MULTI_SEPARATE: u32 = 2;
+const REGCLS_SUSPENDED: u32 = 4;
+const CLSCTX_INPROC_SERVER: u32 = 1;
+const CLSCTX_LOCAL_SERVER: u32 = 4;
+
 fn com_step(m: &mut Machine, _call: &Call, result: u32) -> Result<InvokeOutcome> {
     let Some(mut act) = m.win.com_stack.pop() else {
         return Ok(InvokeOutcome::Done(result));
@@ -112,8 +124,7 @@ fn com_step(m: &mut Machine, _call: &Call, result: u32) -> Result<InvokeOutcome>
             if cf == 0 {
                 return finish_err(m, act.scratch, 0x8004_0111);
             }
-            let vtbl = m.memory.read_u32(cf)?;
-            let create_fn = m.memory.read_u32(vtbl + 12)?;
+            let create_fn = method(m, cf, 3)?;
             act.cf = cf;
             act.stage = 2;
             let (unk, riid, ppv) = (act.unk_outer, act.riid, act.ppv);
@@ -126,8 +137,10 @@ fn com_step(m: &mut Machine, _call: &Call, result: u32) -> Result<InvokeOutcome>
         }
         2 => {
             act.hr = result;
-            let vtbl = m.memory.read_u32(act.cf)?;
-            let release_fn = m.memory.read_u32(vtbl + 8)?;
+            if (result as i32) < 0 {
+                m.memory.write_u32(act.ppv, 0)?;
+            }
+            let release_fn = method(m, act.cf, 2)?;
             let cf = act.cf;
             act.stage = 3;
             m.win.com_stack.push(act);
@@ -177,19 +190,54 @@ pub(crate) fn invoke(m: &mut Machine, n: &str, a: &[u32]) -> Result<Action> {
             if a[0] == 0 || a[1] == 0 || a[4] == 0 {
                 return Ok(Action::Return(0x8007_0057));
             }
-            let clsid = format_guid(m, a[0])?;
-            m.win.sync_seq += 1;
-            let tok = m.win.sync_seq;
-            m.win.class_objects.insert(tok, (clsid, a[1]));
-            m.memory.write_u32(a[4], tok)?;
+            m.memory.write_u32(a[4], 0)?;
+            m.memory.bytes(a[0], 16)?;
+            // Registration owns an IUnknown reference independently of each
+            // activation. Only make the class visible once AddRef returns.
+            return Ok(Action::Invoke {
+                addr: method(m, a[1], 1)?,
+                args: vec![a[1]],
+                abi: Abi::Stdcall,
+                finish: |m, call, _| {
+                    let a = &call.args;
+                    let clsid = format_guid(m, a[0])?;
+                    let mut context = a[2];
+                    if context & CLSCTX_LOCAL_SERVER != 0 && a[3] & REGCLS_MULTIPLEUSE != 0 {
+                        context |= CLSCTX_INPROC_SERVER;
+                    }
+                    m.win.sync_seq += 1;
+                    let tok = m.win.sync_seq;
+                    m.win.class_objects.insert(
+                        tok,
+                        ClassObject {
+                            clsid,
+                            unknown: a[1],
+                            context,
+                            flags: a[3],
+                            consumed: false,
+                        },
+                    );
+                    m.memory.write_u32(a[4], tok)?;
+                    Ok(InvokeOutcome::Done(0))
+                },
+            });
+        }
+        "CoResumeClassObjects" => {
+            for registration in m.win.class_objects.values_mut() {
+                registration.flags &= !REGCLS_SUSPENDED;
+            }
             0
         }
         "CoRevokeClassObject" => {
-            if m.win.class_objects.remove(&a[0]).is_some() {
-                0
-            } else {
-                0x8007_0057
-            }
+            let Some(object) = m.win.class_objects.remove(&a[0]) else {
+                return Ok(Action::Return(0x8007_0057));
+            };
+            return Ok(Action::Invoke {
+                addr: method(m, object.unknown, 2)?,
+                args: vec![object.unknown],
+                abi: Abi::Stdcall,
+                finish: |_, _, _| Ok(InvokeOutcome::Done(0)),
+            });
         }
         "CoDisconnectObject" => 0,
         "StgCreateDocfile" | "OleSaveToStream" | "OleLoadFromStream" => {
@@ -238,6 +286,44 @@ pub(crate) fn invoke(m: &mut Machine, n: &str, a: &[u32]) -> Result<Action> {
                 return Ok(Action::Return(0x8007_0057));
             }
             let clsid = format_guid(m, a[0])?;
+            // Local EXEs can register their own class objects with no DLL
+            // or InprocServer32 entry. Ask the guest for IClassFactory, then
+            // reuse the normal CreateInstance / Release continuation.
+            if let Some(reg) = m.win.class_objects.values_mut().rev().find(|entry| {
+                entry.clsid == clsid
+                    && entry.context & a[2] != 0
+                    && !entry.consumed
+                    && entry.flags & REGCLS_SUSPENDED == 0
+            }) {
+                let unknown = reg.unknown;
+                let scratch = m.heap.alloc(&mut m.memory, 20, true)?;
+                if scratch == 0 {
+                    return Ok(Action::Return(0x8007_000e));
+                }
+                m.memory.write(scratch + 4, &IID_ICLASSFACTORY)?;
+                // Hide single-use objects before re-entry. The registration
+                // reference stays valid until CoRevokeClassObject.
+                reg.consumed = reg.flags & (REGCLS_MULTIPLEUSE | REGCLS_MULTI_SEPARATE) == 0;
+                let addr = method(m, unknown, 0)?;
+                m.win.com_stack.push(ComActivation {
+                    stage: 1,
+                    scratch,
+                    rclsid: a[0],
+                    unk_outer: a[1],
+                    riid: a[3],
+                    ppv: a[4],
+                    cf: 0,
+                    hr: 0,
+                    dll_get_cf: 0,
+                    pending_dll: vec![],
+                });
+                return Ok(Action::Invoke {
+                    addr,
+                    args: vec![unknown, scratch + 4, scratch],
+                    abi: Abi::Stdcall,
+                    finish: com_step,
+                });
+            }
             let reg_path = format!(
                 "80000000\\clsid\\{}\\inprocserver32",
                 clsid.to_ascii_lowercase()

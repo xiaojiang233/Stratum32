@@ -830,3 +830,78 @@ fn deferred_static_import_waits_then_initializes_and_returns_to_original_caller(
         (0x1234, sp, 0x55aa_1234)
     );
 }
+
+#[test]
+fn registered_com_factory_uses_guest_iunknown_and_balances_references() {
+    let mut m = machine();
+    let page = call(&mut m, "VirtualAlloc", &[0, 4096, 0x3000, 0x40]);
+    let (obj, vt, clsid, iid, cookie, out) =
+        (page, page + 32, page + 64, page + 80, page + 96, page + 100);
+    m.memory.write_u32(obj, vt).unwrap();
+    m.memory.write_u32(obj + 4, 1).unwrap();
+    m.memory.write_u32(clsid, 0x12345678).unwrap();
+    m.memory.write_u32(iid, 0x87654321).unwrap();
+    // Implement the four stdcall methods in guest memory. QueryInterface
+    // records the IID's first DWORD and returns a new reference to this.
+    let methods: &[&[u8]] = &[
+        &[
+            0x8b, 0x44, 0x24, 4, 0x8b, 0x4c, 0x24, 8, 0x8b, 0x09, 0x89, 0x48, 8, 0xff, 0x40, 4,
+            0x8b, 0x54, 0x24, 12, 0x89, 0x02, 0x31, 0xc0, 0xc2, 12, 0,
+        ],
+        &[
+            0x8b, 0x44, 0x24, 4, 0xff, 0x40, 4, 0x8b, 0x40, 4, 0xc2, 4, 0,
+        ],
+        &[
+            0x8b, 0x44, 0x24, 4, 0xff, 0x48, 4, 0x8b, 0x40, 4, 0xc2, 4, 0,
+        ],
+        // Save pUnkOuter, write riid to *ppv and return the configured HRESULT.
+        &[
+            0x8b, 0x44, 0x24, 4, 0x8b, 0x4c, 0x24, 8, 0x89, 0x48, 12, 0x8b, 0x4c, 0x24, 12, 0x8b,
+            0x54, 0x24, 16, 0x89, 0x0a, 0x8b, 0x40, 16, 0xc2, 16, 0,
+        ],
+    ];
+    for (slot, code) in methods.iter().enumerate() {
+        let addr = page + 256 + 64 * slot as u32;
+        m.memory.write_u32(vt + slot as u32 * 4, addr).unwrap();
+        m.memory.write(addr, code).unwrap();
+    }
+    let ole = |m: &mut Machine, n: &str, a: &[u32]| call_dll(m, "ole32.dll", n, a);
+    let activate = |m: &mut Machine, ctx| ole(m, "CoCreateInstance", &[clsid, obj, ctx, iid, out]);
+    assert_eq!(
+        ole(&mut m, "CoRegisterClassObject", &[clsid, obj, 1, 1, cookie]),
+        0
+    );
+    let token = m.memory.read_u32(cookie).unwrap();
+    assert_ne!(token, 0);
+    assert_eq!(m.memory.read_u32(obj + 4).unwrap(), 2);
+    assert_eq!(activate(&mut m, 4), 0x80040154);
+    for hr in [0, 0x80004002, 0] {
+        m.memory.write_u32(obj + 16, hr).unwrap();
+        assert_eq!(activate(&mut m, 7), hr);
+        assert_eq!(m.memory.read_u32(obj + 8).unwrap(), 1); // IID_IClassFactory
+        assert_eq!(m.memory.read_u32(obj + 12).unwrap(), obj);
+        assert_eq!(
+            m.memory.read_u32(out).unwrap(),
+            if hr == 0 { iid } else { 0 }
+        );
+        assert_eq!(m.memory.read_u32(obj + 4).unwrap(), 2);
+        assert!(m.win.com_stack.is_empty());
+    }
+    assert_eq!(ole(&mut m, "CoRevokeClassObject", &[token]), 0);
+    assert_eq!(ole(&mut m, "CoRevokeClassObject", &[token]), 0x80070057);
+    assert_eq!(m.memory.read_u32(obj + 4).unwrap(), 1);
+    assert_eq!(activate(&mut m, 7), 0x80040154);
+    assert_eq!(m.memory.read_u32(out).unwrap(), 0);
+    // Suspended single-use registration becomes visible exactly once.
+    assert_eq!(
+        ole(&mut m, "CoRegisterClassObject", &[clsid, obj, 1, 4, cookie]),
+        0
+    );
+    let token = m.memory.read_u32(cookie).unwrap();
+    assert_eq!(activate(&mut m, 7), 0x80040154);
+    assert_eq!(ole(&mut m, "CoResumeClassObjects", &[]), 0);
+    assert_eq!(activate(&mut m, 7), 0);
+    assert_eq!(activate(&mut m, 7), 0x80040154);
+    assert_eq!(ole(&mut m, "CoRevokeClassObject", &[token]), 0);
+    assert_eq!(m.memory.read_u32(obj + 4).unwrap(), 1);
+}
