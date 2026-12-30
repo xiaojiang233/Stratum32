@@ -22,17 +22,88 @@ type Wsa<T> = std::result::Result<T, u32>;
 pub(crate) struct Sockets {
     tcp: BTreeSet<SocketAddrV4>,
     udp: BTreeSet<SocketAddrV4>,
-    handles: BTreeMap<u32, Socket>,
+    handles: BTreeMap<u32, Handle>,
     seq: u32,
     full: bool,
-    nonblocking: BTreeSet<u32>,
     // gethostbyname returns thread-local guest pointers, valid until the next lookup.
     hostents: BTreeMap<u32, u32>,
+}
+
+// A guest can configure its socket before bind or connect creates a host
+// endpoint. Keep these settings on the handle across endpoint replacement.
+struct Handle {
+    socket: Socket,
+    nonblocking: bool,
+    broadcast: bool,
+    nodelay: bool,
 }
 
 enum Socket {
     Stream(Option<TcpStream>),
     Datagram(Option<UdpSocket>),
+}
+
+impl Handle {
+    fn option(&mut self, mem: &mut Memory, a: &[u32], set: bool, full: bool) -> Wsa<u32> {
+        const SOL_SOCKET: u32 = 0xffff;
+        const SO_TYPE: u32 = 0x1008;
+        const SO_ERROR: u32 = 0x1007;
+        const SO_BROADCAST: u32 = 0x20;
+        const TCP_NODELAY: u32 = 1;
+        const NO_OPTION: u32 = 10042;
+        let (level, opt, ptr, len) = (a[1], a[2], a[3], a[4]);
+        if ptr == 0 || len == 0 {
+            return Err(FAULT);
+        }
+        if set {
+            if (len as i32) < 4 {
+                return Err(FAULT);
+            }
+            let on = mem.read_u32(ptr).map_err(|_| FAULT)? != 0;
+            match (&self.socket, level, opt) {
+                (Socket::Datagram(sock), SOL_SOCKET, SO_BROADCAST) => {
+                    if on && !full {
+                        return Err(DENIED);
+                    }
+                    if let Some(s) = sock {
+                        s.set_broadcast(on).map_err(wsa)?
+                    }
+                    self.broadcast = on;
+                }
+                (Socket::Stream(sock), 6, TCP_NODELAY) => {
+                    if let Some(s) = sock {
+                        s.set_nodelay(on).map_err(wsa)?
+                    }
+                    self.nodelay = on;
+                }
+                _ => return Err(NO_OPTION),
+            }
+            return Ok(0);
+        }
+        // Validate both out parameters before take_error clears host state.
+        if (mem.read_u32(len).map_err(|_| FAULT)? as i32) < 4 {
+            return Err(FAULT);
+        }
+        mem.bytes_mut(len, 4).map_err(|_| FAULT)?;
+        mem.bytes_mut(ptr, 4).map_err(|_| FAULT)?;
+        let value = match (&self.socket, level, opt) {
+            (Socket::Stream(_), SOL_SOCKET, SO_TYPE) => 1,
+            (Socket::Datagram(_), SOL_SOCKET, SO_TYPE) => 2,
+            (Socket::Datagram(_), SOL_SOCKET, SO_BROADCAST) => self.broadcast as u32,
+            (Socket::Stream(_), 6, TCP_NODELAY) => self.nodelay as u32,
+            (socket, SOL_SOCKET, SO_ERROR) => match socket {
+                Socket::Datagram(Some(s)) => s.take_error(),
+                Socket::Stream(Some(s)) => s.take_error(),
+                _ => Ok(None),
+            }
+            .map_err(wsa)?
+            .map_or(0, wsa),
+            _ => return Err(NO_OPTION),
+        };
+        mem.write_u32(ptr, value).map_err(|_| FAULT)?;
+        mem.write_u32(len, 4).map_err(|_| FAULT)?;
+        Ok(0)
+    }
 }
 
 impl Machine {
@@ -113,9 +184,12 @@ fn put_address(mem: &mut Memory, p: u32, lp: u32, peer: SocketAddr) -> Wsa<()> {
     mem.write_u32(lp, 16).map_err(|_| FAULT)
 }
 
-fn datagram(local: SocketAddrV4, nonblocking: bool) -> Wsa<UdpSocket> {
+fn datagram(local: SocketAddrV4, nonblocking: bool, broadcast: bool) -> Wsa<UdpSocket> {
     let s = UdpSocket::bind(local).map_err(wsa)?;
     s.set_nonblocking(nonblocking).map_err(wsa)?;
+    if broadcast {
+        s.set_broadcast(true).map_err(wsa)?;
+    }
     s.set_read_timeout(Some(TIMEOUT)).map_err(wsa)?;
     s.set_write_timeout(Some(TIMEOUT)).map_err(wsa)?;
     Ok(s)
@@ -127,7 +201,6 @@ impl Sockets {
     }
     pub fn clear(&mut self) {
         self.handles.clear();
-        self.nonblocking.clear();
     }
 
     fn open(&mut self, a: &[u32]) -> Wsa<u32> {
@@ -150,7 +223,12 @@ impl Sockets {
             self.seq = self.seq.wrapping_add(1) & 0xff_ffff;
             let h = 0x5300_0000 | self.seq;
             if let std::collections::btree_map::Entry::Vacant(v) = self.handles.entry(h) {
-                v.insert(s);
+                v.insert(Handle {
+                    socket: s,
+                    nonblocking: false,
+                    broadcast: false,
+                    nodelay: false,
+                });
                 return Ok(h);
             }
         }
@@ -162,14 +240,17 @@ impl Sockets {
         }
         if n == "closesocket" {
             self.handles.remove(&a[0]).ok_or(NO_SOCKET)?;
-            self.nonblocking.remove(&a[0]);
             return Ok(0);
         }
         if n == "select" {
             return Err(UNSUPPORTED);
         }
-        let s = self.handles.get_mut(&a[0]).ok_or(NO_SOCKET)?;
-        let nonblocking = self.nonblocking.contains(&a[0]);
+        let handle = self.handles.get_mut(&a[0]).ok_or(NO_SOCKET)?;
+        if n == "setsockopt" || n == "getsockopt" {
+            return handle.option(mem, a, n == "setsockopt", self.full);
+        }
+        let s = &mut handle.socket;
+        let nonblocking = handle.nonblocking;
         let ephemeral = SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0);
         let io_error = |err: Error| {
             if nonblocking && err.kind() == Kind::WouldBlock {
@@ -191,11 +272,7 @@ impl Sockets {
                     Socket::Stream(None) if on => return Err(UNSUPPORTED),
                     _ => {}
                 }
-                if on {
-                    self.nonblocking.insert(a[0]);
-                } else {
-                    self.nonblocking.remove(&a[0]);
-                }
+                handle.nonblocking = on;
             }
             "bind" if self.full => {
                 let Socket::Datagram(slot) = s else {
@@ -204,7 +281,11 @@ impl Sockets {
                 if slot.is_some() {
                     return Err(INVALID);
                 }
-                *slot = Some(datagram(address(mem, a[1], a[2])?, nonblocking)?);
+                *slot = Some(datagram(
+                    address(mem, a[1], a[2])?,
+                    nonblocking,
+                    handle.broadcast,
+                )?);
             }
             "connect" => {
                 let peer = address(mem, a[1], a[2])?;
@@ -220,6 +301,9 @@ impl Sockets {
                             TcpStream::connect_timeout(&peer.into(), TIMEOUT).map_err(wsa)?;
                         socket.set_read_timeout(Some(TIMEOUT)).map_err(wsa)?;
                         socket.set_write_timeout(Some(TIMEOUT)).map_err(wsa)?;
+                        if handle.nodelay {
+                            socket.set_nodelay(true).map_err(wsa)?;
+                        }
                         *slot = Some(socket);
                     }
                     Socket::Datagram(slot) => {
@@ -228,12 +312,12 @@ impl Sockets {
                         }
                         if self.full {
                             if slot.is_none() {
-                                *slot = Some(datagram(ephemeral, nonblocking)?);
+                                *slot = Some(datagram(ephemeral, nonblocking, handle.broadcast)?);
                             }
                             slot.as_ref().unwrap().connect(peer).map_err(wsa)?;
                         } else {
                             // An OS-connected socket only receives from the authorized peer.
-                            let sock = datagram(ephemeral, nonblocking)?;
+                            let sock = datagram(ephemeral, nonblocking, handle.broadcast)?;
                             sock.connect(peer).map_err(wsa)?;
                             *slot = Some(sock);
                         }
@@ -282,7 +366,8 @@ impl Sockets {
                 {
                     return Err(TOO_LARGE);
                 }
-                if a[3] != 0 {
+                let peek = a[3] == 2 && n.starts_with("recv"); // MSG_PEEK
+                if a[3] != 0 && !peek {
                     return Err(UNSUPPORTED);
                 }
                 if a[1] == 0 && len != 0 {
@@ -300,7 +385,7 @@ impl Sockets {
                         };
                         if self.full {
                             if slot.is_none() {
-                                *slot = Some(datagram(ephemeral, nonblocking)?);
+                                *slot = Some(datagram(ephemeral, nonblocking, handle.broadcast)?);
                             }
                             return slot
                                 .as_ref()
@@ -313,7 +398,7 @@ impl Sockets {
                             .as_ref()
                             .is_some_and(|udp| udp.peer_addr().ok() == Some(peer.into()))
                         {
-                            let sock = datagram(ephemeral, nonblocking)?;
+                            let sock = datagram(ephemeral, nonblocking, handle.broadcast)?;
                             sock.connect(peer).map_err(wsa)?;
                             *slot = Some(sock);
                         }
@@ -336,13 +421,20 @@ impl Sockets {
                     if from {
                         return Err(UNSUPPORTED);
                     }
-                    return sock.read(dst).map(|v| v as u32).map_err(io_error);
+                    return if peek { sock.peek(dst) } else { sock.read(dst) }
+                        .map(|v| v as u32)
+                        .map_err(io_error);
                 }
                 let Socket::Datagram(Some(sock)) = s else {
                     return Err(NOT_CONNECTED);
                 };
                 let mut buffer = vec![0; len.saturating_add(1).min(65536)];
-                let (count, peer) = sock.recv_from(&mut buffer).map_err(io_error)?;
+                let (count, peer) = if peek {
+                    sock.peek_from(&mut buffer)
+                } else {
+                    sock.recv_from(&mut buffer)
+                }
+                .map_err(io_error)?;
                 let copy = count.min(len);
                 dst[..copy].copy_from_slice(&buffer[..copy]);
                 if from {

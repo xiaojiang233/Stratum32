@@ -61,12 +61,18 @@ fn checked_tcp_peer_and_cleanup() {
     assert_eq!(ws(&mut m, "socket", &[2, 2, 17]), ERROR);
     let h = ws(&mut m, "#23", &[2, 1, 6]);
     assert_ne!(h, ERROR);
+    m.memory.write_u32(BUFFER, 1).unwrap();
+    assert_eq!(ws(&mut m, "setsockopt", &[h, 6, 1, BUFFER, 4]), 0);
     m.memory.write_u16(ADDR + 2, 0).unwrap();
     assert_eq!(ws(&mut m, "connect", &[h, ADDR, 16]), ERROR);
     assert_eq!(ws(&mut m, "WSAGetLastError", &[]), 10013);
     target(&mut m, peer.into());
     assert_eq!(ws(&mut m, "connect", &[h, ADDR, 16]), 0);
     let (mut host, _) = listener.accept().unwrap();
+    m.memory.write_u32(BUFFER + 4, 4).unwrap();
+    m.memory.write_u32(BUFFER, 0).unwrap();
+    assert_eq!(ws(&mut m, "getsockopt", &[h, 6, 1, BUFFER, BUFFER + 4]), 0);
+    assert_eq!(m.memory.read_u32(BUFFER).unwrap(), 1);
     host.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
     assert_eq!(ws(&mut m, "WSACleanup", &[]), 0);
     m.memory.write(BUFFER, b"ping").unwrap();
@@ -77,6 +83,8 @@ fn checked_tcp_peer_and_cleanup() {
     host.write_all(b"pong").unwrap();
     assert_eq!(ws(&mut m, "recv", &[h, 0x401000, 4, 0]), ERROR);
     assert_eq!(ws(&mut m, "WSAGetLastError", &[]), 10014);
+    assert_eq!(ws(&mut m, "recv", &[h, BUFFER, 1, 2]), 1); // MSG_PEEK
+    assert_eq!(m.memory.read_u8(BUFFER).unwrap(), b'p');
     let mut received = 0;
     while received < 4 {
         let n = ws(&mut m, "recv", &[h, BUFFER + received, 4 - received, 0]);
@@ -101,6 +109,12 @@ fn udp_peer_filter_sender_and_truncation() {
     m.allow_udp(peer).unwrap();
     assert_eq!(ws(&mut m, "WSAStartup", &[0x202, HOST]), 0);
     let h = ws(&mut m, "socket", &[2, 2, 17]);
+    m.memory.write_u32(BUFFER, 1).unwrap();
+    assert_eq!(
+        ws(&mut m, "setsockopt", &[h, 0xffff, 0x20, BUFFER, 4]),
+        ERROR
+    );
+    assert_eq!(ws(&mut m, "WSAGetLastError", &[]), 10013);
     assert_ne!(h, ERROR);
     m.memory.write(BUFFER, b"packet").unwrap();
     let args = [h, BUFFER, 6, 0, ADDR, 16];
@@ -189,10 +203,28 @@ fn full_mode_dns_and_udp_keep_the_bound_client_port() {
     assert_eq!(ws(&mut m, "#52", &[BUFFER]), ent);
     let h = ws(&mut m, "socket", &[2, 2, 17]);
     assert_ne!(h, ERROR);
+    // Set SO_BROADCAST before bind. No broadcast packets leave the host.
+    m.memory.write_u32(BUFFER, 1).unwrap();
+    assert_eq!(ws(&mut m, "#21", &[h, 0xffff, 0x20, BUFFER, 4]), 0);
     target(&mut m, "127.0.0.1:0".parse().unwrap());
     assert_eq!(ws(&mut m, "bind", &[h, ADDR, 16]), 0);
     m.memory.write_u32(BUFFER, 16).unwrap();
     assert_eq!(ws(&mut m, "getsockname", &[h, ADDR, BUFFER]), 0);
+    for (opt, expected) in [(0x20, 1), (0x1008, 2), (0x1007, 0)] {
+        m.memory.write_u32(BUFFER + 4, 8).unwrap();
+        assert_eq!(ws(&mut m, "#7", &[h, 0xffff, opt, BUFFER, BUFFER + 4]), 0);
+        assert_eq!(m.memory.read_u32(BUFFER).unwrap(), expected);
+        assert_eq!(m.memory.read_u32(BUFFER + 4).unwrap(), 4);
+    }
+    assert_eq!(
+        ws(
+            &mut m,
+            "getsockopt",
+            &[h, 0xffff, 0x1007, 0x401000, BUFFER + 4]
+        ),
+        ERROR
+    );
+    assert_eq!(ws(&mut m, "WSAGetLastError", &[]), 10014);
     let port = m.memory.read_u16(ADDR + 2).unwrap().to_be();
     assert_ne!(port, 0);
     m.memory.write_u32(BUFFER, 1).unwrap();
@@ -215,6 +247,12 @@ fn full_mode_dns_and_udp_keep_the_bound_client_port() {
         m.memory.write_u32(BUFFER + 8, 16).unwrap();
         m.memory.write_u32(BUFFER + 16, 0).unwrap();
         assert_eq!(ws(&mut m, "ioctlsocket", &[h, 0x8004667e, BUFFER + 16]), 0);
+        assert_eq!(
+            ws(&mut m, "recvfrom", &[h, BUFFER, 4, 2, ADDR, BUFFER + 8]),
+            4
+        );
+        assert_eq!(m.memory.bytes(BUFFER, 4).unwrap(), b"pong");
+        m.memory.write_u32(BUFFER, 0).unwrap();
         assert_eq!(
             ws(&mut m, "recvfrom", &[h, BUFFER, 4, 0, ADDR, BUFFER + 8]),
             4
