@@ -20,12 +20,16 @@ impl Interface {
         if id == [0, 0, 0, 0, 0, 0, 0, 0, 192, 0, 0, 0, 0, 0, 0, 70] {
             return true;
         }
-        if matches!(self, Texture9 | Vertices9 | Indices9 | Surface9)
-            && id == 0x5dc0ee057d8f6243b999d1baf357c704u128.to_be_bytes()
+        if matches!(
+            self,
+            Texture9 | CubeTexture9 | VolumeTexture9 | Vertices9 | Indices9 | Surface9
+        ) && id == 0x5dc0ee057d8f6243b999d1baf357c704u128.to_be_bytes()
         {
             return true; // IDirect3DResource9
         }
-        if self == Texture9 && id == 0x7ea80c583c1d544d991db7d3e3c298ceu128.to_be_bytes() {
+        if matches!(self, Texture9 | CubeTexture9 | VolumeTexture9)
+            && id == 0x7ea80c583c1d544d991db7d3e3c298ceu128.to_be_bytes()
+        {
             return true; // IDirect3DBaseTexture9
         }
         match self {
@@ -40,6 +44,9 @@ impl Interface {
             }
             D3d9 => id == 0xcacbbd81d4646d42ae8dad0147f4275cu128.to_be_bytes(),
             Device9 => id == 0x963b22d07abffd4392bda43b0d82b9ebu128.to_be_bytes(),
+            CubeTexture9 => id == 0x812ff3ff53d93a47922393d652aba93fu128.to_be_bytes(),
+            VolumeTexture9 => id == 0x6c52182589e71141a7b947ef328d13e6u128.to_be_bytes(),
+            Volume9 => id == 0xe616f424671fa74ab88ed33f6f3128a1u128.to_be_bytes(),
             Texture9 => id == 0x2712c385e53d004f9b3af11ac38c18b5u128.to_be_bytes(),
             Surface9 => id == 0x3aaffb0cf69f9a4299b3a2796af8b89bu128.to_be_bytes(),
             Vertices9 => id == 0xb5b14bb670fdf64dbf9119d0a12455e3u128.to_be_bytes(),
@@ -334,9 +341,8 @@ fn invoke(m: &mut Machine, name: &str, a: &[u32]) -> Result<u32> {
         Declaration9 => return declaration::invoke(m, method, a),
         VertexShader9 | PixelShader9 => return shader::invoke(m, kind, method, a),
         D3d9Ex | Device9Ex => return ex::invoke(m, kind, method, a),
-        D3d9 | Device9 | Texture9 | Surface9 | Vertices9 | Indices9 => {
-            return d3d9::invoke(m, kind, method, a)
-        }
+        D3d9 | Device9 | Texture9 | CubeTexture9 | VolumeTexture9 | Volume9 | Surface9
+        | Vertices9 | Indices9 => return d3d9::invoke(m, kind, method, a),
         _ => return d3d::invoke(m, kind, method, a),
     }
     Ok(0)

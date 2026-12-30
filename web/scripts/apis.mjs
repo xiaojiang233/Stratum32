@@ -270,6 +270,61 @@ function shaderTargets() {
   });
 }
 
+// Only +Z of the cube and slice one of the volume have the expected color.
+// Use the final vertex sampler for the third variant.
+function layeredTexture(cube, vertex = false) {
+  return program({kernel32:['Sleep','ExitProcess'],d3d9:['Direct3DCreate9']},({call,method,emit,buf})=>{
+    const root=data+64,dev=data+68,tex=data+72,lock=data+76,shader=data+88;
+    const words=(off,list)=>list.forEach((v,i)=>buf.writeUInt32LE(v,off+4*i));
+    words(0,[320,240,0,1,0,0,1,0,1]);
+    const one=0x3f800000;
+    for (let i=0;i<4;++i) {
+      buf.writeFloatLE(vertex ? 2*(i&1)-1 : (i&1)*320-0.5,96+i*16);
+      buf.writeFloatLE(vertex ? 1-2*(i>>1) : (i>>1)*240-0.5,100+i*16);
+      words(104+i*16,[0,one]);
+    }
+    const dcl=[0x0200001f,cube ? 0x98000000 : 0xa0000000,0xa00f0803,
+      0x05000051,0xa00f0000,0,0,cube ? one : 0x3f400000,0];
+    words(176,vertex ? [
+      0xfffe0300,0x0200001f,0x80000000,0x900f0000,
+      0x0200001f,0x80000000,0xe00f0000,0x0200001f,0x8000000a,0xe00f0001,
+      ...dcl,0x02000001,0xe00f0000,0x90e40000,
+      0x0300005f,0x800f0000,0xa0e40000,0xa0e40803,
+      0x02000001,0xe00f0001,0x80e40000,0xffff,
+    ] : [
+      0xffff0300,...dcl,
+      0x0200005b,0x800f0001,0xa0e40000, // dsx
+      0x0200005c,0x800f0002,0xa0e40000, // dsy
+      0x0500005d,0x800f0000,0xa0e40000,0xa0e40803,0x80e40001,0x80e40002,
+      0x02000001,0x800f0800,0x80e40000,0xffff,
+    ]);
+    call('Direct3DCreate9',32);
+    emit(...store(root));
+    method(root,16,0,1,0,32,data,dev);
+    if (cube) {
+      method(dev,25,1,1,0,21,1,tex,0);
+      method(tex,19,4,0,lock,0,0);
+      emit(0xa1,...bytes(lock+4),0xc7,0,...bytes(0xff0000ff));
+      method(tex,20,4,0);
+    } else {
+      method(dev,24,1,1,2,1,0,21,1,tex,0);
+      method(tex,19,0,lock,0,0);
+      emit(0xa1,...bytes(lock+8),0xc7,0,...bytes(0xffff0000),0xc7,0x40,4,...bytes(0xff00ff00));
+      method(tex,20,0);
+    }
+    method(dev,vertex ? 91 : 106,data+176,shader);
+    method(dev,vertex ? 92 : 107,mem(shader));
+    method(dev,65,vertex ? 260 : 3,mem(tex));
+    method(dev,89,vertex ? 2 : 4);
+    method(dev,41);
+    method(dev,83,5,2,data+96,16);
+    method(dev,42);
+    method(dev,17,0,0,0,0);
+    call('Sleep',800);
+    call('ExitProcess',0);
+  });
+}
+
 function readRenderTarget() {
   return program({kernel32:['ExitProcess'],d3d9:['Direct3DCreate9']},({call,method,emit,buf})=>{
     const root=data+64,dev=data+68,src=data+72,dst=data+76,lock=data+80;
@@ -493,6 +548,16 @@ try {
   }),[[0,255,0,255],[64,0,255,255],[192,0,255,255]]);
   await wait('Exited (0)');
   console.log('D3D9 MRT oC1 sampled via s15 and TEXLDL passed.');
+  for (const [name,cube,vertex] of [['cube',true,false],['volume',false,false],['vertex-cube',true,true]]) {
+    await load(name+'.exe',layeredTexture(cube,vertex));
+    await page.click('#run');
+    await wait('Sleeping');
+    assert.deepEqual(await page.locator('canvas').evaluate(c =>
+      [...c.getContext('2d').getImageData(160,120,1,1).data]),
+      cube ? [0,0,255,255] : [0,255,0,255],name);
+    await wait('Exited (0)');
+    console.log('D3D9 '+name+' '+(vertex ? 'vertex TEXLDL' : 'DSX/DSY and TEXLDD')+' passed.');
+  }
   await load('readback.exe', readRenderTarget());
   await page.click('#run');
   await wait('Exited (0)');

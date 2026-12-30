@@ -142,6 +142,7 @@ struct Translator {
     ps_inputs: [u32; 10],
     defs: BTreeMap<(u32, u32), String>,
     declared: u32,
+    dimensions: u32,
     samplers: u32,
     output: u32,
     depth: bool,
@@ -163,6 +164,7 @@ pub(super) fn translate(m: &Machine, p: u32, stage: usize) -> Option<Shader> {
         ps_inputs: [0; 10],
         defs: BTreeMap::new(),
         declared: 0,
+        dimensions: 0,
         samplers: 0,
         output: 0,
         depth: false,
@@ -289,6 +291,7 @@ pub(super) fn translate(m: &Machine, p: u32, stage: usize) -> Option<Shader> {
         body: pre,
         inputs: t.inputs,
         samplers: t.samplers,
+        dimensions: t.dimensions,
     })
 }
 
@@ -369,13 +372,17 @@ impl Translator {
             (true, 2, 1) if i < 2 => {}
             (true, 2, 3) if i < 8 => {}
             (_, _, 10)
-                if (usage >> 27) & 15 == 2
+                if (2..=4).contains(&((usage >> 27) & 15))
                     && (if self.v.pixel {
                         i < 16
                     } else {
                         self.v.major == 3 && i < 4
                     }) =>
             {
+                if self.declared & (1 << i) != 0 {
+                    return None;
+                }
+                self.dimensions |= (((usage >> 27) & 15) - 2) << (i * 2);
                 self.declared |= 1 << i;
             }
             _ => return None,
@@ -755,16 +762,23 @@ impl Translator {
                     return None;
                 }
                 let sampler = self.sampler(index)?;
+                let coord = if self.dimensions >> (2 * index) & 3 == 0 {
+                    "xy"
+                } else {
+                    "xyz"
+                };
                 let expr = match (op, ctl) {
-                    (66, 0) => format!("texture({sampler},{x}.xy)"),
-                    (66, 1) => format!("textureProj({sampler},{x}.xyw)"),
-                    (66, 2) => format!("texture({sampler},{x}.xy,{x}.w)"),
+                    (66, 0) => format!("texture({sampler},{x}.{coord})"),
+                    (66, 1) => format!("texture({sampler},{x}.{coord}/{x}.w)"),
+                    (66, 2) => format!("texture({sampler},{x}.{coord},{x}.w)"),
                     (93, 0) => {
                         let y = self.source(a)?;
                         let z = self.source(a)?;
-                        format!("textureGrad({sampler},{x}.xy,{y}.xy,{z}.xy)")
+                        format!("textureGrad({sampler},{x}.{coord},{y}.{coord},{z}.{coord})")
                     }
-                    (95, 0) if self.v.major == 3 => format!("textureLod({sampler},{x}.xy,{x}.w)"),
+                    (95, 0) if self.v.major == 3 => {
+                        format!("textureLod({sampler},{x}.{coord},{x}.w)")
+                    }
                     _ => return None,
                 };
                 if self.v.major == 3 {

@@ -18,6 +18,11 @@ pub(super) struct Resource {
     pub samples: u32,
     // Base textures own one contiguous allocation. Views reference just
     // the corresponding subresource, never the adjacent levels.
+    // Mips are contiguous. A cube stores six faces per level, a volume
+    // stores depth slices. 'size' and pitch always describe one plane.
+    cube: bool,
+    depth: u32,
+    face: u32,
     levels: u32,
     pub level: u32,
 }
@@ -191,15 +196,47 @@ impl Resource {
         self.levels.max(1)
     }
 
+    fn planes(self) -> u32 {
+        if self.cube {
+            6
+        } else {
+            self.depth.max(1)
+        }
+    }
+
+    fn cube_face(mut self, face: u32) -> Option<Self> {
+        if !self.cube || face >= 6 {
+            return None;
+        }
+        self.data = self.data.checked_add(self.size.checked_mul(face)?)?;
+        self.face = face;
+        self.cube = false;
+        Some(self)
+    }
+
+    fn lock_key(self, h: u32) -> (u32, u32) {
+        (
+            if self.owner == 0 { h } else { self.owner },
+            self.level | self.face << 8,
+        )
+    }
+
     fn mip(self, level: u32) -> Option<Self> {
         if level >= self.levels() {
             return None;
         }
         let mut v = self;
         for i in 1..=level {
-            let next = v.data.checked_add(v.size)?;
+            let next = v.data.checked_add(v.size.checked_mul(v.planes())?)?;
+            let depth = if v.depth == 0 {
+                0
+            } else {
+                (v.depth / 2).max(1)
+            };
             v = Self::image((v.w / 2).max(1), (v.h / 2).max(1), v.fmt, v.usage, v.pool).ok()?;
             v.data = next;
+            v.cube = self.cube;
+            v.depth = depth;
             v.level = i;
         }
         Some(v)
@@ -208,7 +245,11 @@ impl Resource {
     fn allocation_size(self) -> Result<u32> {
         let last = self.mip(self.levels() - 1).ok_or("invalid mip chain")?;
         (last.data - self.data)
-            .checked_add(last.size)
+            .checked_add(
+                last.size
+                    .checked_mul(last.planes())
+                    .ok_or("image size overflow")?,
+            )
             .ok_or_else(|| "texture allocation overflow".into())
     }
 
@@ -303,16 +344,28 @@ impl Machine {
     }
 
     fn upload_level(&mut self, h: u32, v: Resource) -> Result<()> {
-        let src = self.memory.bytes(v.data, v.size as usize)?;
+        let src = self.memory.bytes(v.data, (v.size * v.planes()) as usize)?;
         let cmd = &mut self.dx.render.commands;
-        if v.level == 0 {
+        if v.cube || v.depth > 0 {
+            cmd.extend([
+                20,
+                h,
+                if v.cube { 3 } else { 4 },
+                v.level,
+                v.w,
+                v.h,
+                v.planes(),
+            ]);
+        } else if v.level == 0 {
             cmd.extend([4, h, v.w, v.h]);
         } else {
             cmd.extend([13, h, v.level, v.w, v.h]);
         }
-        cmd.reserve((v.w * v.h) as usize);
+        cmd.reserve((v.w * v.h * v.planes()) as usize);
         if is_dxt(v.fmt) {
-            cmd.extend(decode_dxt(v.fmt, v.w, v.h, src));
+            for plane in src.chunks_exact(v.size as usize) {
+                cmd.extend(decode_dxt(v.fmt, v.w, v.h, plane));
+            }
         } else {
             for px in src.chunks_exact(v.bpp as usize) {
                 let rgba = match v.fmt {
@@ -408,6 +461,45 @@ impl Machine {
 pub(super) fn invoke(m: &mut Machine, kind: Interface, n: &str, a: &[u32]) -> Result<u32> {
     let h = a[0];
     match n {
+        "CreateCubeTexture" | "CreateVolumeTexture" => {
+            let cube = n == "CreateCubeTexture";
+            let (w, height, depth, levels, usage, fmt, pool, out, shared) = if cube {
+                (a[1], a[1], 0, a[2], a[3], a[4], a[5], a[6], a[7])
+            } else {
+                (a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9])
+            };
+            if out == 0 {
+                return Ok(INVALID);
+            }
+            m.memory.write_u32(out, 0)?;
+            if shared != 0 || usage & 0x403 != 0 || !d3d9::color(fmt) || (!cube && is_dxt(fmt)) {
+                return Ok(0x8876086a);
+            }
+            let size = w.max(height).max(depth);
+            if w == 0
+                || height == 0
+                || (!cube && depth == 0)
+                || size > if cube { 2048 } else { 256 }
+                || pool > 3
+            {
+                return Ok(INVALID);
+            }
+            let max = size.ilog2() + 1;
+            if levels > max {
+                return Ok(INVALID);
+            }
+            let v = Resource {
+                cube,
+                depth,
+                levels: if levels == 0 { max } else { levels },
+                ..Resource::image(w, height, fmt, usage, pool)?
+            };
+            let id = match m.new_res(if cube { CubeTexture9 } else { VolumeTexture9 }, v) {
+                Ok(id) => id,
+                Err(_) => return Ok(0x8876017c), // D3DERR_OUTOFVIDEOMEMORY
+            };
+            m.memory.write_u32(out, id)?;
+        }
         "CreateImageSurface"
         | "CreateOffscreenPlainSurface"
         | "CreateTexture"
@@ -434,6 +526,47 @@ pub(super) fn invoke(m: &mut Machine, kind: Interface, n: &str, a: &[u32]) -> Re
             }
             let id = m.new_res(k, v)?;
             m.memory.write_u32(*a.last().unwrap(), id)?;
+        }
+        "GetCubeMapSurface" | "GetVolumeLevel" => {
+            let out = *a.last().unwrap();
+            if out == 0 {
+                return Ok(INVALID);
+            }
+            m.memory.write_u32(out, 0)?;
+            let cube = kind == CubeTexture9;
+            let Some(mut v) = m.resource(h)?.mip(a[if cube { 2 } else { 1 }]) else {
+                return Ok(INVALID);
+            };
+            if cube {
+                let Some(face) = v.cube_face(a[1]) else {
+                    return Ok(INVALID);
+                };
+                v = face;
+            }
+            let id = m.new_res(
+                if cube { Surface9 } else { Volume9 },
+                Resource {
+                    owner: h,
+                    levels: 1,
+                    ..v
+                },
+            )?;
+            m.memory.write_u32(out, id)?;
+        }
+        "GetContainer" => {
+            let parent = m.resource(h)?.owner;
+            if a[1] == 0 || a[2] == 0 {
+                return Ok(INVALID);
+            }
+            m.memory.write_u32(a[2], 0)?;
+            if parent == 0
+                || !m.dx.objects[&parent]
+                    .kind
+                    .supports(m.memory.bytes(a[1], 16)?)
+            {
+                return Ok(NO_INTERFACE);
+            }
+            return d3d9::give_ref(m, parent, a[2]);
         }
         "GetSurfaceLevel" => {
             if a[2] == 0 {
@@ -465,7 +598,9 @@ pub(super) fn invoke(m: &mut Machine, kind: Interface, n: &str, a: &[u32]) -> Re
             if p == 0 {
                 return Ok(INVALID);
             }
-            if v.w != 0 {
+            if v.depth > 0 {
+                d3d::words(m, p, &[v.fmt, 2, v.usage, v.pool, v.w, v.h, v.depth])?;
+            } else if v.w != 0 {
                 let size = if m.dx.objects[&h].kind.dll() == "d3d9.dll" {
                     v.samples
                 } else {
@@ -487,12 +622,21 @@ pub(super) fn invoke(m: &mut Machine, kind: Interface, n: &str, a: &[u32]) -> Re
             }
         }
         "LockRect" | "UnlockRect" => {
-            let texture = kind == Texture;
-            let j = if texture { 2 } else { 1 };
-            let Some(v) = m.resource(h)?.mip(if texture { a[1] } else { 0 }) else {
+            let (level, j) = match kind {
+                CubeTexture9 => (a[2], 3),
+                Texture => (a[1], 2),
+                _ => (0, 1),
+            };
+            let Some(mut v) = m.resource(h)?.mip(level) else {
                 return Ok(INVALID);
             };
-            let key = (if v.owner == 0 { h } else { v.owner }, v.level);
+            if kind == CubeTexture9 {
+                let Some(face) = v.cube_face(a[1]) else {
+                    return Ok(INVALID);
+                };
+                v = face;
+            }
+            let key = v.lock_key(h);
             let locks = &mut m.dx.render.image_locks;
             if n == "UnlockRect" {
                 if locks.get(&key) != Some(&h) {
@@ -521,6 +665,43 @@ pub(super) fn invoke(m: &mut Machine, kind: Interface, n: &str, a: &[u32]) -> Re
                     return Ok(INVALID);
                 }
                 d3d::words(m, a[j], &[v.pitch(), v.offset(r.left, r.top)])?;
+                m.dx.render.image_locks.insert(key, h);
+            }
+        }
+        "LockBox" | "UnlockBox" => {
+            let (level, j) = if kind == VolumeTexture9 {
+                (a[1], 2)
+            } else {
+                (0, 1)
+            };
+            let Some(v) = m.resource(h)?.mip(level) else {
+                return Ok(INVALID);
+            };
+            let key = v.lock_key(h);
+            let locks = &mut m.dx.render.image_locks;
+            if n == "UnlockBox" {
+                if locks.get(&key) != Some(&h) {
+                    return Ok(INVALID);
+                }
+                locks.remove(&key);
+                m.modified(h)?;
+            } else {
+                if a[j] == 0 || locks.contains_key(&key) {
+                    return Ok(INVALID);
+                }
+                let mut bounds = [0, 0, v.w, v.h, 0, v.depth];
+                if a[j + 1] != 0 {
+                    let raw = m.memory.bytes(a[j + 1], 24)?;
+                    for (k, word) in bounds.iter_mut().zip(raw.as_chunks::<4>().0) {
+                        *k = u32::from_le_bytes(*word);
+                    }
+                }
+                let [l, t, r, b, front, back] = bounds;
+                if l >= r || t >= b || front >= back || r > v.w || b > v.h || back > v.depth {
+                    return Ok(INVALID);
+                }
+                let ptr = v.offset(l as i32, t as i32) + front * v.size;
+                d3d::words(m, a[j], &[v.pitch(), v.size, ptr])?;
                 m.dx.render.image_locks.insert(key, h);
             }
         }
@@ -599,10 +780,11 @@ pub(super) fn invoke(m: &mut Machine, kind: Interface, n: &str, a: &[u32]) -> Re
         }
         "CopyRects" => m.copy_rects(a[1], a[2], a[3], a[4], a[5])?,
         "UpdateTexture" if m.dx.render.api9 => {
-            if ![a[1], a[2]]
-                .iter()
-                .all(|h| m.dx.objects.get(h).is_some_and(|o| o.kind == Texture9))
-            {
+            if ![a[1], a[2]].iter().all(|h| {
+                m.dx.objects
+                    .get(h)
+                    .is_some_and(|o| matches!(o.kind, Texture9 | CubeTexture9 | VolumeTexture9))
+            }) {
                 return Ok(INVALID);
             }
             let (src, dst) = (m.resource(a[1])?, m.resource(a[2])?);
@@ -612,7 +794,7 @@ pub(super) fn invoke(m: &mut Machine, kind: Interface, n: &str, a: &[u32]) -> Re
             let Some(first) = src.mip(src.levels() - dst.levels()) else {
                 return Ok(INVALID);
             };
-            if (first.w, first.h) != (dst.w, dst.h)
+            if (first.w, first.h, first.cube, first.depth) != (dst.w, dst.h, dst.cube, dst.depth)
                 || m.dx
                     .render
                     .image_locks
@@ -630,6 +812,8 @@ pub(super) fn invoke(m: &mut Machine, kind: Interface, n: &str, a: &[u32]) -> Re
         "GetType" => {
             return Ok(match kind {
                 Texture => 3,
+                VolumeTexture9 => 4,
+                CubeTexture9 => 5,
                 Indices => 7,
                 Vertices => 6,
                 _ => 1,
@@ -644,11 +828,7 @@ pub(super) fn invoke(m: &mut Machine, kind: Interface, n: &str, a: &[u32]) -> Re
 // WebGL, while texture targets already store D3D's first row at GL y=0.
 pub(super) fn read_target(m: &mut Machine, src: u32, dst: u32) -> Result<u32> {
     let (s, d) = (m.resource(src)?, m.resource(dst)?);
-    let busy = |id, v: Resource| {
-        m.dx.render
-            .image_locks
-            .contains_key(&(if v.owner == 0 { id } else { v.owner }, v.level))
-    };
+    let busy = |id, v: Resource| m.dx.render.image_locks.contains_key(&v.lock_key(id));
     if s.usage & 1 == 0
         || s.pool != 0
         || s.samples != 0

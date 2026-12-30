@@ -12,6 +12,8 @@ struct Shader {
     body: String,
     inputs: Signature,
     samplers: u32,
+    // Two bits per sampler. Zero is 2D, one is cube, two is volume.
+    dimensions: u32,
 }
 
 #[derive(Default)]
@@ -29,6 +31,11 @@ impl Shaders {
             .iter()
             .filter_map(|id| self.objects.get(id))
             .fold(0, |x, s| x | s.samplers)
+    }
+    pub(super) fn dimensions(&self, stage: usize) -> u32 {
+        self.objects
+            .get(&self.bound[stage])
+            .map_or(0, |s| s.dimensions)
     }
     pub fn remove(&mut self, h: u32) {
         self.objects.remove(&h);
@@ -106,7 +113,12 @@ pub(super) fn invoke(m: &mut Machine, kind: Interface, n: &str, a: &[u32]) -> Re
                     .objects
                     .get(&h)
                     .map_or(&[][..], |s| s.body.as_bytes());
-                r.commands.extend([10, stage as u32, body.len() as u32]);
+                r.commands.extend([
+                    10,
+                    stage as u32,
+                    body.len() as u32,
+                    r.shaders.dimensions(stage),
+                ]);
                 for chunk in body.chunks(4) {
                     let mut word = [0; 4];
                     word[..chunk.len()].copy_from_slice(chunk);

@@ -1,6 +1,9 @@
 // The guest supplies checked numeric tokens, never GLSL source text.
-const samplerDecl = (start: number, count: number) =>
-  Array.from({ length: count }, (_, i) => 'uniform highp sampler2D img' + (i+start) + ';').join('\n');
+const samplerDecl = (start: number, count: number, dimensions: number) =>
+  Array.from({length: count}, (_, i) => {
+    const kind = ['2D', 'Cube', '3D'][(dimensions >>> (2*i)) & 3];
+    return 'uniform highp sampler' + kind + ' img' + (i+start) + ';';
+  }).join('\n');
 const registers = (stage: number) => `
 layout(std140) uniform Bank${stage} {
   highp vec4 floats[${stage ? 224 : 256}];
@@ -17,10 +20,10 @@ const locals = `
 `;
 const attribs = (declare: boolean) => Array.from({length:16}, (_,i) =>
   declare ? `layout(location=${i}) in vec4 attr${i};` : `v[${i}]=attr${i};`).join('\n');
-const vertex = (body: string) => `#version 300 es
+const vertex = (body: string, dimensions: number) => `#version 300 es
 precision highp float;
 precision highp int;
-${body ? attribs(true)+registers(0)+samplerDecl(16,4) : `
+${body ? attribs(true)+registers(0)+samplerDecl(16,4,dimensions) : `
 layout(location=0) in vec4 clip;
 layout(location=1) in vec4 bgra;
 layout(location=2) in vec2 uv;
@@ -51,7 +54,7 @@ void main() {
   `}
   if(inverted) gl_Position.y=-gl_Position.y;
 }`;
-const fragment = (body: string) => `#version 300 es
+const fragment = (body: string, dimensions: number) => `#version 300 es
 precision highp float;
 precision highp int;
 in vec4 stageIO[10];
@@ -62,7 +65,7 @@ in float eye;
 uniform float surfaceHeight;
 uniform bool inverted;
 ${body ? registers(1) : ''}
-${samplerDecl(0,body ? 16 : 2)}
+${samplerDecl(0,body ? 16 : 2,dimensions)}
 
 uniform bool textured;
 uniform bool textured1;
@@ -143,6 +146,7 @@ export class DirectX {
   private program!: WebGLProgram;
   private programs = new Map<string, WebGLProgram>();
   private shaders = ['', ''];
+  private dimensions = [0, 0];
   // std140: 256/224 float4, 16 int4, 16 BOOLs packed into four ivec4.
   // Preserve bits for signed integers, NaNs and boolean values.
   private constants = [256,224].map(n => new Uint32Array(n * 4 + 80));
@@ -197,8 +201,8 @@ export class DirectX {
     const gl = this.gl;
     const program = gl.createProgram()!;
     for (const [type, src] of [
-      [gl.VERTEX_SHADER, vertex(this.shaders[0])],
-      [gl.FRAGMENT_SHADER, fragment(this.shaders[1])],
+      [gl.VERTEX_SHADER, vertex(this.shaders[0], this.dimensions[0])],
+      [gl.FRAGMENT_SHADER, fragment(this.shaders[1], this.dimensions[1])],
     ] as const) {
       const s = gl.createShader(type)!;
       gl.shaderSource(s, src);
@@ -220,7 +224,7 @@ export class DirectX {
     return program;
   }
   private selectProgram() {
-    const key = this.shaders.join('\0');
+    const key = this.dimensions.join(',') + ':' + this.shaders.join('\0');
     const gl = this.gl;
     let program = this.programs.get(key);
     if (!program) {
@@ -341,7 +345,9 @@ export class DirectX {
     const tex = this.textures.get(id);
     if (id && !tex) throw Error('Missing texture ' + id.toString(16));
     gl.activeTexture(gl.TEXTURE0 + unit);
-    gl.bindTexture(gl.TEXTURE_2D, tex ?? this.fallback);
+    const kind = (this.dimensions[unit >= 16 ? 0 : 1] >>> (2*(unit % 16))) & 3;
+    const target = [gl.TEXTURE_2D, gl.TEXTURE_CUBE_MAP, gl.TEXTURE_3D][kind];
+    gl.bindTexture(target, tex ?? (kind ? null : this.fallback));
     const wrap = (mode: number) =>
       mode === 3 ? gl.CLAMP_TO_EDGE : mode === 2 ? gl.MIRRORED_REPEAT : gl.REPEAT;
     const min = (minMip & 255) === 2;
@@ -349,7 +355,8 @@ export class DirectX {
     let filter: number = min ? gl.LINEAR : gl.NEAREST;
     if (mip === 1) filter = min ? gl.LINEAR_MIPMAP_NEAREST : gl.NEAREST_MIPMAP_NEAREST;
     if (mip === 2) filter = min ? gl.LINEAR_MIPMAP_LINEAR : gl.NEAREST_MIPMAP_LINEAR;
-    gl.samplerParameteri(sampler, gl.TEXTURE_WRAP_S, wrap(s));
+    gl.samplerParameteri(sampler, gl.TEXTURE_WRAP_S, wrap(s & 255));
+    gl.samplerParameteri(sampler, gl.TEXTURE_WRAP_R, wrap(s >>> 8));
     gl.samplerParameteri(sampler, gl.TEXTURE_WRAP_T, wrap(t));
     gl.samplerParameteri(sampler, gl.TEXTURE_MAG_FILTER, mag === 2 ? gl.LINEAR : gl.NEAREST);
     gl.samplerParameteri(sampler, gl.TEXTURE_MIN_FILTER, filter);
@@ -555,6 +562,24 @@ export class DirectX {
         gl.texSubImage2D(gl.TEXTURE_2D, level, x, y, w, h, gl.RGBA, gl.UNSIGNED_BYTE,
           new Uint8Array(data.buffer, data.byteOffset + 4 * i, 4 * w * h));
         i += w * h;
+      } else if (op === 20) {
+        const [id, kind, level, w, h, planes] = data.subarray(i, i+6);
+        i += 6;
+        const t = this.textures.get(id) ?? gl.createTexture()!;
+        this.textures.set(id, t);
+        const target = kind === 3 ? gl.TEXTURE_CUBE_MAP : gl.TEXTURE_3D;
+        gl.bindTexture(target, t);
+        gl.texParameteri(target, gl.TEXTURE_MAX_LEVEL, level);
+        const bytes = new Uint8Array(data.buffer, data.byteOffset + i*4, w*h*planes*4);
+        if (kind === 3) {
+          for (let face = 0; face < 6; ++face) {
+            gl.texImage2D(gl.TEXTURE_CUBE_MAP_POSITIVE_X + face, level, gl.RGBA8,
+              w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, bytes, face*w*h*4);
+          }
+        } else {
+          gl.texImage3D(target, level, gl.RGBA8, w, h, planes, 0, gl.RGBA, gl.UNSIGNED_BYTE, bytes);
+        }
+        i += w*h*planes;
       } else if (op === 4 || op === 13 || op === 16) {
         const id = data[i++],
           level = op === 4 ? 0 : data[i++],
@@ -640,6 +665,7 @@ export class DirectX {
       } else if (op === 10) {
         // Only the bounded translator in dx/shader.rs produces these strings.
         const stage = data[i++], length = data[i++];
+        this.dimensions[stage] = data[i++];
         this.shaders[stage] = new TextDecoder().decode(new Uint8Array(data.buffer, data.byteOffset + i * 4, length));
         i += Math.ceil(length / 4);
         this.dirtyShaders = true;
@@ -654,6 +680,7 @@ export class DirectX {
         this.dirtyConstants = true;
       } else if (op === 12) {
         this.shaders.fill('');
+        this.dimensions.fill(0);
         for (const bank of this.constants) bank.fill(0);
         this.dirtyShaders = true;
       } else throw Error('Unknown Direct3D command ' + op);

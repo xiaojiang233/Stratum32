@@ -595,6 +595,24 @@ fn draw(m: &mut Machine, n: &str, a: &[u32]) -> Result<u32> {
             _ => return Err(format!("unsupported FVF {fvf:#x}")),
         }
     };
+    let sampled = r.shaders.samplers() | if r.shaders.bound[1] == 0 { 3 } else { 0 };
+    if r.api9 {
+        let dims = (r.shaders.dimensions(1) as u64) | ((r.shaders.dimensions(0) as u64) << 32);
+        for (unit, &id) in r.textures.iter().enumerate() {
+            if id == 0 || sampled & (1 << unit) == 0 {
+                continue;
+            }
+            let dimension = match m.dx.objects.get(&id).map(|o| o.kind) {
+                Some(Texture9) => 0,
+                Some(CubeTexture9) => 1,
+                Some(VolumeTexture9) => 2,
+                _ => return Ok(INVALID),
+            };
+            if ((dims >> (2 * unit)) & 3) != dimension {
+                return Ok(INVALID);
+            }
+        }
+    }
     // Avoid sampling an attachment in the same draw, which is undefined
     // in D3D and a WebGL feedback-loop error.
     if r.api9 {
@@ -603,7 +621,12 @@ fn draw(m: &mut Machine, n: &str, a: &[u32]) -> Result<u32> {
             .filter(|&v| v != 0)
         {
             let owner = m.resource(target)?.owner;
-            if owner != 0 && r.textures.contains(&owner) {
+            if owner != 0
+                && r.textures
+                    .iter()
+                    .enumerate()
+                    .any(|(unit, &id)| id == owner && sampled & (1 << unit) != 0)
+            {
                 return Ok(INVALID);
             }
         }
@@ -647,8 +670,8 @@ fn draw(m: &mut Machine, n: &str, a: &[u32]) -> Result<u32> {
         }
         (b.data + r.stream_offset, r.stream.1)
     };
-    let tex = r.textures[0];
-    let tex1 = r.textures[1];
+    let tex = if sampled & 1 != 0 { r.textures[0] } else { 0 };
+    let tex1 = if sampled & 2 != 0 { r.textures[1] } else { 0 };
     let (idx, idx_size, base) = if indexed {
         if up {
             (a[5], if a[6] == 101 { 2 } else { 4 }, 0)
@@ -718,7 +741,6 @@ fn draw(m: &mut Machine, n: &str, a: &[u32]) -> Result<u32> {
     };
     // Units 0 and 1 travel in the legacy header. Remaining PS units and
     // vertex samplers are only uploaded when referenced by a shader.
-    let sampled = r.shaders.samplers();
     let extra: Vec<_> = r
         .textures
         .iter()
@@ -755,7 +777,9 @@ fn draw(m: &mut Machine, n: &str, a: &[u32]) -> Result<u32> {
         let state = |unit, key| r.stages.get(&(unit, key)).copied().unwrap_or(0);
         let param = |unit| {
             (state(unit, k) & 255)
-                | if k == 17 {
+                | if k == 13 {
+                    (state(unit, 15) & 255) << 8
+                } else if k == 17 {
                     (state(unit, 18) & 255) << 8
                 } else {
                     0
@@ -837,7 +861,7 @@ fn draw(m: &mut Machine, n: &str, a: &[u32]) -> Result<u32> {
                 18,
                 unit,
                 id,
-                state(13),
+                state(13) | (state(15) << 8),
                 state(14),
                 state(16),
                 state(17) | (state(18) << 8),

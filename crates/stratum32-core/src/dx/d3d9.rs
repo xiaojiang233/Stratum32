@@ -13,7 +13,7 @@ fn sampler(unit: u32) -> Option<u32> {
     }
 }
 
-fn color(fmt: u32) -> bool {
+pub(super) fn color(fmt: u32) -> bool {
     matches!(
         fmt,
         20..=26 | 28 | 30 | 50 | resources::DXT1 | resources::DXT3 | resources::DXT5
@@ -105,6 +105,7 @@ pub(super) fn invoke(m: &mut Machine, kind: Interface, n: &str, a: &[u32]) -> Re
                 }
                 "CheckDeviceFormat" => match a[5] {
                     1 | 3 => color(a[6]) || (a[6] == 80 && a[5] == 1),
+                    4 | 5 => a[4] & 0x403 == 0 && color(a[6]) && (a[5] == 5 || a[6] < 100),
                     6 => a[6] == 100,
                     7 => matches!(a[6], 101 | 102),
                     _ => false,
@@ -132,6 +133,9 @@ pub(super) fn invoke(m: &mut Machine, kind: Interface, n: &str, a: &[u32]) -> Re
             // D3DCAPS9 follows the common D3D8 prefix. Advertise shader
             // profiles only for a host that actually consumes GPU commands.
             if m.dx.render.enabled {
+                m.memory.write_u32(p + 60, 0x1e805)?; // 2D, cube, volume + mipmaps
+                words(m, p + 68, &[0x03030300, 0x03030300, 7, 7])?;
+                m.memory.write_u32(p + 96, 256)?;
                 words(m, p + 196, &[0xfffe0300, 256, 0xffff0300, 8f32.to_bits()])?;
                 m.memory.write_u32(p + 236, 0x3ff)?; // DeclTypes through FLOAT16_4
                 m.memory.write_u32(p + 240, 4)?;
@@ -198,6 +202,11 @@ pub(super) fn invoke(m: &mut Machine, kind: Interface, n: &str, a: &[u32]) -> Re
             }
             return d3d::invoke(m, kind, n, args);
         }
+        (Device9, "CreateCubeTexture" | "CreateVolumeTexture")
+        | (CubeTexture9, "GetCubeMapSurface")
+        | (VolumeTexture9, "GetVolumeLevel")
+        | (VolumeTexture9 | Volume9, "LockBox" | "UnlockBox")
+        | (Surface9 | Volume9, "GetContainer") => return resources::invoke(m, kind, n, a),
         (Device9, "CreateVertexDeclaration" | "SetVertexDeclaration" | "GetVertexDeclaration") => {
             return declaration::invoke(m, n, a)
         }
@@ -217,6 +226,7 @@ pub(super) fn invoke(m: &mut Machine, kind: Interface, n: &str, a: &[u32]) -> Re
             let key = match a[2] {
                 1 => 13,
                 2 => 14,
+                3 => 15,
                 5 => 16,
                 6 => 17,
                 7 => 18,
@@ -269,7 +279,13 @@ pub(super) fn invoke(m: &mut Machine, kind: Interface, n: &str, a: &[u32]) -> Re
             if n == "GetTexture" {
                 return give_ref(m, old, a[2]);
             }
-            if a[2] != 0 && !valid(m, a[2], Texture9) {
+            if a[2] != 0
+                && !m
+                    .dx
+                    .objects
+                    .get(&a[2])
+                    .is_some_and(|o| matches!(o.kind, Texture9 | CubeTexture9 | VolumeTexture9))
+            {
                 return Ok(INVALID);
             }
             bind(m, old, a[2])?;
