@@ -566,7 +566,10 @@ fn d3d9_modes_device_reset_and_fixed_function_triangle() {
     assert_eq!(m.memory.read_u32(p + 12).unwrap(), 22);
     m.memory.write_u32(p + 304, 0xdeadbeef).unwrap();
     assert_eq!(method(&mut m, d, 14, &[0, 1, p]), 0);
-    assert_eq!(m.memory.read_u32(p + 240).unwrap(), 1);
+    assert_eq!(m.memory.read_u32(p + 196).unwrap(), 0xfffe0300);
+    assert_eq!(m.memory.read_u32(p + 204).unwrap(), 0xffff0300);
+    assert_eq!(m.memory.read_u32(p + 240).unwrap(), 4);
+    assert_eq!(m.memory.read_u32(p + 300).unwrap(), 512);
     assert_eq!(m.memory.read_u32(p + 304).unwrap(), 0xdeadbeef);
     m.memory.bytes_mut(p, 56).unwrap().fill(0);
     for (off, v) in [(0, 800), (4, 600), (24, 1), (32, 1)] {
@@ -751,7 +754,7 @@ fn shader9_checked_tokens_constants_and_bindings() {
         m.memory.write_u32(src + 4 * i as u32, word).unwrap();
     }
     for (idx, malformed) in [
-        (0, 0xffff0300),
+        (0, 0xffff0400),
         (1, 0x7ffffffe),
         (1, 0x03000001),
         (2, 0x80000800),
@@ -777,7 +780,7 @@ fn shader9_checked_tokens_constants_and_bindings() {
         m.memory.bytes(dst, 20).unwrap(),
         m.memory.bytes(src, 20).unwrap()
     );
-    assert_eq!(method(&mut m, dev, 109, &[31, src, 2]), bad);
+    assert_eq!(method(&mut m, dev, 109, &[223, src, 2]), bad);
     assert_eq!(method(&mut m, dev, 109, &[u32::MAX, src, 1]), bad);
     assert_eq!(method(&mut m, dev, 109, &[31, src, 1]), 0);
     assert_eq!(method(&mut m, dev, 110, &[31, dst + 64, 1]), 0);
@@ -896,4 +899,139 @@ fn texture9_full_chain_npot_dxt_lock_ownership_and_copy() {
         assert_eq!(method(&mut m, tex, 2, &[]), 1);
         assert_eq!(method(&mut m, view, 2, &[]), 0);
     }
+}
+
+#[test]
+fn shader9_banks_are_independent_checked_and_reset() {
+    let mut m = machine();
+    m.enable_gpu();
+    let p = page(&mut m);
+    let root = factory(&mut m, "d3d9.dll", "Direct3DCreate9", &[32]);
+    assert_eq!(method(&mut m, root, 16, &[0, 1, 0, 32, p, p + 64]), 0);
+    let dev = m.memory.read_u32(p + 64).unwrap();
+    let q = p + 512;
+    let invalid = 0x8876086c;
+    let banks = [
+        (94, 255, 16),
+        (109, 223, 16),
+        (96, 15, 16),
+        (111, 15, 16),
+        (98, 15, 4),
+        (113, 15, 4),
+    ];
+    for (set, last, bytes) in banks {
+        m.memory.bytes_mut(q, bytes).unwrap().fill(0x80 | set as u8);
+        assert_eq!(method(&mut m, dev, set, &[last, q, 1]), 0);
+        assert_eq!(method(&mut m, dev, set, &[last, q, 2]), invalid);
+        assert_eq!(method(&mut m, dev, set + 1, &[u32::MAX, q, 1]), invalid);
+    }
+    for reset in [false, true] {
+        if reset {
+            assert_eq!(method(&mut m, dev, 16, &[p]), 0);
+        }
+        for (set, last, bytes) in banks {
+            m.memory.bytes_mut(q, 20).unwrap().fill(42);
+            assert_eq!(method(&mut m, dev, set + 1, &[last, q, 1]), 0);
+            let expect = if reset { 0 } else { 0x80 | set as u8 };
+            assert_eq!(m.memory.bytes(q, bytes).unwrap(), vec![expect; bytes]);
+            assert_eq!(m.memory.read_u32(q + bytes as u32).unwrap(), 0x2a2a2a2a);
+        }
+    }
+}
+
+#[test]
+fn shader9_rejects_malformed_flow_and_unreadable_operands() {
+    let mut m = machine();
+    m.enable_gpu();
+    let p = page(&mut m);
+    let root = factory(&mut m, "d3d9.dll", "Direct3DCreate9", &[32]);
+    let out = p + 64;
+    assert_eq!(method(&mut m, root, 16, &[0, 1, 0, 32, p, out]), 0);
+    let dev = m.memory.read_u32(out).unwrap();
+    let bad = 0x8876086c;
+    let create = |m: &mut Machine, suffix: &[u32]| {
+        // A complete color write before the malformed instruction must not
+        // allow a truncated or recursive program through the decoder.
+        let words = [0xffff0300, 0x02000001, 0x800f0800, 0xa0e40000];
+        for (i, t) in words
+            .into_iter()
+            .chain(suffix.iter().copied())
+            .chain([0xffff])
+            .enumerate()
+        {
+            m.memory.write_u32(p + 128 + 4 * i as u32, t).unwrap();
+        }
+        method(m, dev, 106, &[p + 128, out])
+    };
+    for suffix in [
+        &[0x01000028, 0xe0e40800][..], // if without endif
+        &[42],
+        &[44],
+        &[43],                         // else, break, endif outside their blocks
+        &[0x01000026, 0xf0e40000, 29], // rep / endloop mismatch
+        &[0x01000019, 0xa0e41000],     // call without a label
+        &[
+            0x01000019, 0xa0e41000, 28, 0x0100001e, 0xa0e41000, 0x01000019, 0xa0e41000, 28,
+        ],
+        &[0x02000001, 0x800f0800, 0xa0e400e0], // c224
+        &[0x03000042, 0x800f0000, 0x80e40000, 0xa0e40800], // sampler with no dcl
+        &[0x0200001f, 0x90000000, 0xa00f0810], // s16
+        &[0x7ffffffe],
+    ] {
+        assert_eq!(create(&mut m, suffix), bad, "{suffix:x?}");
+        assert_eq!(m.memory.read_u32(out).unwrap(), 0);
+    }
+    assert_eq!(method(&mut m, dev, 106, &[u32::MAX - 1, out]), bad);
+    assert_eq!(
+        create(
+            &mut m,
+            &[0x05000030, 0xf00f0000, 2, 0, 1, 0, 0x0200001b, 0xf0e40800, 0xf0e40000, 44, 29]
+        ),
+        0
+    );
+}
+
+#[test]
+fn shader9_mrt_ownership_and_sampler_boundaries() {
+    let mut m = machine();
+    m.enable_gpu();
+    let p = page(&mut m);
+    let root = factory(&mut m, "d3d9.dll", "Direct3DCreate9", &[32]);
+    let out = p + 64;
+    for (i, word) in [320, 240, 0, 1, 0, 0, 1, 0, 1].into_iter().enumerate() {
+        m.memory.write_u32(p + i as u32 * 4, word).unwrap();
+    }
+    assert_eq!(method(&mut m, root, 16, &[0, 1, 0, 32, p, out]), 0);
+    let dev = m.memory.read_u32(out).unwrap();
+    assert_eq!(method(&mut m, dev, 7, &[p + 128]), 0);
+    for (off, val) in [(196, 0xfffe0300), (204, 0xffff0300), (240, 4)] {
+        assert_eq!(m.memory.read_u32(p + 128 + off).unwrap(), val);
+    }
+    let bad = 0x8876086c;
+    assert_eq!(method(&mut m, dev, 23, &[320, 240, 1, 1, 21, 0, out, 0]), 0);
+    let tex = m.memory.read_u32(out).unwrap();
+    assert_eq!(method(&mut m, tex, 18, &[0, out]), 0);
+    let surf = m.memory.read_u32(out).unwrap();
+    assert_eq!(method(&mut m, dev, 37, &[3, surf]), 0);
+    assert_eq!(method(&mut m, dev, 37, &[2, surf]), bad);
+    assert_eq!(method(&mut m, dev, 37, &[4, surf]), bad);
+    assert_eq!(method(&mut m, dev, 38, &[3, out]), 0);
+    assert_eq!(m.memory.read_u32(out).unwrap(), surf);
+    assert_eq!(method(&mut m, surf, 2, &[]), 2);
+    assert_eq!(method(&mut m, dev, 37, &[3, 0]), 0);
+    assert_eq!(method(&mut m, dev, 38, &[3, out]), 0x88760866);
+    assert_eq!(m.memory.read_u32(out).unwrap(), 0);
+    assert_eq!(method(&mut m, surf, 2, &[]), 0);
+    for unit in [15, 257, 260] {
+        assert_eq!(method(&mut m, dev, 65, &[unit, tex]), 0);
+        assert_eq!(method(&mut m, dev, 69, &[unit, 5, 2]), 0);
+        assert_eq!(method(&mut m, dev, 68, &[unit, 5, out]), 0);
+        assert_eq!(m.memory.read_u32(out).unwrap(), 2);
+    }
+    for unit in [16, 256, 261, u32::MAX] {
+        assert_eq!(method(&mut m, dev, 65, &[unit, tex]), bad);
+        assert_eq!(method(&mut m, dev, 69, &[unit, 5, 2]), bad);
+    }
+    assert_eq!(method(&mut m, dev, 16, &[p]), 0);
+    assert_eq!(method(&mut m, tex, 2, &[]), 0);
 }

@@ -147,6 +147,126 @@ function shaders() {
     });
 }
 
+// The first draw uses a VS 3.0 relative constant and a COLOR0 varying with
+// different register numbers in the two stages. Only IF + two REP iterations
+// can turn the red vertices yellow using c223. SM1 uses implicit lengths.
+function shaderPipeline(profile) {
+  const legacy = profile === 'sm1';
+  return program({kernel32: ['Sleep','ExitProcess'], d3d9: ['Direct3DCreate9']},
+    ({emit,call,method,buf}) => {
+      const root=data+64, dev=data+68, vs=data+72, ps=data+76;
+      const words=(off,values)=>values.forEach((v,i)=>buf.writeUInt32LE(v,off+4*i));
+      words(0,[320,240,0,1,0,0,1,0,1]);
+      [[-1,-1], [0,-1], [-1,1]].forEach(([x,y],i)=>{
+        buf.writeFloatLE(x,80+16*i);
+        buf.writeFloatLE(y,84+16*i);
+        buf.writeUInt32LE(0xffff0000,92+16*i);
+      });
+      words(128,legacy ? [
+        0xfffe0101, 2,0xc00f0000,0x90e40000,0xa0e40000,
+        1,0xd00f0000,0x90e40001,0xffff,
+      ] : [
+        0xfffe0300,
+        0x0200001f,0x80000000,0x900f0000,
+        0x0200001f,0x8000000a,0x900f0001,
+        0x0200001f,0x80000000,0xe00f0000,
+        0x0200001f,0x8000000a,0xe00f0001,
+        0x0200002e,0xb0010000,0xa0000000, // mova a0.x,c0.x
+        0x04000002,0xe00f0000,0x90e40000,0xa0e42000,0xb0000000,
+        0x02000001,0xe00f0001,0x90e40001,0xffff,
+      ]);
+      words(240,profile === 'flow' ? [
+        0xffff0300,
+        0x02000001,0x800f0000,0xa0e40000, // mov r0,c0
+        0x01000019,0xa0e41000, // call l0
+        0x02000001,0x800f0800,0x80e40000,28,
+        0x0100001e,0xa0e41000,
+        0x0301005e,0xb00f1000,0xa05500df,0xa00000df, // setp_gt p0,c223.y,c223.x
+        0x0200001b,0xf0e40800,0xf0e4000f, // loop aL,i15
+        0x14000002,0x800f0000,0xb0001000,0x80e40000,0xa0e400df,
+        29,28,0xffff,
+      ] : legacy ? [
+        0xffff0104,1,0x800f0000,0x90c60000,0xffff, // mov r0,v0.zyxw
+      ] : [
+        0xffff0300,
+        0x0200001f,0x8000000a,0x900f0002,
+        0x02000001,0x800f001f,0x90e40002,
+        0x01000028,0xe0e4080f, // if b15
+        0x01000026,0xf0e4000f, // rep i15
+        0x03000002,0x800f001f,0x80e4001f,0xa0e400df,
+        39,42,
+        0x02000001,0x800f001f,0xa0e40000,
+        43,0x02000001,0x800f0800,0x80e4001f,0xffff,
+      ]);
+      words(384,[0x3f800000,0,0,0,0x3f800000,0,0,0,0,0x3f000000,0,0,2,0,0,0,1]);
+      call('Direct3DCreate9',32);
+      emit(...store(root));
+      method(root,16,0,1,0,32,data,dev);
+      method(dev,91,data+128,vs);
+      method(dev,106,data+240,ps);
+      method(dev,92,mem(vs));
+      method(dev,107,mem(ps));
+      method(dev,94,0,data+384,2);
+      method(dev,109,223,data+416,1);
+      method(dev,111,15,data+432,1);
+      method(dev,113,15,data+448,1);
+      method(dev,43,0,0,1,0xff000000,0,0);
+      method(dev,41);
+      method(dev,89,0x42);
+      method(dev,83,4,1,data+80,16);
+      method(dev,42);
+      method(dev,17,0,0,0,0);
+      call('Sleep',1200);
+      call('ExitProcess',0);
+    });
+}
+
+// First pass writes green to the backbuffer and a vertical gradient to RT1.
+// The second pass reads the latter through s15 into the right half only.
+function shaderTargets() {
+  return program({kernel32:['Sleep','ExitProcess'],d3d9:['Direct3DCreate9']},({call,method,emit,buf})=>{
+    const root=data+48,dev=data+52,tex=data+56,surf=data+60,ps=data+64,read=data+68;
+    const words=(off,list)=>list.forEach((v,i)=>buf.writeUInt32LE(v,off+4*i));
+    words(0,[320,240,0,1,0,0,1,0,1]);
+    const one=0x3f800000;
+    for (let i=0;i<4;++i) {
+      buf.writeFloatLE((i&1)*320-0.5,80+i*24);
+      buf.writeFloatLE((i>>1)*240-0.5,84+i*24);
+      words(88+i*24,[0,one,0x3f000000,(i>>1)*one]);
+    }
+    words(176,[0xffff0300,0x0200001f,0x80000005,0x900f0001,
+      0x05000051,0xa00f0000,0,0,one,one,
+      0x02000001,0x800f0800,0xa0d80000,
+      0x02000001,0x800f0801,0xa0e40000,
+      0x02000001,0x80010801,0x90550001,0xffff]);
+    words(272,[0xffff0300,0x0200001f,0x80000005,0x900f0001,
+      0x0200001f,0x90000000,0xa00f080f,
+      0x0300005f,0x800f0000,0x90e40001,0xa0e4080f,
+      0x02000001,0x800f0800,0x80e40000,0xffff]);
+    call('Direct3DCreate9',32);
+    emit(...store(root));
+    method(root,16,0,1,0,32,data,dev);
+    method(dev,23,320,240,1,1,21,0,tex,0);
+    method(tex,18,0,surf);
+    method(dev,106,data+176,ps);
+    method(dev,106,data+272,read);
+    method(dev,89,0x104);
+    method(dev,41);
+    method(dev,37,1,mem(surf));
+    method(dev,107,mem(ps));
+    method(dev,83,5,2,data+80,24);
+    method(dev,37,1,0);
+    method(dev,65,15,mem(tex));
+    method(dev,107,mem(read));
+    for(const i of [0,2])emit(0xc7,0x05,...bytes(data+80+i*24),...bytes(0x431f8000));
+    method(dev,83,5,2,data+80,24);
+    method(dev,42);
+    method(dev,17,0,0,0,0);
+    call('Sleep',1000);
+    call('ExitProcess',0);
+  });
+}
+
 function midiOutput() {
   return program({
     kernel32: ['Sleep', 'ExitProcess'],
@@ -328,6 +448,30 @@ try {
   }), [[0,0,0,255],[0,255,0,255]]);
   await wait('Exited (0)');
   console.log('Guest VS 2.0 position and PS 2.0 color passed in WebGL2.');
+  for (const [profile, expected, title] of [
+    ['sm3', [255,255,0,255], 'SM3 relative address, varying, IF, REP, i15/b15 and c223'],
+    ['sm1', [0,0,255,255], 'VS 1.1 + PS 1.4'],
+    ['flow', [0,255,0,255], 'SM3 CALL, LOOP, SETP and predicated ADD'],
+  ]) {
+    await load(profile + '.exe',shaderPipeline(profile));
+    await page.click('#run');
+    await wait('Sleeping');
+    assert.deepEqual(await page.locator('canvas').evaluate(c => {
+      const pixel = x => [...c.getContext('2d').getImageData(x,180,1,1).data];
+      return [pixel(40),pixel(200)];
+    }), [[0,0,0,255],expected]);
+    await wait('Exited (0)');
+    console.log(title + ' passed.');
+  }
+  await load('targets.exe',shaderTargets());
+  await page.click('#run');
+  await wait('Sleeping');
+  assert.deepEqual(await page.locator('canvas').evaluate(c=>{
+    const pixel=(x,y)=>[...c.getContext('2d').getImageData(x,y,1,1).data];
+    return [pixel(80,60),pixel(240,60),pixel(240,180)];
+  }),[[0,255,0,255],[64,0,255,255],[192,0,255,255]]);
+  await wait('Exited (0)');
+  console.log('D3D9 MRT oC1 sampled via s15 and TEXLDL passed.');
   // Observe the actual samples sent to the Web Audio destination.
   await page.evaluate(() => {
     const connect = AudioNode.prototype.connect;

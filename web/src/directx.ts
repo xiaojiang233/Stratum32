@@ -1,38 +1,69 @@
-// WebGL2 fixed-function and Shader Model 2 backend. The guest owns every texture and vertex.
-// The visible 2D canvas remains the input surface for both display modes.
+// The guest supplies checked numeric tokens, never GLSL source text.
+const samplerDecl = (start: number, count: number) =>
+  Array.from({ length: count }, (_, i) => 'uniform highp sampler2D img' + (i+start) + ';').join('\n');
+const registers = (stage: number) => `
+layout(std140) uniform Bank${stage} {
+  highp vec4 floats[${stage ? 224 : 256}];
+  highp ivec4 integers[16];
+  highp ivec4 booleans[4];
+} bank${stage};
+#define fc bank${stage}.floats
+#define ic bank${stage}.integers
+#define bc bank${stage}.booleans
+`;
+const locals = `
+  vec4 result=vec4(0.), addr=vec4(0.), pred=vec4(0.), r[32], v[16];
+  int fuel=4096;
+`;
+const attribs = (declare: boolean) => Array.from({length:16}, (_,i) =>
+  declare ? `layout(location=${i}) in vec4 attr${i};` : `v[${i}]=attr${i};`).join('\n');
 const vertex = (body: string) => `#version 300 es
+precision highp float;
+precision highp int;
+${body ? attribs(true)+registers(0)+samplerDecl(16,4) : `
 layout(location=0) in vec4 clip;
 layout(location=1) in vec4 bgra;
 layout(location=2) in vec2 uv;
 layout(location=3) in vec2 uv1;
-out vec4 diffuse;
-out vec2 tex;
-out vec2 tex1;
+`}
+out vec4 stageIO[10];
 out float eye;
-uniform vec4 vc[256];
 uniform float pointSize;
+uniform bool inverted;
 void main() {
   gl_PointSize=max(pointSize,1.0);
+  for(int i=0;i<10;++i)stageIO[i]=vec4(0.,0.,0.,1.);
   ${body ? `
-  vec4 result=vec4(0.), col=bgra.bgra, coord=vec4(uv,0.,1.), coord1=vec4(uv1,0.,1.);
-  vec4 r[12];
+  ${locals}
+  ${attribs(false)}
+  vec4 pointOut=vec4(1.),fogOut=vec4(-1.);
+  stageIO[8]=vec4(1.);
   ${body}
   gl_Position=vec4(result.xy,2.0*result.z-result.w,result.w);
-  diffuse=col; tex=coord.xy; tex1=coord1.xy; eye=result.w;
+  gl_PointSize=max(pointOut.x,1.0);
+  eye=fogOut.x<0.?result.w:fogOut.x;
   ` : `
   gl_Position = vec4(clip.xy,2.0*clip.z-clip.w,clip.w);
-  diffuse=bgra.bgra; tex=uv; tex1=uv1; eye=clip.w;
+  stageIO[8]=bgra.bgra;
+  stageIO[0]=vec4(uv,0.,1.);
+  stageIO[1]=vec4(uv1,0.,1.);
+  eye=clip.w;
   `}
+  if(inverted) gl_Position.y=-gl_Position.y;
 }`;
 const fragment = (body: string) => `#version 300 es
 precision highp float;
-in vec4 diffuse;
-in vec2 tex;
-in vec2 tex1;
+precision highp int;
+in vec4 stageIO[10];
+#define diffuse stageIO[8]
+#define tex stageIO[0].xy
+#define tex1 stageIO[1].xy
 in float eye;
-uniform vec4 pc[32];
-uniform sampler2D image;
-uniform sampler2D image1;
+uniform float surfaceHeight;
+uniform bool inverted;
+${body ? registers(1) : ''}
+${samplerDecl(0,body ? 16 : 2)}
+
 uniform bool textured;
 uniform bool textured1;
 uniform vec4 factor;
@@ -43,7 +74,10 @@ uniform ivec3 colorOp,alphaOp;
 uniform ivec3 colorOp1,alphaOp1;
 uniform int compare;
 uniform float ref;
-out vec4 pixel;
+layout(location=0) out vec4 pixel;
+layout(location=1) out vec4 target1;
+layout(location=2) out vec4 target2;
+layout(location=3) out vec4 target3;
 vec4 arg(int code,vec4 t,vec4 cur){
   int n=code & 15;
   vec4 v=n==2?t:(n==3?factor:(n==1?cur:diffuse));
@@ -64,18 +98,20 @@ vec4 combine(ivec3 op,vec4 t,vec4 cur) {
   return a*b;
 }
 void main(){
+  target1=target2=target3=vec4(0.);
   ${body ? `
-  vec4 result=vec4(0.), r[12];
+  ${locals}
+  vec4 tc[6], depthOut=vec4(0.);
   ${body}
   vec4 c=result;
   ` : `
   vec4 c=diffuse;
   if(textured){
-    vec4 t=texture(image,tex);
+    vec4 t=texture(img0,tex);
     c=vec4(combine(colorOp,t,diffuse).rgb,combine(alphaOp,t,diffuse).a);
   }
   if(textured1 && colorOp1.x!=1){
-    vec4 t1=texture(image1,tex1);
+    vec4 t1=texture(img1,tex1);
     c=vec4(combine(colorOp1,t1,c).rgb,combine(alphaOp1,t1,c).a);
   }
   `}
@@ -107,7 +143,12 @@ export class DirectX {
   private program!: WebGLProgram;
   private programs = new Map<string, WebGLProgram>();
   private shaders = ['', ''];
-  private constants = [new Float32Array(4 * 256), new Float32Array(4 * 32)];
+  // std140: 256/224 float4, 16 int4, 16 BOOLs packed into four ivec4.
+  // Preserve bits for signed integers, NaNs and boolean values.
+  private constants = [256,224].map(n => new Uint32Array(n * 4 + 80));
+  private banks: WebGLBuffer[];
+  private programmable: WebGLVertexArrayObject;
+  private boundAttrs = 0;
   private dirtyShaders = false;
   private dirtyConstants = false;
   private raster?: Uint32Array;
@@ -120,7 +161,15 @@ export class DirectX {
     });
     if (!gl) throw Error('WebGL2 is required for Direct3D.');
     this.gl = gl;
-    this.samplers = [gl.createSampler()!, gl.createSampler()!];
+    this.programmable = gl.createVertexArray()!;
+    this.banks = this.constants.map((values, i) => {
+      const buf = gl.createBuffer()!;
+      gl.bindBuffer(gl.UNIFORM_BUFFER, buf);
+      gl.bufferData(gl.UNIFORM_BUFFER, values, gl.DYNAMIC_DRAW);
+      gl.bindBufferBase(gl.UNIFORM_BUFFER, i, buf);
+      return buf;
+    });
+    this.samplers = Array.from({length:20}, () => gl.createSampler()!);
     this.samplers.forEach((sampler, unit) => gl.bindSampler(unit, sampler));
     this.selectProgram();
     this.fbo = gl.createFramebuffer()!;
@@ -162,8 +211,12 @@ export class DirectX {
     if (!gl.getProgramParameter(program, gl.LINK_STATUS))
       throw Error(gl.getProgramInfoLog(program) ?? 'link');
     gl.useProgram(program);
-    gl.uniform1i(gl.getUniformLocation(program, 'image'), 0);
-    gl.uniform1i(gl.getUniformLocation(program, 'image1'), 1);
+    for (let i = 0; i < this.samplers.length; ++i)
+      gl.uniform1i(gl.getUniformLocation(program, 'img'+i), i);
+    for (let stage = 0; stage < 2; ++stage) {
+      const index = gl.getUniformBlockIndex(program, 'Bank'+stage);
+      if (index !== gl.INVALID_INDEX) gl.uniformBlockBinding(program, index, stage);
+    }
     return program;
   }
   private selectProgram() {
@@ -222,13 +275,94 @@ export class DirectX {
       this.uniforms.set(name, this.gl.getUniformLocation(this.program, name)!);
     return this.uniforms.get(name)!;
   };
+  // WebGL's default framebuffer cannot take extra color attachments. While
+  // D3D9 binds RT1..3 alongside the backbuffer, stage RT0 in a renderbuffer.
+  // D3D9 texture coordinate (0,0) addresses the first uploaded row.
+  // Render that row at framebuffer y=0. Flip only the canvas copies.
+  private inverted = false;
+  private mirror = false;
+  private backColor?: WebGLRenderbuffer;
+  private depth?: WebGLRenderbuffer;
+  private depthSize = '';
+  private resolveMirror() {
+    if (!this.mirror) return;
+    const gl = this.gl, {width:w,height:h} = this.surface;
+    gl.disable(gl.SCISSOR_TEST);
+    gl.bindFramebuffer(gl.READ_FRAMEBUFFER,this.fbo);
+    gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER,null);
+    gl.blitFramebuffer(0,0,w,h,0,h,w,0,gl.COLOR_BUFFER_BIT,gl.NEAREST);
+    gl.bindFramebuffer(gl.FRAMEBUFFER,this.fbo);
+  }
+  private targets(w: number,h: number,ids: Uint32Array) {
+    const gl = this.gl;
+    this.resolveMirror();
+    this.mirror = false;
+    gl.bindFramebuffer(gl.FRAMEBUFFER,this.fbo);
+    for (let i=0;i<4;++i) {
+      const t = ids[i] ? this.textures.get(ids[i]) : null;
+      if (ids[i] && !t) throw Error('Missing D3D9 render target');
+      gl.framebufferTexture2D(gl.FRAMEBUFFER,gl.COLOR_ATTACHMENT0+i,gl.TEXTURE_2D,t ?? null,0);
+    }
+    this.inverted=ids.some(Boolean);
+    gl.frontFace(this.inverted ? gl.CW : gl.CCW);
+    if (!this.inverted) {
+      this.targetSize = null;
+      gl.bindFramebuffer(gl.FRAMEBUFFER,this.msaa?.target ?? null);
+      return;
+    }
+    this.targetSize=[w,h];
+    const key=w+'x'+h;
+    if (!this.depth) this.depth=gl.createRenderbuffer()!;
+    if (this.depthSize!==key) {
+      gl.bindRenderbuffer(gl.RENDERBUFFER,this.depth);
+      gl.renderbufferStorage(gl.RENDERBUFFER,gl.DEPTH_COMPONENT16,w,h);
+      this.depthSize=key;
+    }
+    gl.framebufferRenderbuffer(gl.FRAMEBUFFER,gl.DEPTH_ATTACHMENT,gl.RENDERBUFFER,this.depth);
+    if (!ids[0]) {
+      this.mirror=true;
+      if (!this.backColor) this.backColor=gl.createRenderbuffer()!;
+      gl.bindRenderbuffer(gl.RENDERBUFFER,this.backColor);
+      gl.renderbufferStorage(gl.RENDERBUFFER,gl.RGB8,w,h);
+      gl.framebufferRenderbuffer(gl.FRAMEBUFFER,gl.COLOR_ATTACHMENT0,gl.RENDERBUFFER,this.backColor);
+      gl.drawBuffers([gl.COLOR_ATTACHMENT0]);
+      gl.disable(gl.SCISSOR_TEST);
+      gl.bindFramebuffer(gl.READ_FRAMEBUFFER,null);
+      gl.blitFramebuffer(0,0,w,h,0,h,w,0,gl.COLOR_BUFFER_BIT,gl.NEAREST);
+      gl.bindFramebuffer(gl.FRAMEBUFFER,this.fbo);
+    }
+    gl.bindRenderbuffer(gl.RENDERBUFFER,null);
+    gl.drawBuffers(Array.from(ids,(id,i)=>i===0||id?gl.COLOR_ATTACHMENT0+i:gl.NONE));
+    if (gl.checkFramebufferStatus(gl.FRAMEBUFFER)!==gl.FRAMEBUFFER_COMPLETE)
+      throw Error('Incomplete D3D9 render target set');
+  }
+  private bindTexture(unit: number, id: number, s: number, t: number, mag: number, minMip: number) {
+    const gl = this.gl, sampler = this.samplers[unit];
+    const tex = this.textures.get(id);
+    if (id && !tex) throw Error('Missing texture ' + id.toString(16));
+    gl.activeTexture(gl.TEXTURE0 + unit);
+    gl.bindTexture(gl.TEXTURE_2D, tex ?? this.fallback);
+    const wrap = (mode: number) =>
+      mode === 3 ? gl.CLAMP_TO_EDGE : mode === 2 ? gl.MIRRORED_REPEAT : gl.REPEAT;
+    const min = (minMip & 255) === 2;
+    const mip = minMip >>> 8;
+    let filter: number = min ? gl.LINEAR : gl.NEAREST;
+    if (mip === 1) filter = min ? gl.LINEAR_MIPMAP_NEAREST : gl.NEAREST_MIPMAP_NEAREST;
+    if (mip === 2) filter = min ? gl.LINEAR_MIPMAP_LINEAR : gl.NEAREST_MIPMAP_LINEAR;
+    gl.samplerParameteri(sampler, gl.TEXTURE_WRAP_S, wrap(s));
+    gl.samplerParameteri(sampler, gl.TEXTURE_WRAP_T, wrap(t));
+    gl.samplerParameteri(sampler, gl.TEXTURE_MAG_FILTER, mag === 2 ? gl.LINEAR : gl.NEAREST);
+    gl.samplerParameteri(sampler, gl.TEXTURE_MIN_FILTER, filter);
+  }
   private draw(data: Uint32Array, i: number) {
     const gl = this.gl,
       u = this.u;
     if (this.dirtyShaders) this.selectProgram();
     if (this.dirtyConstants) {
-      if (this.shaders[0]) gl.uniform4fv(u('vc[0]'), this.constants[0]);
-      if (this.shaders[1]) gl.uniform4fv(u('pc[0]'), this.constants[1]);
+      for (let i = 0; i < 2; ++i) {
+        gl.bindBuffer(gl.UNIFORM_BUFFER, this.banks[i]);
+        gl.bufferSubData(gl.UNIFORM_BUFFER, 0, this.constants[i]);
+      }
       this.dirtyConstants = false;
     }
     const d = data.subarray(i, i + 41);
@@ -260,7 +394,9 @@ export class DirectX {
     void maxZBits;
     const floats = new Float32Array(data.buffer, data.byteOffset + i * 4, 41);
     const surfaceH = this.targetSize ? this.targetSize[1] : this.surface.height;
-    gl.viewport(x | 0, (surfaceH - y - h) | 0, w, h);
+    gl.uniform1f(u('surfaceHeight'), surfaceH);
+    gl.uniform1i(u('inverted'), this.inverted ? 1 : 0);
+    gl.viewport(x | 0, (this.inverted ? y : surfaceH - y - h) | 0, w, h);
     const state = this.raster;
     gl.uniform1f(u('pointSize'), state ? new Float32Array(state.buffer, state.byteOffset + 12, 1)[0] : 1);
     const params = state && fog ? new Float32Array(state.buffer, state.byteOffset + 36, 2) : null;
@@ -305,32 +441,25 @@ export class DirectX {
     gl.uniform3i(u('alphaOp'), d[27], d[28], d[29]);
     gl.uniform3i(u('colorOp1'), d[35], d[36], d[37]);
     gl.uniform3i(u('alphaOp1'), d[38], d[39], d[40]);
-    const tex = this.textures.get(handle);
-    if (handle && !tex) throw Error('Missing Direct3D texture ' + handle.toString(16));
-    gl.activeTexture(gl.TEXTURE0);
-    gl.bindTexture(gl.TEXTURE_2D, tex ?? this.fallback);
-    // Per-unit sampler state also works when two stages use one texture.
-    const wrap = (mode: number) =>
-      mode === 3 ? gl.CLAMP_TO_EDGE : mode === 2 ? gl.MIRRORED_REPEAT : gl.REPEAT;
-    for (let unit = 0; unit < 2; unit++) {
-      const sampler = this.samplers[unit];
-      const state = (index: number) => (d[index] >>> (unit * 16)) & 0xffff;
-      const min = (state(33) & 255) === 2;
-      const mip = state(33) >>> 8;
-      let filter: number = min ? gl.LINEAR : gl.NEAREST;
-      if (mip === 1) filter = min ? gl.LINEAR_MIPMAP_NEAREST : gl.NEAREST_MIPMAP_NEAREST;
-      if (mip === 2) filter = min ? gl.LINEAR_MIPMAP_LINEAR : gl.NEAREST_MIPMAP_LINEAR;
-      gl.samplerParameteri(sampler, gl.TEXTURE_WRAP_S, wrap(state(30)));
-      gl.samplerParameteri(sampler, gl.TEXTURE_WRAP_T, wrap(state(31)));
-      gl.samplerParameteri(sampler, gl.TEXTURE_MAG_FILTER, state(32) === 2 ? gl.LINEAR : gl.NEAREST);
-      gl.samplerParameteri(sampler, gl.TEXTURE_MIN_FILTER, filter);
+    for (let unit = 0; unit < 2; ++unit) {
+      const param = (i: number) => (d[i] >>> (unit * 16)) & 65535;
+      this.bindTexture(unit, unit ? handle1 : handle, param(30), param(31), param(32), param(33));
     }
-    gl.activeTexture(gl.TEXTURE1);
-    gl.bindTexture(gl.TEXTURE_2D, (handle1 && this.textures.get(handle1)) || this.fallback);
     gl.activeTexture(gl.TEXTURE0);
-    gl.bufferData(gl.ARRAY_BUFFER, data.subarray(i + 41, i + 41 + 9 * count), gl.STREAM_DRAW);
+    const slots = type >>> 8;
+    gl.bindVertexArray(slots ? this.programmable : null);
+    if (slots && this.boundAttrs !== slots) {
+      for (let n = 0; n < slots; ++n) {
+        gl.enableVertexAttribArray(n);
+        gl.vertexAttribPointer(n,4,gl.FLOAT,false,slots * 16,n * 16);
+      }
+      for (let n = slots; n < this.boundAttrs; ++n) gl.disableVertexAttribArray(n);
+      this.boundAttrs = slots;
+    }
+    const stride = slots ? slots * 4 : 9;
+    gl.bufferData(gl.ARRAY_BUFFER, data.subarray(i + 41, i + 41 + stride * count), gl.STREAM_DRAW);
     gl.drawArrays(
-      [0, gl.POINTS, gl.LINES, gl.LINE_STRIP, gl.TRIANGLES, gl.TRIANGLE_STRIP, gl.TRIANGLE_FAN][type],
+      [0, gl.POINTS, gl.LINES, gl.LINE_STRIP, gl.TRIANGLES, gl.TRIANGLE_STRIP, gl.TRIANGLE_FAN][type & 255],
       0,
       count,
     );
@@ -341,6 +470,12 @@ export class DirectX {
     while (i < data.length) {
       const op = data[i++];
       if (op === 1) {
+        if (this.targetSize) {
+          gl.deleteFramebuffer(this.fbo);
+          this.fbo = gl.createFramebuffer()!;
+        }
+        this.mirror=false;
+        this.inverted=false;
         this.multisample(0);
         this.raster = undefined;
         gl.disable(gl.SCISSOR_TEST);
@@ -358,13 +493,14 @@ export class DirectX {
         const [x, y, w, h] = data.subarray(i, i + 4);
         i += 4;
         gl.enable(gl.SCISSOR_TEST);
-        gl.scissor(x, (this.targetSize?.[1] ?? this.surface.height) - y - h, w, h);
+        gl.scissor(x, this.inverted ? y : (this.targetSize?.[1] ?? this.surface.height) - y - h, w, h);
         gl.clearColor(...color(bg));
         gl.clearDepth(z);
         gl.depthMask(true);
         gl.clear((mask & 1 ? gl.COLOR_BUFFER_BIT : 0) | (mask & 2 ? gl.DEPTH_BUFFER_BIT : 0));
         gl.disable(gl.SCISSOR_TEST);
       } else if (op === 3) {
+        this.resolveMirror();
         if (this.msaa) {
           const {width: w, height: h} = this.surface;
           gl.bindFramebuffer(gl.READ_FRAMEBUFFER, this.msaa.target);
@@ -443,9 +579,16 @@ export class DirectX {
           f.set([2 * x - 1, 1 - 2 * y, 0, 1, 0, x, y, x, y], 41 + 9 * k);
         }
         this.draw(quad, 0);
-      } else if (op === 7) {
+      } else if (op === 19) {
+        this.targets(data[i],data[i+1],data.subarray(i+2,i+6));
+        i += 6;
+      } else if (op === 18) {
+        this.bindTexture(data[i], data[i+1], data[i+2], data[i+3], data[i+4], data[i+5]);
+        gl.activeTexture(gl.TEXTURE0);
+        i += 6;
+      } else if (op === 7 || op === 17) {
         this.draw(data, i - 1);
-        i += 40 + data[i + 1] * 9;
+        i += 40 + data[i + 1] * (op === 17 ? (data[i] >>> 8) * 4 : 9);
       } else if (op === 8) {
         const id = data[i++],
           w = data[i++],
@@ -475,8 +618,12 @@ export class DirectX {
         i += Math.ceil(length / 4);
         this.dirtyShaders = true;
       } else if (op === 11) {
-        const stage = data[i++], first = data[i++] * 4, length = data[i++] * 4;
-        this.constants[stage].set(new Float32Array(data.buffer, data.byteOffset + i * 4, length), first);
+        const index = data[i++], stage = index & 1;
+        const width = index >= 4 ? 1 : 4;
+        const dst = this.constants[stage];
+        const base = index < 2 ? 0 : dst.length - (index < 4 ? 80 : 16);
+        const first = base + data[i++] * width, length = data[i++] * width;
+        dst.set(data.subarray(i, i + length), first);
         i += length;
         this.dirtyConstants = true;
       } else if (op === 12) {

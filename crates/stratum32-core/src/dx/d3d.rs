@@ -27,7 +27,7 @@ pub(crate) struct Render {
     states: BTreeMap<u32, u32>,
     stages: BTreeMap<(u32, u32), u32>,
     matrices: BTreeMap<u32, [f32; 16]>,
-    viewport: [u32; 6],
+    pub(super) viewport: [u32; 6],
     pub(super) fvf: u32,
     pub(super) declarations: BTreeMap<u32, declaration::Declaration>,
     pub(super) declaration: u32,
@@ -38,28 +38,30 @@ pub(crate) struct Render {
     pub(super) shaders: shader::Shaders,
     pub(super) samples: u32,
     pub(super) indices: (u32, u32),
-    pub(super) textures: [u32; 2],
+    pub(super) textures: [u32; 20],
     pub(super) render_target: u32,
+    pub(super) extra_targets: [u32; 3],
     pub(super) depth_stencil: u32,
     scene: bool,
     pub fullscreen: bool,
 }
 impl Render {
-    fn bound_resources(&self) -> [u32; 9] {
+    fn bound_resources(&self) -> Vec<u32> {
         if self.api9 {
-            [
+            let mut held = vec![
                 self.stream.0,
                 self.indices.0,
-                self.textures[0],
-                self.textures[1],
                 self.render_target,
                 self.depth_stencil,
                 self.shaders.bound[0],
                 self.shaders.bound[1],
                 self.declaration,
-            ]
+            ];
+            held.extend(self.textures);
+            held.extend(self.extra_targets);
+            held
         } else {
-            [0; 9]
+            Vec::new()
         }
     }
 }
@@ -77,8 +79,9 @@ impl Machine {
         r.api9 = false;
         r.root = 0;
         r.render_target = 0;
+        r.extra_targets = [0; 3];
         r.depth_stencil = 0;
-        r.textures = [0; 2];
+        r.textures = [0; 20];
         r.stream = (0, 0);
         r.indices = (0, 0);
         r.width = 0;
@@ -129,6 +132,7 @@ impl Machine {
         r.height = h;
         r.viewport = [0, 0, w, h, 0, 1f32.to_bits()];
         r.render_target = 0;
+        r.extra_targets = [0; 3];
         r.depth_stencil = 0;
         if r.enabled {
             r.commands.extend([1, w, h]);
@@ -275,7 +279,7 @@ fn reset(m: &mut Machine, p: u32, nine: bool) -> Result<bool> {
     r.states.clear();
     r.stages.clear();
     r.matrices.clear();
-    r.textures = [0, 0];
+    r.textures = [0; 20];
     r.states.extend([
         (14, 1),
         (19, 2),
@@ -518,7 +522,7 @@ impl Render {
     // Combine adjacent quads with exactly the same GPU state. A clear, upload,
     // present, slice boundary or other command terminates the current batch.
     fn submit(&mut self, mut cmd: Vec<u32>) {
-        if cmd[1] != 5 || cmd[2] != 4 {
+        if cmd[0] != 7 || cmd[1] != 5 || cmd[2] != 4 {
             self.batch = None;
             self.commands.extend(cmd);
             return;
@@ -570,6 +574,19 @@ fn draw(m: &mut Machine, n: &str, a: &[u32]) -> Result<u32> {
             _ => return Err(format!("unsupported FVF {fvf:#x}")),
         }
     };
+    // Avoid sampling an attachment in the same draw, which is undefined
+    // in D3D and a WebGL feedback-loop error.
+    if r.api9 {
+        for target in std::iter::once(r.render_target)
+            .chain(r.extra_targets)
+            .filter(|&v| v != 0)
+        {
+            let owner = m.resource(target)?.owner;
+            if owner != 0 && r.textures.contains(&owner) {
+                return Ok(INVALID);
+            }
+        }
+    }
     let programmable = r.shaders.bound[0] != 0;
     if programmable && pre {
         return Ok(INVALID);
@@ -668,11 +685,41 @@ fn draw(m: &mut Machine, n: &str, a: &[u32]) -> Result<u32> {
         }
         return Err(format!("invalid stride {stride} FVF {fvf:#x}"));
     }
+    let plan = if let Some(inputs) = r.shaders.inputs() {
+        let Some(plan) =
+            declaration::fetch_plan(r.declarations.get(&r.declaration), fvf, layout, inputs)
+        else {
+            return Ok(INVALID);
+        };
+        plan
+    } else {
+        Vec::new()
+    };
+    // Units 0 and 1 travel in the legacy header. Remaining PS units and
+    // vertex samplers are only uploaded when referenced by a shader.
+    let sampled = r.shaders.samplers();
+    let extra: Vec<_> = r
+        .textures
+        .iter()
+        .enumerate()
+        .skip(2)
+        .filter(|(unit, _)| sampled & (1 << unit) != 0)
+        .map(|(unit, &id)| (unit as u32, id))
+        .collect();
+    for &(_, id) in &extra {
+        m.upload(id)?;
+    }
     m.upload(tex)?;
     m.upload(tex1)?;
     let r = &m.dx.render;
-    let mut cmd = Vec::with_capacity(41 + count as usize * 9);
-    cmd.extend([7, primitive, count, tex]);
+    let words = if programmable { plan.len() * 4 } else { 9 };
+    let mut cmd = Vec::with_capacity(41 + count as usize * words);
+    cmd.extend([
+        if programmable { 17 } else { 7 },
+        primitive | (plan.len() as u32) << 8,
+        count,
+        tex,
+    ]);
     cmd.extend(&r.viewport);
     // Wire format is decoded by web/src/directx.ts.
     for k in [7, 14, 23, 27, 19, 20, 15, 24, 25, 60, 28, 34, 36, 37] {
@@ -725,6 +772,12 @@ fn draw(m: &mut Machine, n: &str, a: &[u32]) -> Result<u32> {
             .checked_add(index.checked_mul(stride).ok_or("vertex overflow")?)
             .ok_or("vertex overflow")?;
         let src = m.memory.bytes(v, stride as usize)?;
+        if programmable {
+            for element in &plan {
+                cmd.extend(element.read(src));
+            }
+            continue;
+        }
         let word = |o: u32| u32::from_le_bytes(src[o as usize..o as usize + 4].try_into().unwrap());
         let f = |o| f32::from_bits(word(o));
         let pos = |n| f(layout.position + n);
@@ -743,16 +796,11 @@ fn draw(m: &mut Machine, n: &str, a: &[u32]) -> Result<u32> {
                 pos(8),
                 if layout.float4 { pos(12) } else { 1. },
             ];
-            if programmable {
-                position
-            } else {
-                r.transform(position)
-            }
+            r.transform(position)
         };
         cmd.extend(clip.map(f32::to_bits));
         cmd.push(layout.color.map(word).unwrap_or(0xffffffff));
         let uv0 = match layout.uv[0] {
-            Some(o) if programmable => [f(o), f(o + 4)],
             Some(o) => r.uv(f(o), f(o + 4), pre),
             None => [0., 0.],
         };
@@ -762,6 +810,18 @@ fn draw(m: &mut Machine, n: &str, a: &[u32]) -> Result<u32> {
     }
     let r = &mut m.dx.render;
     if r.enabled {
+        for (unit, id) in extra {
+            let state = |k| r.stages.get(&(unit, k)).copied().unwrap_or(0) & 255;
+            r.commands.extend([
+                18,
+                unit,
+                id,
+                state(13),
+                state(14),
+                state(16),
+                state(17) | (state(18) << 8),
+            ]);
+        }
         r.submit(cmd);
     }
     // D3D9 must release the old binding before clearing the handle.

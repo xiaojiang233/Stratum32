@@ -5,6 +5,14 @@ use d3d::{display_format, words};
 
 const UNAVAILABLE: u32 = 0x8876_086a;
 
+fn sampler(unit: u32) -> Option<u32> {
+    match unit {
+        0..=15 => Some(unit),
+        257..=260 => Some(unit - 257 + 16),
+        _ => None,
+    }
+}
+
 fn color(fmt: u32) -> bool {
     matches!(
         fmt,
@@ -121,7 +129,25 @@ pub(super) fn invoke(m: &mut Machine, kind: Interface, n: &str, a: &[u32]) -> Re
             }
             m.memory.bytes_mut(p, 304)?.fill(0);
             d3d::invoke(m, kind, n, a)?;
-            m.memory.write_u32(p + 240, 1)?; // NumSimultaneousRTs
+            // D3DCAPS9 follows the common D3D8 prefix. Advertise shader
+            // profiles only for a host that actually consumes GPU commands.
+            if m.dx.render.enabled {
+                words(m, p + 196, &[0xfffe0300, 256, 0xffff0300, 8f32.to_bits()])?;
+                m.memory.write_u32(p + 236, 0x3ff)?; // DeclTypes through FLOAT16_4
+                m.memory.write_u32(p + 240, 4)?;
+                words(
+                    m,
+                    p + 248,
+                    &[
+                        1, 24, 32, 4, // VS20Caps
+                        0x1b, 24, 32, 4,
+                        512, // PS20Caps: derivatives, predication, arbitrary swizzle
+                        0x03030300, 65535, 65535, 512, 512,
+                    ],
+                )?;
+            } else {
+                m.memory.write_u32(p + 240, 1)?;
+            }
         }
         (D3d9, "CreateDevice") if a[2] != 1 => return Ok(UNAVAILABLE),
         (Device9, "GetCreationParameters") => {
@@ -176,7 +202,7 @@ pub(super) fn invoke(m: &mut Machine, kind: Interface, n: &str, a: &[u32]) -> Re
             return declaration::invoke(m, n, a)
         }
         (Device9, "SetFVF") => {
-            if !matches!(a[1] & 14, 2 | 4) || (a[1] >> 8) & 15 > 2 {
+            if !matches!(a[1] & 14, 2 | 4) || (a[1] >> 8) & 15 > 8 {
                 return Ok(INVALID);
             }
             bind(m, r.declaration, 0)?;
@@ -196,15 +222,15 @@ pub(super) fn invoke(m: &mut Machine, kind: Interface, n: &str, a: &[u32]) -> Re
                 7 => 18,
                 _ => return Ok(UNAVAILABLE),
             };
-            if a[1] > 1 {
+            let Some(unit) = sampler(a[1]) else {
                 return Ok(INVALID);
-            }
+            };
             let method = if n == "SetSamplerState" {
                 "SetTextureStageState"
             } else {
                 "GetTextureStageState"
             };
-            return d3d::invoke(m, kind, method, &[h, a[1], key, a[3]]);
+            return d3d::invoke(m, kind, method, &[h, unit, key, a[3]]);
         }
         (Device9, "SetStreamSource") => {
             if a[1] != 0
@@ -236,9 +262,10 @@ pub(super) fn invoke(m: &mut Machine, kind: Interface, n: &str, a: &[u32]) -> Re
         }
         (Device9, "GetIndices") => return give_ref(m, r.indices.0, a[1]),
         (Device9, "SetTexture" | "GetTexture") => {
-            let Some(&old) = r.textures.get(a[1] as usize) else {
+            let Some(unit) = sampler(a[1]) else {
                 return Ok(INVALID);
             };
+            let old = r.textures[unit as usize];
             if n == "GetTexture" {
                 return give_ref(m, old, a[2]);
             }
@@ -246,24 +273,77 @@ pub(super) fn invoke(m: &mut Machine, kind: Interface, n: &str, a: &[u32]) -> Re
                 return Ok(INVALID);
             }
             bind(m, old, a[2])?;
-            m.dx.render.textures[a[1] as usize] = a[2];
+            m.dx.render.textures[unit as usize] = a[2];
         }
         (Device9, "GetRenderTarget") => {
-            if a[1] != 0 || a[2] == 0 {
+            if a[1] >= 4 || a[2] == 0 {
                 return Ok(INVALID);
             }
-            return d3d::invoke(m, kind, n, &[h, a[2]]);
+            if a[1] == 0 {
+                return d3d::invoke(m, kind, n, &[h, a[2]]);
+            }
+            let target = r.extra_targets[a[1] as usize - 1];
+            if target == 0 {
+                m.memory.write_u32(a[2], 0)?;
+                return Ok(0x88760866); // D3DERR_NOTFOUND
+            }
+            return give_ref(m, target, a[2]);
         }
         (Device9, "SetRenderTarget") => {
-            if a[1] != 0
-                || !valid(m, a[2], Surface9)
-                || m.resource(a[2])?.usage & 1 == 0
-                || m.resource(a[2])?.level != 0
-            {
+            let (slot, rt) = (a[1] as usize, a[2]);
+            if slot >= 4 || (slot == 0 && rt == 0) || (rt != 0 && !valid(m, rt, Surface9)) {
                 return Ok(INVALID);
             }
-            bind(m, r.render_target, a[2])?;
-            return d3d::invoke(m, kind, n, &[h, a[2], 0]);
+            let mut targets = [
+                r.render_target,
+                r.extra_targets[0],
+                r.extra_targets[1],
+                r.extra_targets[2],
+            ];
+            let old = targets[slot];
+            targets[slot] = rt;
+            let mut dimensions = (r.width, r.height);
+            let mut ids = [0; 4];
+            for (i, &id) in targets.iter().enumerate() {
+                if id == 0 || id == r.back {
+                    if i != 0 && id != 0 {
+                        return Ok(INVALID);
+                    }
+                    continue;
+                }
+                let v = m.resource(id)?;
+                if v.usage & 1 == 0 || v.level != 0 || !matches!(v.fmt, 21..=26) {
+                    return Ok(INVALID);
+                }
+                ids[i] = if v.owner != 0 { v.owner } else { id };
+                if i == 0 {
+                    dimensions = (v.w, v.h)
+                }
+                if dimensions != (v.w, v.h) || ids[..i].contains(&ids[i]) {
+                    return Ok(INVALID);
+                }
+            }
+            if ids[0] == 0 && r.samples != 0 && ids[1..].iter().any(|&id| id != 0) {
+                return Ok(UNAVAILABLE);
+            }
+            // Upload dirty data before drawing. A lazy upload after rendering
+            // would overwrite the framebuffer contents on the first sample.
+            if ids[slot] != 0 {
+                m.upload(ids[slot])?;
+            }
+            bind(m, old, rt)?;
+            let r = &mut m.dx.render;
+            if slot == 0 {
+                r.render_target = rt;
+                r.viewport = [0, 0, dimensions.0, dimensions.1, 0, 1f32.to_bits()];
+            } else {
+                r.extra_targets[slot - 1] = rt;
+            }
+            if r.enabled {
+                r.batch = None;
+                r.commands.extend([19, dimensions.0, dimensions.1]);
+                r.commands.extend(ids);
+            }
         }
         (Device9, "SetDepthStencilSurface") => {
             if a[1] != 0 && (!valid(m, a[1], Surface9) || m.resource(a[1])?.usage & 2 == 0) {
