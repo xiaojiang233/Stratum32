@@ -10,8 +10,9 @@ out vec2 tex;
 out vec2 tex1;
 out float eye;
 uniform vec4 vc[256];
+uniform float pointSize;
 void main() {
-  gl_PointSize=1.0;
+  gl_PointSize=max(pointSize,1.0);
   ${body ? `
   vec4 result=vec4(0.), col=bgra.bgra, coord=vec4(uv,0.,1.), coord1=vec4(uv1,0.,1.);
   vec4 r[12];
@@ -37,6 +38,7 @@ uniform bool textured1;
 uniform vec4 factor;
 uniform vec4 fog;
 uniform vec2 rangeZ;
+uniform vec2 fogParams;
 uniform ivec3 colorOp,alphaOp;
 uniform ivec3 colorOp1,alphaOp1;
 uniform int compare;
@@ -81,7 +83,12 @@ void main(){
   if(compare==1 || (compare==2 && a>=ref) || (compare==3 && a!=ref) ||
      (compare==4 && a>ref) || (compare==5 && a<=ref) ||
      (compare==6 && a==ref) || (compare==7 && a<ref))discard;
-  if(rangeZ.y>rangeZ.x && eye>1.0)
+  if(fogParams.x>0.0) {
+    float d=abs(eye)*fogParams.y;
+    float visibility=fogParams.x==2048.0 ? exp(-d) : fogParams.x==2049.0 ?
+      exp(-d*d) : (rangeZ.y-abs(eye))/(rangeZ.y-rangeZ.x);
+    c.rgb=mix(fog.rgb,c.rgb,clamp(visibility,0.,1.));
+  } else if(rangeZ.y>rangeZ.x && eye>1.0)
     c.rgb=mix(c.rgb,fog.rgb,clamp((eye-rangeZ.x)/(rangeZ.y-rangeZ.x),0.0,1.0));
   pixel=c;
 }`;
@@ -103,6 +110,7 @@ export class DirectX {
   private constants = [new Float32Array(4 * 256), new Float32Array(4 * 32)];
   private dirtyShaders = false;
   private dirtyConstants = false;
+  private raster?: Uint32Array;
   private fallback: WebGLTexture;
   constructor() {
     const gl = this.surface.getContext('webgl2', {
@@ -252,7 +260,15 @@ export class DirectX {
     void maxZBits;
     const floats = new Float32Array(data.buffer, data.byteOffset + i * 4, 41);
     const surfaceH = this.targetSize ? this.targetSize[1] : this.surface.height;
-    gl.viewport(x, surfaceH - y - h, w, h);
+    gl.viewport(x | 0, (surfaceH - y - h) | 0, w, h);
+    const state = this.raster;
+    gl.uniform1f(u('pointSize'), state ? new Float32Array(state.buffer, state.byteOffset + 12, 1)[0] : 1);
+    const params = state && fog ? new Float32Array(state.buffer, state.byteOffset + 36, 2) : null;
+    gl.uniform2f(u('fogParams'), params?.[0] ?? 0, params?.[1] ?? 0);
+    if (state?.[4]) {
+      gl.enable(gl.SCISSOR_TEST);
+      gl.scissor(state[5] | 0, state[6] | 0, state[7], state[8]);
+    } else gl.disable(gl.SCISSOR_TEST);
     gl.depthRange(floats[8], floats[9]);
     if (depth) {
       gl.enable(gl.DEPTH_TEST);
@@ -326,6 +342,11 @@ export class DirectX {
       const op = data[i++];
       if (op === 1) {
         this.multisample(0);
+        this.raster = undefined;
+        gl.disable(gl.SCISSOR_TEST);
+        gl.disable(gl.CULL_FACE);
+        gl.frontFace(gl.CCW);
+        gl.colorMask(true, true, true, true);
         gl.bindFramebuffer(gl.FRAMEBUFFER, null);
         this.targetSize = null;
         this.surface.width = data[i++];
@@ -354,9 +375,28 @@ export class DirectX {
         const err = gl.getError();
         if (err) throw Error('WebGL error ' + err);
         onPresent(this.surface);
-      } else if (op === 4 || op === 13) {
+      } else if (op === 14) {
+        // Do not hold a view of guest memory across a WASM call or memory.grow.
+        this.raster = data.slice(i, i + 13);
+        const [mask, face, winding] = this.raster;
+        i += 13;
+        gl.colorMask(!!(mask & 1), !!(mask & 2), !!(mask & 4), !!(mask & 8));
+        gl.frontFace(winding);
+        if (face) {
+          gl.enable(gl.CULL_FACE);
+          gl.cullFace(face);
+        } else gl.disable(gl.CULL_FACE);
+      } else if (op === 15) {
+        const [id, level, x, y, w, h] = data.subarray(i, i + 6);
+        i += 6;
+        gl.bindTexture(gl.TEXTURE_2D, this.textures.get(id)!);
+        gl.texSubImage2D(gl.TEXTURE_2D, level, x, y, w, h, gl.RGBA, gl.UNSIGNED_BYTE,
+          new Uint8Array(data.buffer, data.byteOffset + 4 * i, 4 * w * h));
+        i += w * h;
+      } else if (op === 4 || op === 13 || op === 16) {
         const id = data[i++],
-          level = op === 13 ? data[i++] : 0,
+          level = op === 4 ? 0 : data[i++],
+          max = op === 16 ? data[i++] : level,
           w = data[i++],
           h = data[i++];
         const t = this.textures.get(id) ?? gl.createTexture()!;
@@ -364,7 +404,7 @@ export class DirectX {
         gl.bindTexture(gl.TEXTURE_2D, t);
         // Upload commands are ordered from level zero up. Partial chains
         // stay sampleable by limiting the highest accessible mip.
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAX_LEVEL, level);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAX_LEVEL, max);
         gl.texImage2D(
           gl.TEXTURE_2D,
           level,

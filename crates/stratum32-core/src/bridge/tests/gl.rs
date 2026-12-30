@@ -1,0 +1,99 @@
+use super::*;
+
+fn api(m: &mut Machine, dll: &str, name: &str, a: &[u32]) -> u32 {
+    let sp = m.cpu.regs[ESP];
+    let thunk = m.imports.bind(dll, name).unwrap();
+    for &x in a.iter().rev() {
+        m.cpu.push(&mut m.memory, x).unwrap();
+    }
+    m.cpu.push(&mut m.memory, 0x12345678).unwrap();
+    m.cpu.eip = thunk;
+    m.step().unwrap();
+    assert_eq!((m.cpu.eip, m.cpu.regs[ESP]), (0x12345678, sp), "{name}");
+    m.cpu.regs[EAX]
+}
+fn gl(m: &mut Machine, n: &str, a: &[u32]) -> u32 {
+    api(m, "opengl32.dll", n, a)
+}
+fn setup(m: &mut Machine, p: u32) -> (u32, u32) {
+    m.enable_gpu();
+    let dc = api(m, "user32.dll", "GetDC", &[0]);
+    assert_eq!(
+        api(m, "gdi32.dll", "DescribePixelFormat", &[dc, 1, 40, p]),
+        1
+    );
+    assert_eq!(m.memory.read_u32(p).unwrap(), 0x10028);
+    assert_eq!(api(m, "gdi32.dll", "ChoosePixelFormat", &[dc, p]), 1);
+    assert_eq!(api(m, "gdi32.dll", "SetPixelFormat", &[dc, 1, p]), 1);
+    assert_eq!(api(m, "gdi32.dll", "SetPixelFormat", &[dc, 1, p]), 0);
+    let rc = gl(m, "wglCreateContext", &[dc]);
+    assert_ne!(rc, 0);
+    assert_eq!(gl(m, "wglMakeCurrent", &[dc, rc]), 1);
+    (dc, rc)
+}
+#[test]
+fn wgl_lifetimes_extensions_matrix_stack_and_present() {
+    let mut m = machine();
+    let p = 0x16000;
+    let (dc, rc) = setup(&mut m, p);
+    m.memory.write(p, b"glMultiTexCoord2fARB\0").unwrap();
+    assert!(gl(&mut m, "wglGetProcAddress", &[p]) >= THUNK_BASE);
+    m.memory.write(p, b"glNonexistent\0").unwrap();
+    assert_eq!(gl(&mut m, "wglGetProcAddress", &[p]), 0);
+    assert_eq!(gl(&mut m, "wglGetCurrentContext", &[]), rc);
+    let args: Vec<u32> = [0f64, 2., 0., 2., -1., 1.]
+        .into_iter()
+        .flat_map(|v| [v.to_bits() as u32, (v.to_bits() >> 32) as u32])
+        .collect();
+    gl(&mut m, "glPushMatrix", &[]);
+    gl(&mut m, "glOrtho", &args);
+    gl(&mut m, "glGetFloatv", &[0xba6, p]);
+    assert_eq!(m.memory.read_u32(p + 48).unwrap(), (-1f32).to_bits());
+    gl(&mut m, "glPopMatrix", &[]);
+    gl(&mut m, "glPopMatrix", &[]);
+    assert_eq!(gl(&mut m, "glGetError", &[]), 0x504);
+    assert_eq!(gl(&mut m, "glGetError", &[]), 0);
+    assert_eq!(api(&mut m, "gdi32.dll", "SwapBuffers", &[dc]), 1);
+    assert_eq!(m.frame_count(), 1);
+    assert_eq!(m.take_gpu().last(), Some(&3));
+    assert_eq!(gl(&mut m, "wglMakeCurrent", &[0, 0]), 1);
+    assert_eq!(gl(&mut m, "wglGetCurrentDC", &[]), 0);
+    assert_eq!(gl(&mut m, "wglDeleteContext", &[rc]), 1);
+    assert_eq!(gl(&mut m, "wglMakeCurrent", &[dc, rc]), 0);
+}
+#[test]
+fn checked_indexed_arrays_do_not_emit_partial_draws() {
+    let mut m = machine();
+    let p = 0x16000;
+    setup(&mut m, p);
+    m.take_gpu();
+    for i in 0..3 {
+        m.memory
+            .write_u32(p + 12 * i, (i as f32).to_bits())
+            .unwrap();
+        m.memory.write_u32(p + 12 * i + 4, 0).unwrap();
+        m.memory.write(p + 12 * i + 8, &[255, 0, 0, 255]).unwrap();
+    }
+    m.memory.write(p + 64, &[2, 0, 1, 0, 0, 0]).unwrap();
+    gl(&mut m, "glEnableClientState", &[0x8074]);
+    gl(&mut m, "glEnableClientState", &[0x8076]);
+    gl(&mut m, "glVertexPointer", &[2, 0x1406, 12, p]);
+    gl(&mut m, "glColorPointer", &[4, 0x1401, 12, p + 8]);
+    gl(&mut m, "glDrawElements", &[4, 3, 0x1403, p + 64]);
+    let cmd = m.take_gpu();
+    assert_eq!(&cmd[14..17], &[7, 4, 3]);
+    assert_eq!(cmd[55], 2f32.to_bits());
+    assert_eq!(cmd[57], 0.5f32.to_bits());
+    assert_eq!(cmd[59], 0xffff0000);
+    m.memory.write_u32(p + 68, u32::MAX).unwrap();
+    gl(&mut m, "glDrawElements", &[4, 2, 0x1405, p + 64]);
+    assert_eq!(gl(&mut m, "glGetError", &[]), 0x502);
+    assert!(m.take_gpu().is_empty());
+    gl(
+        &mut m,
+        "glTexImage2D",
+        &[0xde1, 0, 3, 4, 4, 0, 0x1907, 0x1401, u32::MAX],
+    );
+    assert_eq!(gl(&mut m, "glGetError", &[]), 0x502);
+    assert!(m.take_gpu().is_empty());
+}

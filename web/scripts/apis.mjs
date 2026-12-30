@@ -8,6 +8,40 @@ import { bytes, data, mem, store, program } from './pe-fixture.mjs';
 import { chromium } from 'playwright-core';
 import { preview } from 'vite';
 
+// A Windows program using the opengl32 and GDI imports. The first row of the
+// 1x2 RGB texture is green, followed by one padding byte, then red.
+function glQuad() {
+  return program({
+    kernel32: ['Sleep','ExitProcess'], user32:['GetDC'],
+    gdi32: ['ChoosePixelFormat','SetPixelFormat','SwapBuffers'],
+    opengl32:['wglCreateContext','wglMakeCurrent','glEnable','glTexImage2D',
+      'glBegin','glTexCoord2f','glVertex2f','glEnd','glGetError'],
+  }, ({call,buf,emit})=>{
+    const dc=data+48, pixel=data+64;
+    buf.set([40,0,1,0,37,0,0,0,0,24]);
+    buf.set([0,255,0,0x55,255,0,0],64);
+    call('GetDC',0);
+    emit(...store(dc));
+    call('ChoosePixelFormat',mem(dc),data);
+    call('SetPixelFormat',mem(dc),[0x50],data);
+    call('wglCreateContext',mem(dc));
+    call('wglMakeCurrent',mem(dc),[0x50]);
+    call('glEnable',0xde1);
+    call('glTexImage2D',0xde1,0,3,1,2,0,0x1907,0x1401,pixel);
+    call('glBegin',7);
+    const one=0x3f800000, neg=0xbf800000;
+    for(const [u,v] of [[0,0],[1,0],[1,1],[0,1]]) {
+      call('glTexCoord2f',u?one:0,v?one:0);
+      call('glVertex2f',u?one:neg,v?one:neg);
+    }
+    call('glEnd');
+    call('SwapBuffers',mem(dc));
+    call('Sleep',900);
+    call('glGetError');
+    call('ExitProcess',[0x50]);
+  });
+}
+
 function triangle(ex = false, declared = false) {
   const create = ex ? 'Direct3DCreate9Ex' : 'Direct3DCreate9';
   return program({ kernel32: ['Sleep', 'ExitProcess'], d3d9: [create] },
@@ -238,6 +272,17 @@ try {
   }
   await page.goto(server.resolvedUrls.local[0] + '?demo=hello&jit=1');
   await wait('Ready');
+  await load('opengl.exe', glQuad());
+  await page.click('#run');
+  await wait('Sleeping');
+  assert.equal(await page.textContent('#display-tag'),'WebGL2');
+  const quad = await page.locator('canvas').evaluate(c=>{
+    const pixel = y => [...c.getContext('2d').getImageData(c.width/2,y,1,1).data];
+    return [pixel(c.height/4),pixel(3*c.height/4)];
+  });
+  assert.ok(quad[0][0]>245 && quad[0][1]<10 && quad[1][0]<10 && quad[1][1]>245,JSON.stringify(quad));
+  await wait('Exited (0)');
+  console.log('WGL and OpenGL immediate quad with padded RGB rows passed in WebGL2.');
   await load('triangle.exe', triangle());
   await page.click('#run');
   await wait('Sleeping');

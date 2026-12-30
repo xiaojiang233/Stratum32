@@ -15,7 +15,7 @@ pub(crate) struct Render {
     pub(super) back: u32,
     pub(super) format: u32,
     pub frames: u64,
-    last_present_us: u64,
+    pub(super) last_present_us: u64,
     pub commands: Vec<u32>,
     last_gpu: Vec<u32>,
     pub(super) batch: Option<(usize, usize)>,

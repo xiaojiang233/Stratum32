@@ -4,6 +4,7 @@ mod d3d9;
 mod ddraw;
 mod declaration;
 mod ex;
+pub(crate) mod gl;
 mod resources;
 mod shader;
 mod sound;
@@ -78,6 +79,7 @@ pub(crate) struct DirectX {
     pub keys: [u8; 256],
     acquired: bool,
     pub render: d3d::Render,
+    gl: gl::Wgl,
     ddraw: ddraw::DDrawState,
     audio: sound::Audio,
 }
@@ -89,6 +91,7 @@ impl Default for DirectX {
             keys: [0; 256],
             acquired: false,
             render: Default::default(),
+            gl: Default::default(),
             ddraw: Default::default(),
             audio: Default::default(),
         }

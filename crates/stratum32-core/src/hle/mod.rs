@@ -28,6 +28,8 @@ pub(crate) fn is_builtin_dll(name: &str) -> bool {
             | "ntdll.dll"
             | "user32.dll"
             | "gdi32.dll"
+            | "opengl32.dll"
+            | "glu32.dll"
             | "advapi32.dll"
             | "msvcrt.dll"
             | "comctl32.dll"
@@ -51,6 +53,9 @@ pub(crate) fn is_builtin_dll(name: &str) -> bool {
 }
 
 pub(crate) fn signature(s: &Symbol) -> Option<(Abi, u32)> {
+    if let Some(n) = crate::dx::gl::argc(&s.dll, &s.name) {
+        return Some((Abi::Stdcall, n));
+    }
     match s.dll.as_str() {
         "advapi32.dll" => advapi32::argc(&s.name).map(|n| (Abi::Stdcall, n)),
         "d3d9.dll" | "d3d8.dll" | "ddraw.dll" | "dinput8.dll" | "dsound.dll" => {
@@ -110,6 +115,9 @@ pub(crate) fn invoke(m: &mut Machine, s: &Symbol, args: &[u32]) -> Result<Action
                 m.vfs.materialize(&m.vfs.resolve(&path))?;
             }
         }
+    }
+    if crate::dx::gl::argc(&s.dll, &s.name).is_some() {
+        return crate::dx::gl::invoke(m, &s.name, args).map(Action::Return);
     }
     match s.dll.as_str() {
         "advapi32.dll" => advapi32::invoke(m, &s.name, args).map(Action::Return),
