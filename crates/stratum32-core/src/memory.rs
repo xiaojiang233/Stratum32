@@ -187,6 +187,35 @@ impl Memory {
         Ok(true)
     }
 
+    // Synchronous host refill uses read-only views. Generated Wasm has
+    // no access to either view and stores only into private scratch.
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn jit_read_views(&self) -> (&[u8], &[u8]) {
+        (&self.data, &self.pages)
+    }
+
+    // Private Wasm scratch receives only the exact readable source. The
+    // destination is disjoint, writable and cannot invalidate executable code.
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn jit_copy_slices(
+        &mut self,
+        src: u32,
+        dst: u32,
+        bytes: usize,
+    ) -> Option<(&[u8], &mut [u8])> {
+        let s = self.range(src, bytes, READ).ok()?;
+        let d = self.range(dst, bytes, WRITE).ok()?;
+        if bytes == 0
+            || self.pages[d.start >> 12..=(d.end - 1) >> 12]
+                .iter()
+                .any(|p| p & EXEC != 0)
+        {
+            return None;
+        }
+        let [input, output] = self.data.get_disjoint_mut([s, d]).ok()?;
+        Some((input, output))
+    }
+
     /// Bulk forward REP STOS fill.
     pub(crate) fn rep_stos(
         &mut self,

@@ -4,7 +4,7 @@ mod emit;
 mod pages;
 
 use super::{BlockInterpreter, Cpu, CpuBackend, Memory, Result};
-use crate::cpu::Interpreter;
+use crate::cpu::{alu::DF, Interpreter, ECX, EDI, ESI};
 use pages::*;
 use std::{cell::Cell, rc::Rc, sync::Arc};
 use wasm_bindgen::prelude::*;
@@ -13,6 +13,24 @@ use wasm_bindgen::prelude::*;
 extern "C" {
     #[wasm_bindgen(catch, js_name = compileBlock)]
     fn compile(bytes: &[u8], scratch_pages: u32) -> std::result::Result<JsValue, JsValue>;
+
+    #[wasm_bindgen(catch, js_name = runCopy)]
+    fn run_copy(
+        block: &JsValue,
+        source: &[u8],
+        destination: &mut [u8],
+        count: u32,
+    ) -> std::result::Result<(), JsValue>;
+
+    #[wasm_bindgen(catch, js_name = runDemand)]
+    fn run_demand(
+        block: &JsValue,
+        header: &mut [u32],
+        output: &mut [u8],
+        guest: &[u8],
+        flags: &[u8],
+        budget: u32,
+    ) -> std::result::Result<u32, JsValue>;
 
     #[wasm_bindgen(catch, js_name = runBlock)]
     fn run(
@@ -24,7 +42,8 @@ extern "C" {
 }
 
 const HOT: u8 = 32;
-const MAX_COMPILED: usize = 512;
+pub(super) const COPY_MIN: u32 = 64;
+const MAX_COMPILED: usize = 2048;
 // Conservative cost model in guest instructions. Two copies for checked
 // contiguous data, four for gathered data. Slice tails don't count as churn.
 const SHORT_RUN: u32 = 128;
@@ -55,12 +74,13 @@ struct Profile {
     code: Option<JsValue>,
     x87: bool,
     frontier: usize,
-    refreshed: bool,
+    refreshes: u8,
+    demand: bool,
     pages: Pages,
 }
 
 impl Profile {
-    // Only taken direct back edges contribute to warmup. Already-hot
+    // Only taken direct back edges and calls contribute to warmup. Already-hot
     // entries can also resume from a slice boundary or checked miss.
     fn ready(&mut self, budget: u32) -> bool {
         if self.len == 0 || budget < self.len {
@@ -87,8 +107,21 @@ impl Profile {
     ) {
         // Rapid page churn can cost more in copies and host transitions
         // than interpreting the same micro-ops. Retry after a bounded pause.
-        let stalled = self.pages.observe(line);
-        let minimum = SHORT_RUN + bytes as u32 / BYTES_PER_OP;
+        let stalled = self.demand || self.pages.observe(line);
+        // A full scratch window with very few instructions per page is
+        // still expensive when filled lazily (e.g. sparse record scans).
+        let minimum = if self.demand && bytes >= 96 * 1024 {
+            SHORT_RUN + bytes as u32 / 160
+        } else if self.demand {
+            64 + bytes as u32 / 768
+        } else {
+            SHORT_RUN + bytes as u32 / BYTES_PER_OP
+        };
+        if !self.demand && line != INVALID && bytes >= 8 * 1024 && retired < minimum {
+            self.demand = true;
+            self.short_exits = 0;
+            return;
+        }
         if stalled
             && retired < minimum
             && budget >= SHORT_RUN
@@ -125,7 +158,7 @@ impl Sampling {
         self.interpreted = self.interpreted.saturating_add(n);
         if self.interpreted >= SAMPLE {
             if self.compiled < SAMPLE / 64 {
-                self.pause = 8 * SAMPLE;
+                self.pause = SAMPLE;
             }
             self.interpreted = 0;
             self.compiled = 0;
@@ -145,11 +178,58 @@ pub struct WasmJit {
     disabled: bool,
     stats: Rc<Cell<JitStats>>,
     data: Vec<u8>,
+    demand_data: Vec<u8>,
+    copies: [Option<JsValue>; 3],
 }
 
 impl WasmJit {
     pub fn counters(&self) -> Rc<Cell<JitStats>> {
         self.stats.clone()
+    }
+
+    // The three width-specialized kernels have no embedded guest addresses.
+    // Each REP iteration still costs a guest step, including at a slice cut.
+    fn copy(&mut self, cpu: &mut Cpu, mem: &mut Memory, budget: u32, id: usize) -> Option<u32> {
+        let block = &self.decoder.blocks[id];
+        let op = &block.ops[0];
+        if !matches!(op.k, super::Kind::RepMovs) || cpu.eflags & DF != 0 {
+            return None;
+        }
+        let width = op.w();
+        let n = cpu.regs[ECX].min(budget).min(65536 / width as u32);
+        if n < COPY_MIN {
+            return None;
+        }
+        let bytes = n as usize * width;
+        let (src, dst) = mem.jit_copy_slices(cpu.regs[ESI], cpu.regs[EDI], bytes)?;
+        let kernel = &mut self.copies[width.trailing_zeros() as usize];
+        let mut stats = self.stats.get();
+        if kernel.is_none() {
+            *kernel = compile(&emit::copy_module(width), SCRATCH_PAGES).ok();
+            stats.compiled += u64::from(kernel.is_some());
+        }
+        if !kernel
+            .as_ref()
+            .is_some_and(|code| run_copy(code, src, dst, n).is_ok())
+        {
+            self.disabled = true;
+            stats.failures += 1;
+            self.stats.set(stats);
+            return None;
+        }
+        cpu.regs[ESI] = cpu.regs[ESI].wrapping_add(bytes as u32);
+        cpu.regs[EDI] = cpu.regs[EDI].wrapping_add(bytes as u32);
+        cpu.regs[ECX] -= n;
+        if cpu.regs[ECX] == 0 {
+            cpu.eip = block.ips[1];
+        }
+        self.sampling.compiled = self.sampling.compiled.saturating_add(n);
+        stats.retired += u64::from(n);
+        stats.memory_ops += u64::from(n);
+        stats.calls += 1;
+        stats.staged += bytes as u64;
+        self.stats.set(stats);
+        Some(n)
     }
 
     fn clear_profiles(&mut self) {
@@ -229,6 +309,9 @@ impl CpuBackend for WasmJit {
         if reset {
             self.clear_profiles();
         }
+        if let Some(n) = self.copy(cpu, mem, budget, id) {
+            return Ok(n);
+        }
         while self.profiles.len() < self.decoder.blocks.len() {
             let ops = emit::prefix(&self.decoder.blocks[self.profiles.len()]);
             self.profiles.push(Profile {
@@ -240,12 +323,13 @@ impl CpuBackend for WasmJit {
                 code: None,
                 x87: false,
                 frontier: 0,
-                refreshed: false,
+                refreshes: 0,
+                demand: false,
                 pages: Pages::default(),
             });
         }
         let p = &mut self.profiles[id];
-        // The decoder increments hits on taken direct back edges. Arbitrary
+        // The decoder increments hits on direct back edges and calls. Arbitrary
         // slice starts and memory-miss continuations are not loop headers.
         if !self.disabled && p.hits >= HOT - 1 && p.ready(budget) {
             let mut stats = self.stats.get();
@@ -280,22 +364,46 @@ impl CpuBackend for WasmJit {
                 if p.x87 {
                     stage_x87(cpu, &mut header);
                 }
-                let direct = p.pages.contiguous(mem, &mut header);
-                let data = if let Some((start, len)) = direct {
-                    mem.bytes_mut(start, len)?
+                let (result, bytes, direct) = if p.demand {
+                    self.demand_data
+                        .resize(SCRATCH_PAGES as usize * 65536 - HEADER * 4, 0);
+                    let (guest, flags) = mem.jit_read_views();
+                    let result = run_demand(
+                        code,
+                        &mut header,
+                        &mut self.demand_data,
+                        guest,
+                        flags,
+                        budget,
+                    );
+                    (result, header[DEMAND_BYTES] as usize, false)
+                } else if let Some((start, len)) = p.pages.contiguous(mem, &mut header) {
+                    (
+                        run(code, &mut header, mem.bytes_mut(start, len)?, budget),
+                        len,
+                        true,
+                    )
                 } else {
                     p.pages.stage(mem, &mut header, &mut self.data);
-                    &mut self.data[..]
+                    (
+                        run(code, &mut header, &mut self.data, budget),
+                        self.data.len(),
+                        false,
+                    )
                 };
-                let bytes = data.len();
-                match run(code, &mut header, data, budget) {
+                match result {
                     Ok(n)
                         if n <= budget
-                            && (n > 0 || header[MISS] != INVALID || header[FP_EXIT] != 0) =>
+                            && (n > 0 || header[MISS] != INVALID || header[RETRY_OP] != 0) =>
                     {
                         if n > 0 {
-                            if direct.is_none() {
+                            if p.demand {
+                                Pages::commit_demand(mem, &self.demand_data, &header)?;
+                            } else if !direct {
                                 p.pages.commit(mem, &self.data, &header)?;
+                            }
+                            if !p.demand && n >= 512 {
+                                p.pages.age(&header);
                             }
                             cpu.regs.copy_from_slice(&header[..8]);
                             cpu.eip = header[8];
@@ -316,23 +424,23 @@ impl CpuBackend for WasmJit {
                             header[MISS],
                             n,
                             budget,
-                            if direct.is_some() { bytes / 2 } else { bytes },
+                            if direct { bytes / 2 } else { bytes },
                             &mut stats,
                         );
                         // A cold side of a loop may have been undecoded at
-                        // compile time. Allow one rebuild when that path
+                        // compile time. Allow bounded rebuilds when that path
                         // starts causing repeated exits. Never fetch ahead.
-                        if !p.refreshed
+                        if p.refreshes < 3
                             && p.short_exits >= 2
                             && header[MISS] == INVALID
-                            && header[FP_EXIT] == 0
+                            && header[RETRY_OP] == 0
                             && self.compiled < MAX_COMPILED
                             && self.decoder.lookup(cpu.eip).is_some_and(|id| {
                                 id >= p.frontier
                                     && !emit::prefix(&self.decoder.blocks[id]).is_empty()
                             })
                         {
-                            p.refreshed = true;
+                            p.refreshes += 1;
                             p.code = None;
                             p.hits = HOT - 1;
                             p.short_exits = 0;

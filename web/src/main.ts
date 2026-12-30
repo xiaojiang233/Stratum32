@@ -200,7 +200,11 @@ function updateRegisters() {
     cell.classList.toggle('on', on);
     cell.title = name + ' = ' + Number(on);
   }
-  el('steps').textContent = fmt.format(vm.steps) + (vm.steps === 1 ? ' step' : ' steps');
+  const steps = el('steps');
+  steps.textContent = fmt.format(vm.steps) + (vm.steps === 1 ? ' step' : ' steps');
+  const retired = vm.foreground_jit_retired;
+  steps.dataset.jitRetired = String(retired);
+  steps.title = jit.checked ? fmt.format(retired) + ' foreground steps in JIT since enabling' : '';
 }
 
 function controls() {

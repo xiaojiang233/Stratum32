@@ -1,5 +1,6 @@
 //! A bounded region of previously decoded basic blocks. Compiled code sees
 //! only the register header and validated page copies in private scratch.
+mod integer;
 mod memory;
 mod region;
 mod x87;
@@ -29,6 +30,7 @@ const RES: u32 = RHS + 1;
 const RAN: u32 = RES + 1;
 const ADDR: u32 = RAN + 1;
 const SLOT: u32 = ADDR + 1;
+const DISPATCH: u32 = SLOT + 1;
 
 fn slot(local: u32) -> MemArg {
     MemArg {
@@ -58,6 +60,12 @@ fn access(op: &Op) -> bool {
             | PushR
             | PushI
             | PopR
+            | Leave
+            | Ret
+            | CmovRM
+            | DivM
+            | ImulRM
+            | ShiftMI
             | FldM32
             | FldM64
             | FildM32
@@ -109,6 +117,24 @@ pub(super) fn prefix(block: &Block) -> &[Op] {
                     | IncM
                     | DecM
                     | NotR
+                    | ShiftRI
+                    | ShiftRC
+                    | ShiftMI
+                    | SetccR
+                    | DivR
+                    | DivM
+                    | ImulRR
+                    | ImulRM
+                    | ImulRRI
+                    | Cdq
+                    | CmovRR
+                    | CmovRM
+                    | PushM
+                    | CallRel
+                    | CallInd
+                    | JmpInd
+                    | Ret
+                    | Leave
             ) || x87::supports(op)
         })
         .count();
@@ -224,6 +250,11 @@ fn alu(f: &mut Function, op: &Op, reg: u32) {
             .i32_shl()
             .i32_or();
     }
+    szp(&mut i, sign_bit);
+}
+
+// Merge sign, zero and parity from the truncated RES into flags on the stack.
+fn szp(i: &mut InstructionSink, sign_bit: i32) {
     i.local_get(RES)
         .i32_const(sign_bit)
         .i32_shr_u()
@@ -248,8 +279,20 @@ fn alu(f: &mut Function, op: &Op, reg: u32) {
         .local_set(FLAGS);
 }
 
-fn instruction(f: &mut Function, op: &Op, previous: Option<&Op>, ip: u32, retired: u32, exit: u32) {
+fn instruction(
+    f: &mut Function,
+    op: &Op,
+    previous: Option<&Op>,
+    ip: u32,
+    next_ip: u32,
+    retired: u32,
+    exit: u32,
+) {
     use Kind::*;
+    // A zero shift is a no-op even for a memory operand in the reference tier.
+    if matches!(op.k, ShiftMI | ShiftRI) && op.imm & 31 == 0 {
+        return;
+    }
     let reg = GPR + u32::from(op.r);
     let mut i = f.instructions();
     if x87::supports(op) {
@@ -270,7 +313,7 @@ fn instruction(f: &mut Function, op: &Op, previous: Option<&Op>, ip: u32, retire
         if !reuse {
             memory::guard(&mut i, op, ip, retired, exit);
         }
-        if !matches!(op.k, PushR | PushI | PopR) {
+        if !matches!(op.k, PushR | PushI | PopR | Ret | Leave) {
             i.local_get(ACCESSES)
                 .i32_const(1)
                 .i32_add()
@@ -279,6 +322,51 @@ fn instruction(f: &mut Function, op: &Op, previous: Option<&Op>, ip: u32, retire
     }
     match op.k {
         Nop | JmpRel | JccRel | CountBranch => {}
+        ShiftRI | ShiftRC | ShiftMI => integer::shift(&mut i, op, reg),
+        DivR | DivM => integer::divide(&mut i, op, reg, ip, retired, exit),
+        ImulRR | ImulRM | ImulRRI => integer::imul(&mut i, op, reg),
+        SetccR => {
+            region::condition(&mut i, op.imm as u8);
+            i.i32_eqz().i32_eqz();
+            write_reg(&mut i, reg, 1);
+        }
+        CmovRR | CmovRM => {
+            // Even an untaken CMOV reads and checks its source.
+            if matches!(op.k, CmovRM) {
+                memory::load(&mut i, 4, false);
+            } else {
+                i.local_get(GPR + u32::from(op.b));
+            }
+            i.local_get(reg);
+            region::condition(&mut i, op.imm as u8);
+            i.select().local_set(reg);
+        }
+        Cdq => {
+            i.local_get(GPR)
+                .i32_const(31)
+                .i32_shr_s()
+                .local_set(GPR + crate::cpu::EDX as u32);
+        }
+        CallRel | CallInd | JmpInd | PushM => {
+            memory::transfer(&mut i, op, ip, next_ip, retired, exit)
+        }
+        Ret => {
+            memory::load(&mut i, 4, false);
+            i.local_set(IP)
+                .local_get(SP)
+                .i32_const(4 + op.imm as i32)
+                .i32_add()
+                .local_set(SP);
+        }
+        Leave => {
+            let bp = GPR + crate::cpu::EBP as u32;
+            memory::load(&mut i, 4, false);
+            i.local_get(bp)
+                .i32_const(4)
+                .i32_add()
+                .local_set(SP)
+                .local_set(bp);
+        }
         Carry => {
             i.local_get(FLAGS)
                 .i32_const(!CF as i32)
@@ -386,7 +474,11 @@ fn side_exit(i: &mut InstructionSink, ip: u32, retired: u32, exit: u32) {
 }
 
 pub(super) fn module(decoder: &BlockInterpreter, root: usize) -> Option<(Vec<u8>, bool)> {
-    let mut f = Function::new([(x87::LAST_I32, I32), (2, wasm_encoder::ValType::F64)]);
+    let mut f = Function::new([
+        (x87::LAST_I32, I32),
+        (2, wasm_encoder::ValType::F64),
+        (1, wasm_encoder::ValType::I64),
+    ]);
     for r in GPR..=LINKS {
         f.instructions().i32_const(0).i32_load(slot(r)).local_set(r);
     }
@@ -396,8 +488,31 @@ pub(super) fn module(decoder: &BlockInterpreter, root: usize) -> Option<(Vec<u8>
         i.i32_const(0).local_get(r).i32_store(slot(r));
     }
     i.local_get(RAN).end();
+    Some((finish(f), x87))
+}
+
+// Specialize a long forward REP MOVS for the decoded operand size. Rust
+// limits the iteration budget to a validated source and destination pair
+// fitting the two halves of scratch. The result is the copied byte count.
+pub(super) fn copy_module(width: usize) -> Vec<u8> {
+    let mut f = Function::new([(1, I32)]);
+    f.instructions()
+        .i32_const(65536)
+        .i32_const(0)
+        .local_get(BUDGET)
+        .i32_const(width as i32)
+        .i32_mul()
+        .local_tee(1)
+        .memory_copy(0, 0)
+        .local_get(1)
+        .end();
+    finish(f)
+}
+
+fn finish(f: Function) -> Vec<u8> {
     let mut types = TypeSection::new();
     types.ty().function([I32], [I32]);
+    types.ty().function([I32, I32, I32], [I32]);
     let mut imports = ImportSection::new();
     imports.import(
         "env",
@@ -410,10 +525,11 @@ pub(super) fn module(decoder: &BlockInterpreter, root: usize) -> Option<(Vec<u8>
             page_size_log2: None,
         },
     );
+    imports.import("env", "refill", wasm_encoder::EntityType::Function(1));
     let mut functions = FunctionSection::new();
     functions.function(0);
     let mut exports = ExportSection::new();
-    exports.export("run", ExportKind::Func, 0);
+    exports.export("run", ExportKind::Func, 1);
     let mut code = CodeSection::new();
     code.function(&f);
     let mut module = Module::new();
@@ -423,5 +539,5 @@ pub(super) fn module(decoder: &BlockInterpreter, root: usize) -> Option<(Vec<u8>
         .section(&functions)
         .section(&exports)
         .section(&code);
-    Some((module.finish(), x87))
+    module.finish()
 }

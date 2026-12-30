@@ -8,14 +8,15 @@ pub(super) const DIRTY: usize = 11;
 pub(super) const MISS: usize = 12;
 pub(super) const ACCESSES: usize = 13;
 pub(super) const LINKS: usize = 14;
-pub(super) const FP_EXIT: usize = 15;
+pub(super) const RETRY_OP: usize = 15;
 pub(super) const FP_STATUS: usize = 16;
 pub(super) const FP_VALID: usize = 17;
 pub(super) const FP_BASE: usize = 18; // eight f64s, aligned to 8
 pub(super) const FP_OPS: usize = FP_BASE + 16;
-pub(super) const TABLE: usize = FP_OPS + 2;
+pub(super) const DEMAND_BYTES: usize = FP_OPS + 1;
+pub(super) const TABLE: usize = DEMAND_BYTES + 1;
 pub(super) const SLOTS: usize = 256;
-pub(super) const ENTRY: usize = 4; // guest base, length | access, data offset, dirty
+pub(super) const ENTRY: usize = 4; // guest base, length | access, data offset, touched/dirty
 pub(super) const HEADER: usize = TABLE + SLOTS * ENTRY;
 pub(super) const SCRATCH_PAGES: u32 = 2;
 pub(super) const INVALID: u32 = u32::MAX;
@@ -30,6 +31,7 @@ const _: () = assert!(ENTRY == 4 && SLOTS.is_power_of_two() && WIDE_LIMIT > 0);
 struct Span {
     start: u32,
     size: u32,
+    idle: u8,
 }
 
 impl Span {
@@ -59,6 +61,7 @@ impl Pages {
         let new = Span {
             start: line,
             size: LINE,
+            idle: 0,
         };
         let page = line & !(PAGE - 1);
         let stalled = self.wide == WIDE_LIMIT;
@@ -122,6 +125,7 @@ impl Pages {
                 let candidate = Span {
                     start: addr,
                     size: PAGE,
+                    idle: 0,
                 };
                 if self.spans.iter().any(|s| s.entry() == candidate.entry()) {
                     break;
@@ -141,10 +145,38 @@ impl Pages {
         } else {
             self.wide += 1;
         }
-        self.spans.push(Span { start, size });
+        self.spans.push(Span {
+            start,
+            size,
+            idle: 0,
+        });
         if size == PAGE {
             self.last_dense = Some(start);
         }
+    }
+
+    // A multi-loop region can visit many pages over its lifetime while
+    // touching only a handful per call. Retire stale wide spans after
+    // several substantial, miss-free runs. No guest data survives a call.
+    pub fn age(&mut self, header: &[u32; HEADER]) {
+        if self.wide <= 2 || header[MISS] != INVALID {
+            return;
+        }
+        self.spans.retain_mut(|span| {
+            if span.size == LINE {
+                return true;
+            }
+            if header[span.entry() + 3] != 0 {
+                span.idle = 0;
+            } else {
+                span.idle += 1;
+            }
+            if span.idle >= 8 {
+                self.wide -= 1;
+                return false;
+            }
+            true
+        });
     }
 
     // For an entirely contiguous RW, non-executable range the JS bridge
@@ -197,6 +229,26 @@ impl Pages {
         }
     }
 
+    pub fn commit_demand(
+        mem: &mut Memory,
+        data: &[u8],
+        header: &[u32; HEADER],
+    ) -> crate::Result<()> {
+        if header[DIRTY] != 0 {
+            let used = header[DEMAND_BYTES] as usize / PAGE as usize;
+            for (&base, bytes) in header[TABLE..]
+                .iter()
+                .take(used)
+                .zip(data.as_chunks::<{ PAGE as usize }>().0)
+            {
+                if base & 1 != 0 {
+                    mem.write(base & !1, bytes)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn commit(
         &self,
         mem: &mut Memory,
@@ -207,7 +259,7 @@ impl Pages {
         if header[DIRTY] != 0 {
             for span in &self.spans {
                 let idx = span.entry();
-                if header[idx + 3] != 0 {
+                if header[idx + 3] & 1 != 0 {
                     let offset = header[idx + 2] as usize;
                     mem.write(span.start, &data[offset..][..span.size as usize])?;
                 }

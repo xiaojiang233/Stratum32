@@ -1,10 +1,12 @@
 //! Lower a bounded graph of decoded blocks to structured Wasm. Forward edges
-//! branch directly out of nested blocks. Back edges to the entry branch to the
-//! loop header. Other edges exit with a precise EIP for the next dispatch.
+//! branch directly out of nested blocks. Back edges re-enter through a bounded
+//! br_table, so a region can contain several loops and shared callees.
+//! No guest-provided address is ever used as a Wasm branch index.
 use super::*;
+use crate::cpu::block::UNLINKED;
 
-const MAX_BLOCKS: usize = 8;
-const MAX_OPS: usize = 128;
+const MAX_BLOCKS: usize = 64;
+const MAX_OPS: usize = 512;
 
 struct Node<'a> {
     block: &'a Block,
@@ -16,14 +18,32 @@ impl Node<'_> {
         self.block.ips[0]
     }
 
-    // Return the primary destination and, for Jcc, the fall-through.
-    fn targets(&self) -> (u32, Option<u32>) {
+    fn end(&self) -> u32 {
+        self.block.ips[self.ops.len()]
+    }
+
+    fn continuation(&self) -> Option<u32> {
+        matches!(self.ops.last()?.k, Kind::CallRel | Kind::CallInd).then(|| self.end())
+    }
+
+    // Include both sides of a branch and both callee and return site.
+    // Predicted indirect targets are rechecked on every transfer.
+    fn targets(&self) -> [Option<u32>; 4] {
+        use Kind::*;
         let last = self.ops.last().unwrap();
-        let end = self.block.ips[self.ops.len()];
+        let end = Some(self.end());
         match last.k {
-            Kind::JmpRel => (last.disp, None),
-            Kind::JccRel | Kind::CountBranch => (last.disp, Some(end)),
-            _ => (end, None),
+            JmpRel => [Some(last.disp), None, None, None],
+            JccRel | CountBranch | CallRel => [Some(last.disp), end, None, None],
+            CallInd | JmpInd => {
+                let [a, b, c] = self
+                    .block
+                    .indirect_targets
+                    .map(|ip| (ip != UNLINKED).then_some(ip));
+                [a, self.continuation(), b, c]
+            }
+            Ret => [None; 4],
+            _ => [end, None, None, None],
         }
     }
 }
@@ -37,8 +57,7 @@ fn collect(decoder: &BlockInterpreter, root: usize) -> Vec<Node<'_>> {
     let mut total = nodes[0].ops.len();
     let mut current = 0;
     while current < nodes.len() {
-        let (primary, fall) = nodes[current].targets();
-        for target in [Some(primary), fall].into_iter().flatten() {
+        for target in nodes[current].targets().into_iter().flatten() {
             if nodes.len() == MAX_BLOCKS || nodes.iter().any(|n| n.start() == target) {
                 continue;
             }
@@ -61,7 +80,7 @@ fn collect(decoder: &BlockInterpreter, root: usize) -> Vec<Node<'_>> {
 }
 
 // Same adjacent condition/inverse pairs as BlockInterpreter::cond_code.
-fn condition(i: &mut InstructionSink, cc: u8) {
+pub(super) fn condition(i: &mut InstructionSink, cc: u8) {
     match cc / 2 {
         0..=5 => {
             let mask = [OF, CF, ZF, CF | ZF, SF, PF][(cc / 2) as usize];
@@ -90,11 +109,7 @@ fn condition(i: &mut InstructionSink, cc: u8) {
 fn edge(i: &mut InstructionSink, nodes: &[Node], from: usize, target: u32, nested: u32) {
     let exit = (nodes.len() - from) as u32 + nested;
     i.i32_const(target as i32).local_set(IP);
-    let Some(to) = nodes
-        .iter()
-        .position(|n| n.start() == target)
-        .filter(|&to| to == 0 || to > from)
-    else {
+    let Some(to) = nodes.iter().position(|n| n.start() == target) else {
         i.br(exit);
         return;
     };
@@ -109,22 +124,28 @@ fn edge(i: &mut InstructionSink, nodes: &[Node], from: usize, target: u32, neste
     if from != to {
         i.local_get(LINKS).i32_const(1).i32_add().local_set(LINKS);
     }
-    i.br(if to == 0 {
-        exit - 1
+    if to <= from {
+        if nodes.len() > 1 {
+            i.i32_const(to as i32).local_set(DISPATCH);
+        }
+        i.br(exit - 1);
     } else {
-        (to - from - 1) as u32 + nested
-    });
+        i.br((to - from - 1) as u32 + nested);
+    }
 }
 
 pub(super) fn emit(f: &mut Function, decoder: &BlockInterpreter, root: usize) -> Option<bool> {
     let nodes = collect(decoder, root);
-    // A straight-line region exits on every dispatch. Entering JS, staging
-    // memory and compiling a module costs more than those few micro-ops.
+    // A large, frequently called subroutine can amortize the host
+    // crossing even without a back edge to the entry.
     let entry = nodes[0].start();
-    if !nodes.iter().any(|n| {
-        let (target, fall) = n.targets();
-        target == entry || fall == Some(entry)
-    }) {
+    let cycle = nodes.iter().any(|n| n.targets().contains(&Some(entry)));
+    if !cycle
+        && (nodes.iter().map(|n| n.ops.len()).sum::<usize>() < 96
+            || !nodes
+                .iter()
+                .any(|n| matches!(n.ops.last().unwrap().k, Kind::Ret)))
+    {
         return None;
     }
     let has_x87 = nodes.iter().any(|n| n.ops.iter().any(x87::supports));
@@ -132,8 +153,15 @@ pub(super) fn emit(f: &mut Function, decoder: &BlockInterpreter, root: usize) ->
         x87::begin(&mut f.instructions());
     }
     f.instructions().block(Empty).loop_(Empty);
-    for _ in 1..nodes.len() {
-        f.instructions().block(Empty);
+    if nodes.len() > 1 {
+        for _ in &nodes {
+            f.instructions().block(Empty);
+        }
+        let count = nodes.len() as u32;
+        f.instructions()
+            .local_get(DISPATCH)
+            .br_table(0..count, count + 1)
+            .end();
     }
     for (k, node) in nodes.iter().enumerate() {
         if k != 0 {
@@ -145,6 +173,7 @@ pub(super) fn emit(f: &mut Function, decoder: &BlockInterpreter, root: usize) ->
                 op,
                 node.ops[..index].last(),
                 node.block.ips[index],
+                node.block.ips[index + 1],
                 index as u32,
                 (nodes.len() - k) as u32,
             );
@@ -154,9 +183,38 @@ pub(super) fn emit(f: &mut Function, decoder: &BlockInterpreter, root: usize) ->
             .i32_const(node.ops.len() as i32)
             .i32_add()
             .local_set(RAN);
-        let (primary, fall) = node.targets();
-        if let Some(fall) = fall {
-            let last = node.ops.last().unwrap();
+        let last = node.ops.last().unwrap();
+        let exit = (nodes.len() - k) as u32;
+        match last.k {
+            Kind::Ret => {
+                // Stack data is authoritative, including a guest-modified
+                // return address. Only jump to known, decoded continuations.
+                for target in nodes.iter().filter_map(Node::continuation) {
+                    if nodes.iter().any(|n| n.start() == target) {
+                        i.local_get(IP).i32_const(target as i32).i32_eq().if_(Empty);
+                        edge(&mut i, &nodes, k, target, 1);
+                        i.end();
+                    }
+                }
+                i.br(exit);
+                continue;
+            }
+            Kind::CallInd | Kind::JmpInd => {
+                for target in node.block.indirect_targets {
+                    if nodes.iter().any(|n| n.start() == target) {
+                        i.local_get(IP).i32_const(target as i32).i32_eq().if_(Empty);
+                        edge(&mut i, &nodes, k, target, 1);
+                        i.end();
+                    }
+                }
+                i.br(exit);
+                continue;
+            }
+            _ => {}
+        }
+        let primary = node.targets()[0].unwrap();
+        if matches!(last.k, Kind::JccRel | Kind::CountBranch) {
+            let fall = node.end();
             if matches!(last.k, Kind::CountBranch) {
                 let ecx = GPR + crate::cpu::ECX as u32;
                 i.local_get(ecx);

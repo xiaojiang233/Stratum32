@@ -12,6 +12,37 @@ mod win2k;
 mod winsock;
 
 #[test]
+fn waking_another_thread_preserves_running_quantum() {
+    use crate::thread::{WaitKind, MAIN_TID, PREEMPT_STEPS, WAIT_TIMEOUT};
+    let mut m = machine();
+    let tid = m.spawn_thread(0, m.cpu.eip, 0).unwrap();
+    m.block_current(
+        Call {
+            label: "WaitForSingleObject".into(),
+            args: Vec::new(),
+            ret: m.cpu.eip,
+            next_sp: m.cpu.regs[ESP],
+        },
+        WaitKind::Objects {
+            handles: Vec::new(),
+            msg_queue: false,
+            wait_all: false,
+            deadline_us: Some(m.clock_us + 10),
+        },
+    );
+    assert!(m.switch_to_runnable().unwrap());
+    assert_eq!(m.sched.active_tid, tid);
+    m.sched.slice_steps = PREEMPT_STEPS - 1;
+    m.clock_us += 10;
+    m.wake_threads().unwrap();
+    assert_eq!(m.sched.active_tid, tid);
+    assert_eq!(m.sched.slice_steps, PREEMPT_STEPS - 1);
+    m.maybe_preempt().unwrap();
+    assert_eq!(m.sched.active_tid, MAIN_TID);
+    assert_eq!(m.cpu.regs[EAX], WAIT_TIMEOUT);
+}
+
+#[test]
 fn software_exception_searches_chain_and_applies_guest_context() {
     let mut m = machine();
     let p = call(&mut m, "VirtualAlloc", &[0, 4096, 0x3000, 0x40]);

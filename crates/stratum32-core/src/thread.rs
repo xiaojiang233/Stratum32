@@ -457,10 +457,15 @@ impl Machine {
                 self.try_satisfy_wait(tid, handles, *msg_queue, *wait_all, *deadline_us)
             {
                 if tid != self.sched.active_tid {
+                    // Completing a wait edits the other thread's saved context.
+                    // This isn't a scheduling turn: preserve the running thread's
+                    // quantum even when a backend returns early on a JIT miss.
                     let prev = self.sched.active_tid;
+                    let elapsed = self.sched.slice_steps;
                     self.swap_to(tid)?;
                     self.complete_call(wait.call, result);
                     self.swap_to(prev)?;
+                    self.sched.slice_steps = elapsed;
                 } else {
                     self.complete_call(wait.call, result);
                 }

@@ -95,7 +95,7 @@ npm run dev
 - **启动设置** 点击文件名，在 **Guest memory** 选择 Auto 或 64 MiB 到 1 GiB 的固定容量。在 **Launch arguments** 填启动参数，点 **Reset** 重新创建进程。Auto 按单文件 64 MiB、目录 512 MiB 分配。子进程使用相同容量，浏览器还需要为文件、图形和运行时留出空间。
 - **联网** 默认离线。点击文件名，可输入单个 HTTPS 源（例如 `https://registry.npmjs.org`）并按回车，仅允许该站点的 GET。也可勾选 **Full network access**，允许当前程序和子进程向任意 HTTP(S) 地址发请求、上传数据和跟随重定向，包括局域网和本机地址。网页仍受 CORS、混合内容、端口和本地网络策略约束，无法直接使用 TCP/UDP 套接字。
 - **撤销授权** 清空站点或取消勾选即可断网。重置、切换程序和新增挂载也会清除授权。程序可能把挂载数据写进 URL 或请求体，请只给可信程序授权。
-- **实验性 WASM JIT** 顶栏的 **JIT** 开关可在运行中切换后端，保留程序进度。首次默认关闭，使用 `BlockInterpreter`。浏览器会记住手动选择。打开链接时，`?jit=1` 或 `?jit=0` 优先于已保存的设置。热点循环支持跨块直连和常用 x87 浮点指令。稀疏访问每页先暂存 64 字节，密集访问可升级为 512 字节或整页，连续扫描会预取受检窗口。跨页操作数、写代码页等访问由解释器检查。
+- **实验性 WASM JIT** 顶栏的 **JIT** 开关可在运行中切换后端，保留程序进度。首次默认关闭，使用 `BlockInterpreter`。浏览器会记住手动选择。打开链接时，`?jit=1` 或 `?jit=0` 优先于已保存的设置。热点循环支持嵌套回边、跨块调用与返回、受检间接跳转和常用 x87 浮点指令。悬停在步数上可查看前台进程本次开启 JIT 后由编译代码执行的指令数。稀疏访问每页先暂存 64 字节，密集访问可升级为 512 字节或整页，连续扫描会预取受检窗口。频繁切换页面时可以按需装页。前向 REP MOVS 可在受检范围内批量复制，普通跨页操作数和写代码页仍经解释器检查。
 - **控制与调试**：**Run** (`F5`)、**Pause** (`F6`)、**Step** (`F10`)、**Reset** (`Shift+F5`)、**API Trace** 开关、**HEX/DEC** 寄存器进制切换、全屏切换。挂载目录时自动关闭 `API Trace` 以提高吞吐，并将不超过 256 KiB 的 `.cfg`/`.ini`/`.sav`/`.save`/`.dat` 运行时修改按目录名存入 `localStorage`。
 
 `npm run dev` 和 `npm run build` 都会先运行 `npm run wasm`，将绑定与 WASM 输出到 git 忽略的 `web/src/pkg/`。`web/scripts/wasm.mjs` 会优先使用项目内 `.tools/bin` 与 `.tools/node_modules/wasm-pack/binary`，再回退到 `PATH`。
@@ -130,6 +130,8 @@ npm run test:jit
 # 检查启动图、存档列表、选图、遭遇战和战场，可用 STRATUM32_RESOLUTION 指定初始桌面
 GAME_DIR="/path/to/ra2" npm run test:ra2
 GAME_DIR="/path/to/ra2" STRATUM32_JIT=1 npm run test:ra2
+# 固定输入，从启动跑到战场共约 92 亿步，每 2 亿步核对步数和寄存器
+GAME_DIR="/path/to/ra2" ROUNDS=2 npm run bench:ra2
 # 只验证主菜单，便于比较不同地图目录的启动时间与指令数
 GAME_DIR="/path/to/ra2" npm run test:ra2 -- --menu-only
 # PE32 经 WGL、OpenGL 和 DX9 真实调用 WebGL2，检查画布和客体读回的像素

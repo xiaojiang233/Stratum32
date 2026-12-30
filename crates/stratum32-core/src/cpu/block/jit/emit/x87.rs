@@ -3,7 +3,7 @@
 use super::*;
 use Kind::*;
 
-const STATUS: u32 = SLOT + 1;
+const STATUS: u32 = DISPATCH + 1;
 const VALID: u32 = STATUS + 1;
 const COUNT: u32 = VALID + 1;
 const DST: u32 = COUNT + 1;
@@ -118,7 +118,7 @@ pub(super) fn check(i: &mut InstructionSink, op: &Op, ip: u32, retired: u32, exi
     i.if_(Empty)
         .i32_const(0)
         .i32_const(1)
-        .i32_store(slot(GPR + pages::FP_EXIT as u32));
+        .i32_store(slot(GPR + pages::RETRY_OP as u32));
     side_exit(i, ip, retired, exit);
     i.end();
 }

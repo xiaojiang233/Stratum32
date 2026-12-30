@@ -7,8 +7,8 @@ use crate::{memory::Memory, Result};
 use iced_x86::{ConditionCode, Decoder, DecoderOptions, Instruction, Mnemonic, OpKind, Register};
 
 const MAX_BLOCK_OPS: usize = 64;
-const MAX_BLOCKS: usize = 16_384;
-const TABLE_LEN: usize = 32_768; // power of 2, <= 50% load factor
+const MAX_BLOCKS: usize = 65_536;
+const TABLE_LEN: usize = 2 * MAX_BLOCKS; // power of 2, <= 50% load factor
 const UNLINKED: u32 = u32::MAX;
 const NO_REG: u8 = 8;
 
@@ -326,6 +326,8 @@ enum Kind {
     ImulRR,
     ImulRM,
     ImulRRI,
+    DivR,
+    DivM,
     NegR,
     NotR,
     Cdq,
@@ -465,6 +467,20 @@ struct Block {
     ips: Vec<u32>, // length == ops.len() + 1; ips[ops.len()] == fallthrough ip
     taken_link: u32,
     fall_link: u32,
+    // Only a hint for the Wasm region builder. Neither tier dispatches
+    // an indirect branch without reading its actual operand.
+    #[cfg(target_arch = "wasm32")]
+    indirect_targets: [u32; 3],
+}
+
+#[cfg(target_arch = "wasm32")]
+impl Block {
+    fn record_target(&mut self, dest: u32) {
+        if !self.indirect_targets.contains(&dest) {
+            self.indirect_targets.rotate_right(1);
+            self.indirect_targets[0] = dest;
+        }
+    }
 }
 
 pub struct BlockInterpreter {
@@ -879,6 +895,16 @@ fn lower_fast(ins: &Instruction, data: &[u8]) -> Option<(Op, bool)> {
                 ));
             }
         }
+        Div if k0 == OpKind::Register => {
+            let (r, w) = gpr_low(ins.op0_register())?;
+            if w == 4 {
+                return Some((make(Kind::DivR, r, 0, 0, 0, 0), false));
+            }
+        }
+        Div if k0 == OpKind::Memory && mem_width(ins)? == 4 => {
+            let (b, ms, disp) = encode_mem(ins, false)?;
+            return Some((make(Kind::DivM, 0, b, ms, disp, 0), false));
+        }
         Imul if ins.op_count() >= 2 => {
             let (r0, w0) = gpr_low(ins.op0_register())?;
             if w0 != 4 {
@@ -1142,7 +1168,7 @@ fn lower_x87(ins: &Instruction) -> Option<(Op, bool)> {
 
 #[inline(always)]
 fn hash_ip(ip: u32) -> usize {
-    (ip.wrapping_mul(0x9e37_79b1) >> 17) as usize & (TABLE_LEN - 1)
+    (ip.wrapping_mul(0x9e37_79b1) >> (32 - TABLE_LEN.ilog2())) as usize
 }
 
 impl BlockInterpreter {
@@ -1269,6 +1295,8 @@ impl BlockInterpreter {
             ips,
             taken_link: UNLINKED,
             fall_link: UNLINKED,
+            #[cfg(target_arch = "wasm32")]
+            indirect_targets: [UNLINKED; 3],
         });
         self.insert(start_ip, id);
         Ok((id, did_reset))
@@ -1330,9 +1358,9 @@ impl BlockInterpreter {
         let (mut cur, _) = self.get_or_compile(mem, cpu.eip, thunk_limit)?;
         let mut gen = self.code_gen;
         'outer: while ran < budget {
-            // A generated loop needs a direct back edge. Don't profile
-            // every fall-through, call, return or suffix after a side exit.
-            let mut back_edge = false;
+            // Profile loop headers and call destinations, not arbitrary
+            // fall-throughs, returns, or suffixes after a side exit.
+            let mut candidate = false;
             let max_ops = (budget - ran) as usize;
             let ops_len = self.blocks[cur].ops.len();
             let count = max_ops.min(ops_len);
@@ -1604,6 +1632,24 @@ impl BlockInterpreter {
                             Ok(())
                         }
                     }
+                    Kind::DivR | Kind::DivM => {
+                        let divisor = if matches!(op.k, Kind::DivR) {
+                            Ok(cpu.regs[op.r as usize])
+                        } else {
+                            mem.read_u32(op.ea(&cpu.regs, cpu.fs_base))
+                        };
+                        divisor.and_then(|d| {
+                            if cpu.regs[EDX] >= d {
+                                // Return the committed prefix and retry at the exact
+                                // DIV to raise #DE through the reference interpreter.
+                                return Err("DIV needs precise exception".into());
+                            }
+                            let n = (u64::from(cpu.regs[EDX]) << 32) | u64::from(cpu.regs[EAX]);
+                            cpu.regs[EAX] = (n / u64::from(d)) as u32;
+                            cpu.regs[EDX] = (n % u64::from(d)) as u32;
+                            Ok(())
+                        })
+                    }
                     Kind::ImulRR | Kind::ImulRM | Kind::ImulRRI => {
                         lflags.flush(&mut cpu.eflags);
                         let pair: Result<(u32, u32)> = match op.k {
@@ -1821,7 +1867,7 @@ impl BlockInterpreter {
                         r
                     }
                     Kind::JmpRel => {
-                        back_edge = op.disp <= ip;
+                        candidate = op.disp <= ip;
                         cpu.eip = op.disp;
                         let link = self.blocks[cur].taken_link;
                         if link != UNLINKED {
@@ -1832,13 +1878,18 @@ impl BlockInterpreter {
                         Ok(())
                     }
                     Kind::JmpInd => {
-                        if op.r < 8 {
-                            cpu.eip = cpu.regs[op.r as usize];
-                            Ok(())
+                        let target = if op.r < 8 {
+                            Ok(cpu.regs[op.r as usize])
                         } else {
-                            let ea = op.ea(&cpu.regs, cpu.fs_base);
-                            mem.read_u32(ea).map(|d| cpu.eip = d)
-                        }
+                            mem.read_u32(op.ea(&cpu.regs, cpu.fs_base))
+                        };
+                        target.map(|dest| {
+                            cpu.eip = dest;
+                            #[cfg(target_arch = "wasm32")]
+                            {
+                                self.blocks[cur].record_target(dest);
+                            }
+                        })
                     }
                     Kind::JccRel | Kind::CountBranch => {
                         let take = if matches!(op.k, Kind::JccRel) {
@@ -1851,7 +1902,7 @@ impl BlockInterpreter {
                                 && (op.r == 0 || lflags.zf(cpu.eflags) == (op.r == 1))
                         };
                         if take {
-                            back_edge = op.disp <= ip;
+                            candidate = op.disp <= ip;
                             cpu.eip = op.disp;
                             let link = self.blocks[cur].taken_link;
                             if link != UNLINKED {
@@ -1871,6 +1922,7 @@ impl BlockInterpreter {
                         Ok(())
                     }
                     Kind::CallRel => {
+                        candidate = true;
                         wrote_mem = true;
                         let sp = cpu.regs[ESP].wrapping_sub(4);
                         mem.write_u32(sp, next_ip).map(|()| {
@@ -1885,6 +1937,7 @@ impl BlockInterpreter {
                         })
                     }
                     Kind::CallInd => {
+                        candidate = true;
                         wrote_mem = true;
                         let dest_res = if op.r < 8 {
                             Ok(cpu.regs[op.r as usize])
@@ -1897,6 +1950,10 @@ impl BlockInterpreter {
                             mem.write_u32(sp, next_ip).map(|()| {
                                 cpu.regs[ESP] = sp;
                                 cpu.eip = dest;
+                                #[cfg(target_arch = "wasm32")]
+                                {
+                                    self.blocks[cur].record_target(dest);
+                                }
                             })
                         })
                     }
@@ -1919,6 +1976,18 @@ impl BlockInterpreter {
                         stop_outer = true;
                         let w = op.w();
                         let ecx = cpu.regs[ECX];
+                        #[cfg(target_arch = "wasm32")]
+                        if ran != 0
+                            && stop_before.is_some()
+                            && matches!(op.k, Kind::RepMovs)
+                            && ecx.min(budget - ran) >= jit::COPY_MIN
+                            && cpu.eflags & DF == 0
+                        {
+                            // Stop at the first iteration, with preceding effects visible.
+                            cpu.eip = ip;
+                            lflags.flush(&mut cpu.eflags);
+                            return Ok(ran);
+                        }
                         if ecx == 0 {
                             cpu.eip = next_ip;
                             ran += 1;
@@ -2048,7 +2117,7 @@ impl BlockInterpreter {
                 }
                 cur = target_id;
             }
-            if back_edge
+            if candidate
                 && stop_before
                     .as_mut()
                     .is_some_and(|hook| hook(cur, budget - ran))

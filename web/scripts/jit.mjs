@@ -31,7 +31,7 @@ function state(vm) {
   return { regs: [...vm.registers()], steps: vm.steps, exit: vm.exit_code };
 }
 
-function compare(code, budgets, { writable = false, failures = 0, memory = false, links = false, minAccesses = 0, minX87 = 0 } = {}) {
+function compare(code, budgets, { writable = false, failures = 0, memory = false, links = false, minAccesses = 0, minX87 = 0, minRetired = 0, cooldown = false } = {}) {
   const ref = machine(code, 'interpreter', writable);
   const jit = machine(code, 'jit', writable);
   try {
@@ -49,6 +49,8 @@ function compare(code, budgets, { writable = false, failures = 0, memory = false
     }
     const [compiled, retired, errors, accesses, edges] = jit.jit_stats();
     assert.equal(errors, failures);
+    if (cooldown) assert.ok(jit.jit_stats()[8] > 0, 'expected repeated short exits to cool down');
+    assert.ok(retired >= minRetired, 'JIT retired only ' + retired + ' of ' + jit.steps);
     if (!failures) assert.ok(compiled && retired, 'did not execute generated Wasm');
     if (memory) assert.ok(accesses > 0, 'no compiled memory operations');
     if (minX87) assert.ok(jit.jit_stats()[9] >= minX87, "insufficient compiled x87 instructions");
@@ -461,6 +463,7 @@ function scanRegression() {
       assert.equal(errors, 0);
       assert.ok(calls > 0 && bytes < 128 * 1024 * 1024, 'excess staging for stride ' + stride);
       if (Math.abs(stride) <= 256) assert.ok(retired > 0.75 * jit.steps, 'low coverage for stride ' + stride);
+      if (stride === 1476) assert.ok(bytes < 20 * 1024 * 1024, 'sparse scan failed to cool down');
       if (body) assert.ok(fp > 5000, 'missing late-decoded x87 branch');
     } finally {
       ref.free();
@@ -536,7 +539,213 @@ function phaseChange() {
   }
 }
 
+function integerRegions() {
+  // Check the result and flags immediately after each count, including CL
+  // aliasing the destination, counts wider than a byte and masked zero.
+  for (const kind of [4, 5, 7]) {
+    for (const width of [8, 16, 32]) {
+      const prefix = width === 16 ? [0x66] : [];
+      const code = loop([0xb8, ...le32(0x80008083), 0x41, 0x39, 0xc8,
+        ...prefix, width === 8 ? 0xd2 : 0xd3, 0xc0 + kind * 8]);
+      compare([0x31, 0xc9, ...code], [501, ...Array(35).fill(5)]);
+    }
+  }
+  const cuts = [1024, 0, 1, 'step', 7, 514, 13, 5, 101];
+  compare(loop([0xb9, ...le32(0x80000005), 0xd3, 0xf9]), cuts);
+  compare(loop([0x8d, 0x7c, 0x24, 0xe0, 0xc7, 7, ...le32(0x80000001),
+    0xc1, 0x27, 1, 0x8b, 7, 0xc1, 0xe8, 31, 0xc1, 0xf8, 32]), cuts, {memory:true});
+  for (let cc = 0; cc < 16; cc++) {
+    compare(loop([0x40, 0x39, 0xd8, 0x0f, 0x90 + cc, 0xc2, 0x0f, 0x40 + cc, 0xd8]), cuts);
+  }
+  for (const op of [[0x0f, 0xaf, 0xc3], [0x6b, 0xc3, 0xfe], [0x0f, 0xaf, 0x07]]) {
+    compare(loop([0x8d, 0x7c, 0x24, 0xe0, 0xbb, ...le32(0x80000000), 0x89, 0x1f,
+      0xb8, ...le32(-1), ...op, 0x0f, 0x90, 0xc2]), cuts, { memory: true });
+  }
+  // DIV reads the original operands, even with EAX as the divisor.
+  for (const op of [[0xf7, 0xf0], [0xf7, 0x37]]) {
+    compare(loop([0x8d, 0x7c, 0x24, 0xe0, 0xb8, ...le32(0x80000005),
+      0xba, ...le32(7), 0x89, 7, ...op]), cuts, {memory:true});
+  }
+}
+
+function callRegions() {
+  const cuts = [5000, 0, 1, 'step', 7, 9, 2, 3, 1, 13, 19, 20, 4, 7, 29, 16];
+  // Two direct calls to one body, both return sites inside the same region.
+  const shared = [...loop([0xe8, ...le32(7), 0xe8, ...le32(2)]), 0x40, 0xc3];
+  compare(shared, cuts, {links:true, minRetired:4200});
+  // Change the target after warmup. CALL [esp] reads before pushing its return
+  // address. RET 4 pops the extra argument and returns to the same loop.
+  for (const call of [[0xff, 0x14, 0x24], [0xff, 0xd3]]) {
+    const code = [0x31, 0xd2, 0xbb, ...le32(entry + 64), 0xbe, ...le32(entry + 80),
+      ...loop([0x42, 0x81, 0xfa, ...le32(384), 0x0f, 0x44, 0xde, 0x53, ...call])];
+    while (code.length < 64) code.push(0xcc);
+    code.push(0x40, 0xc2, 4, 0);
+    while (code.length < 80) code.push(0xcc);
+    code.push(0x48, 0xc2, 4, 0);
+    compare(code, [2900, ...cuts], {links:true, minRetired:2300});
+  }
+  // A forwarded indirect jump and a nested loop with its own back edge.
+  const nested = [0xbb, ...le32(entry + 9), ...loop([0xff, 0xe3, 0xcc, 0xcc,
+      0xb9, ...le32(5), 0x40, 0x49, 0x75, 0xfc])];
+  compare(nested, cuts, {links:true, minRetired:3900});
+  // A three-way virtual call. All three callees must survive warmup.
+  const dispatch = [0x31, 0xd2];
+  for (const offset of [64, 66, 68, 64]) dispatch.push(0x68, ...le32(entry + offset));
+  dispatch.push(...loop([0x42, 0x83, 0xe2, 3, 0xff, 0x14, 0x94]));
+  while (dispatch.length < 64) dispatch.push(0xcc);
+  dispatch.push(0x40, 0xc3, 0x43, 0xc3, 0x41, 0xc3);
+  compare(dispatch, cuts, { links: true, minRetired: 4200 });
+  // XCHG keeps the outer loop in the interpreter. The callee has no
+  // back edge of its own. Both bodies compile, but a 121-instruction
+  // dispatch is below the short-run threshold and must cool down.
+  const acyclic = n => [...loop([0x92, 0xe8, ...le32(2)]), ...Array(n).fill(0x40), 0xc3];
+  compare(acyclic(120), [16000, 1, 64, 57], { links: true, minRetired: 960, cooldown: true });
+  compare(acyclic(192), [16000, 1, 64, 57], { links: true, minRetired: 9500 });
+  // Direct subroutine uses a frame pointer, PUSH [esp], LEAVE and RET.
+  compare([...loop([0xe8, ...le32(2)]), 0x55, 0x89, 0xe5, 0xff, 0x34, 0x24, 0x58, 0xc9, 0xc3],
+    cuts, {links:true, memory:true, minRetired:4200});
+}
+
+function regionFaults() {
+  function fault(code, expected) {
+    const ref = machine(code, 'interpreter');
+    const jit = machine(code, 'jit');
+    try {
+      let error;
+      assert.throws(() => { for (let n = 0; n < 5000; n++) ref.step(); },
+        e => { error = String(e); return expected.test(error); });
+      assert.throws(() => jit.run_slice(5000), e => String(e) === error);
+      assert.deepEqual(state(jit), state(ref));
+      assert.equal(jit.jit_stats()[2], 0);
+      assert.ok(jit.jit_stats()[1] > 500, 'expected a hot region before the fault');
+    } finally {
+      ref.free();
+      jit.free();
+    }
+  }
+  for (const high of [0, 1]) {
+    fault([0xbb, ...le32(193), ...loop([0x4b, 0xba, ...le32(high), 0xb8, ...le32(12345), 0xf7, 0xf3])],
+      high ? /#DE quotient overflow/ : /#DE divide by zero/);
+  }
+  // First fail the read of CALL [edi], then the push after a valid read.
+  // Neither may change ESP or retire the call.
+  for (const dest of [0xfe, 0xe6]) {
+    const code = [0x31, 0xd2, 0x31, 0xf6, 0x68, ...le32(entry + 64), 0x89, 0xe7,
+      ...loop([0x42, 0x81, 0xfa, ...le32(192), 0x0f, 0x44, dest, 0xff, 0x17])];
+    while (code.length < 64) code.push(0xcc);
+    fault([...code, 0x40, 0xc3], /access violation|out of bounds/);
+  }
+  // An untaken CMOVNE still reads memory. Switch the pointer to NULL
+  // on exactly the iteration in which the condition is false.
+  fault([0x31, 0xd2, 0x31, 0xf6, 0x89, 0xe7,
+    ...loop([0x42, 0x81, 0xfa, ...le32(192), 0x0f, 0x44, 0xfe, 0x0f, 0x45, 0x07])],
+    /access violation/);
+
+  // Visit 48 pages and then redirect a hot write to an RX page. A
+  // refill must never grant write permission to executable data.
+  fault([0xbd, ...le32(entry), 0xbf, ...le32(0x3fc0000), 0xb9, ...le32(768),
+    ...loop([0xff, 7, 0x81, 0xc7, ...le32(256), 0x49, 0x0f, 0x44, 0xfd])],
+    /access violation/);
+
+  // The callee may edit its own return address. After warming the
+  // predicted continuation, redirect RET to an uncompiled exit.
+  const redirect = [0x31, 0xd2, ...loop([0xe8, ...le32(64 - 7)])];
+  while (redirect.length < 64) redirect.push(0xcc);
+  redirect.push(0x42, 0x81, 0xfa, ...le32(192), 0x8b, 4, 0x24, 0xbb, ...le32(entry + 96),
+    0x0f, 0x44, 0xc3, 0x89, 4, 0x24, 0xc3);
+  while (redirect.length < 96) redirect.push(0xcc);
+  assert.equal(compare([...redirect, 0xb8, ...le32(42), ...exit], [1680, 100],
+    { links: true, minRetired: 1200 }).exit, 42);
+
+  // Rewrite a linked callee after warmup. Its INC must become DEC on
+  // the very next call, even if the root's bytes did not change.
+  const rewrite = [0x31, 0xd2, 0xe8, ...le32(64 - 7), 0x42, 0x81, 0xfa, ...le32(256),
+    0x75, 0xf2, 0xc6, 5, ...le32(entry + 64), 0x48, 0xeb, 0xe9];
+  while (rewrite.length < 64) rewrite.push(0xcc);
+  compare([...rewrite, 0x40, 0xc3], [1528, 8, 1, 1, 2, 1, 2048],
+    { writable: true, links: true, minRetired: 2000 });
+}
+
+function demandPaging() {
+  // Throw after a store to a page that wasn't staged at entry. Dropping
+  // that scratch transaction must not double-increment a record.
+  const original = WebAssembly.Instance;
+  let loaded = 0, trapped = false;
+  try {
+    WebAssembly.Instance = function (module, { env }) {
+      const { refill } = env;
+      const { run } = new original(module, { env: { ...env, refill(...args) {
+        const ok = refill(...args);
+        loaded += ok;
+        return ok;
+      } } }).exports;
+      return { exports: { run(budget) {
+        const before = loaded;
+        const n = run(budget);
+        if (!trapped && loaded > before && n && new Uint32Array(env.scratch.buffer)[11]) {
+          trapped = true;
+          throw Error('trap after demand refill');
+        }
+        return n;
+      } } };
+    };
+    compare(records(256), [16384, 65536, 65536], { failures: 1 });
+    assert.ok(trapped && loaded > 0);
+  } finally {
+    WebAssembly.Instance = original;
+  }
+}
+
+function repeatedMoves() {
+  const src = 0x3fc0000, dst = 0x3fa0000;
+  for (const [width, op] of [[1, [0xf3, 0xa4]], [2, [0xf3, 0x66, 0xa5]], [4, [0xf3, 0xa5]]]) {
+    const mark = 0x12345678;
+    const program = [0xbe, ...le32(src), 0xbf, ...le32(dst), 0xb9, ...le32(20000),
+      0xc7, 6, ...le32(mark), 0xc7, 0x86, ...le32(20000 * width - 4), ...le32(~mark),
+      ...op, 0xa1, ...le32(dst), 0x8b, 0x5f, 0xfc];
+    const result = compare(program, [5, 1, 127, 128, 129, 19614, 1, 2],
+      { minRetired: 19000, minAccesses: 19000 });
+    assert.equal(result.regs[0], mark);
+    assert.equal(result.regs[3], ~mark >>> 0);
+    assert.equal(result.regs[1], 0);
+  }
+  // An overlap with the destination above the source must propagate
+  // the first byte. A bulk memory.copy would incorrectly preserve zeros.
+  const overlap = machine([0xbe, ...le32(src), 0xbf, ...le32(src + 1), 0xb9, ...le32(256),
+    0xc6, 6, 0x5a, 0xf3, 0xa4, 0x0f, 0xb6, 0x47, 0xff], 'jit');
+  try {
+    overlap.run_slice(4 + 256 + 1);
+    assert.equal(overlap.registers()[0], 0x5a);
+    assert.equal(overlap.jit_stats()[1], 0, 'overlapping REP must stay in the reference path');
+  } finally {
+    overlap.free();
+  }
+  // The second chunk extends past guest RAM. Commit the valid elements
+  // only, then raise on precisely the first inaccessible dword.
+  for (const [from, to] of [[src, 0x3fffc00], [0x3fffc00, dst]]) {
+    const code = [0xbe, ...le32(from), 0xbf, ...le32(to), 0xb9, ...le32(512), 0xf3, 0xa5];
+    const ref = machine(code, 'interpreter'), jit = machine(code, 'jit');
+    try {
+      ref.run_slice(3 + 256);
+      jit.run_slice(3 + 128);
+      assert.equal(jit.jit_stats()[1], 128);
+      assert.throws(() => ref.step(), /out of bounds/);
+      assert.throws(() => jit.run_slice(512), /out of bounds/);
+      assert.deepEqual(state(jit), state(ref));
+      assert.equal(jit.registers()[1], 256);
+    } finally {
+      ref.free();
+      jit.free();
+    }
+  }
+}
+
 function differential() {
+  demandPaging();
+  repeatedMoves();
+  regionFaults();
+  integerRegions();
+  callRegions();
   phaseChange();
   counterBranches();
   scanRegression();

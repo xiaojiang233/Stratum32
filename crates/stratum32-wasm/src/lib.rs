@@ -245,6 +245,18 @@ impl Emulator {
         Ok(())
     }
 
+    /// Generated instructions retired by the same process as `steps`,
+    /// since the last backend installation. A launcher may still be running.
+    #[cfg(target_arch = "wasm32")]
+    #[wasm_bindgen(getter)]
+    pub fn foreground_jit_retired(&self) -> f64 {
+        // install() runs in process order both on backend changes and spawn.
+        self.backend
+            .stats
+            .get(self.fg)
+            .map_or(0.0, |s| s.get().retired as f64)
+    }
+
     /// Totals across processes: compiled blocks, JIT instructions, host failures,
     /// ordinary memory instructions, direct inter-block transfers, successful
     /// invocations, memory exits, bytes staged, cooldowns, compiled x87 ops.

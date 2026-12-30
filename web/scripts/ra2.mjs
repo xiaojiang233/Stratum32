@@ -39,7 +39,9 @@ try {
       assert.deepEqual(errors, []);
       const info = await canvas.evaluate(c => {
         const status = document.querySelector('#status').textContent;
-        const steps = Number(document.querySelector('#steps').textContent.replace(/\D/g, ''));
+        const counter = document.querySelector('#steps');
+        const steps = Number(counter.textContent.replace(/\D/g, ''));
+        const retired = Number(counter.dataset.jitRetired);
         if (c.width !== 1024 || c.height !== 768) return { status, steps };
         const ctx = c.getContext('2d');
         function count(x, y, w, h, matches) {
@@ -68,15 +70,16 @@ try {
           && count(245, 214, 110, 84, (r,g,b) => r>180 && g>150 && b<100) > 80;
         const battle = count(870, 60, 134, 160, color) > 2000
           && count(14, 743, 430, 23, color) > 200;
-        return { status, steps, splash, main, single, saves, skirmish, maps, secondMap, battle };
+        return { status, steps, retired, splash, main, single, saves, skirmish, maps, secondMap, battle };
       });
       if (/Fault|Exited|Read failed|Stopped/.test(info.status)) {
         throw Error(info.status + ' ' + (await page.locator('#log').innerText()).slice(-500));
       }
       streak = info[scene] ? streak + 1 : 0;
       if (streak >= 2) {
-        console.log(jit ? 'jit' : 'block', scene, Math.round(performance.now()-start), 'ms', info.steps, 'steps');
-        return info.steps;
+        const coverage = jit ? [info.retired, 'JIT steps', (100 * info.retired / info.steps).toFixed(2) + '%'] : [];
+        console.log(jit ? 'jit' : 'block', scene, Math.round(performance.now()-start), 'ms', info.steps, 'steps', ...coverage);
+        return info;
       }
     }
     throw Error('Timed out waiting for ' + scene + ' ' + (await page.locator('#log').innerText()).slice(-500));
@@ -123,7 +126,13 @@ try {
     await click(831, 346);
     const first = await waitFor('battle');
     await page.waitForTimeout(2500);
-    assert.ok(await waitFor('battle') > first, 'Guest stopped progressing on the battlefield');
+    const last = await waitFor('battle');
+    assert.ok(last.steps > first.steps, 'Guest stopped progressing on the battlefield');
+    if (jit) {
+      assert.ok(last.retired > first.retired, 'No generated code ran on the battlefield');
+      console.log('battle interval JIT coverage',
+        (100 * (last.retired - first.retired) / (last.steps - first.steps)).toFixed(2) + '%');
+    }
   }
   assert.deepEqual(errors, []);
 } finally {
