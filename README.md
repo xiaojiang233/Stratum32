@@ -103,10 +103,10 @@ npm run dev
 ### 测试带资源目录的 32 位程序
 
 1. 先点当前文件名，取消 **Run after opening a folder EXE**。使用 **Open folder** 选择包含 EXE、DLL 和资源子目录的完整目录。
-2. 多个 EXE 时从 **Files** 选目标程序。确认容量，按需填写参数。例如测试原版 Half-Life 时可尝试 `hl.exe` 和 `-game valve -windowed`。点 **Reset** 应用。
+2. 多个 EXE 时从 **Files** 选目标程序。确认容量，按需填写参数。例如测试原版 Half-Life 的 OpenGL 路径时，可选 `hl.exe` 并填写 `-game valve -gl -windowed`。点 **Reset** 应用。
 3. 需要联网时，在重置后选择授权，再点 **Run**。出现故障时先保留日志中的首个未实现 API、模块名和 EIP。可用 CLI 的 `--imports` 查看静态导入，运行时动态加载的库需要另外检查。
 
-上述流程用于兼容性排查。尚未验证 Half-Life 系列，OpenGL、完整 D3D9 着色器和网页 WinSock 联机仍有缺口。
+图形兼容性测试需要启用 WebGL2。当前使用独立 PE32 程序验证了下表中的部分绘制路径，尚未在 Half-Life 系列游戏中验证启动、关卡渲染或帧率。网页端仍不提供原生 WinSock 联机。
 
 ## 构建与测试
 
@@ -122,6 +122,7 @@ cargo check --locked --workspace --target wasm32-unknown-unknown
 cd web
 npm run build
 npm run test:jit
+# PE32 经 WGL、OpenGL 和 DX9 真实调用 WebGL2，检查画布和客体读回的像素
 npm run test:apis
 # 可选，目录启动、惰性元数据查询、512 MiB 和 1 GiB 的实际分配及末端读写
 npm run test:apis -- --large-memory
@@ -190,9 +191,16 @@ i686-w64-mingw32-clang -Os -mno-sse -nostdlib -fno-stack-protector fixtures/hell
 | [winmm / advapi32](crates/stratum32-core/src/hle/winmm.rs) | `timeGetTime`、`mmio*`（128 KiB 客体缓冲 + 延迟加载）、浏览器 WinMM MIDI 输出（基础波形、16 通道、32 复音、无外置音色库），手柄与 waveOut 无设备回退、进程私有注册表 |
 | [WinSock](crates/stratum32-core/src/hle/wsock.rs) | IPv4 地址转换、字节序、线程错误码、启动引用计数。原生端支持按对端授权或显式完全访问、`gethostbyname`、TCP 客户端、UDP、`MSG_PEEK`、`FIONBIO` 和常用套接字选项。网页端保留离线行为 |
 | DirectX 7/8/9 ([dx](crates/stratum32-core/src/dx/mod.rs)) | `ddraw.dll`（DirectDraw 7 主/后备表面、调色板、裁剪器、脏矩形局部刷新、RGB565 快路径、`Blt`/`BltFast`、`Flip`、`GetDC`/`ReleaseDC`）、`d3d8.dll`（固定管线、双纹理、DXT1/3/5 解压、RenderTarget FBO → WebGL2）、`dinput8.dll`（键盘与手柄空枚举）、`dsound.dll`（含 `IDirectSoundNotify` 与 `AudioWorklet` 流式 PCM） |
-| Direct3D 9 | 单适配器、窗口与全屏、Reset、FVF、独立顶点声明（流 0）、变换、纹理与表面、顶点和索引缓冲、UP 和索引绘制、Present。支持完整或部分 2D mip 链、逐级锁定、`UpdateTexture`、逐级采样和主缓冲区 4× MSAA。单设备、单主交换链、渲染目标限第 0 级。D3D9Ex 支持模式枚举、设备创建、PresentEx 和 ResetEx。 |
-| [D3D9 着色器](crates/stratum32-core/src/dx/shader.rs) | VS/PS 2.0 直线程序子集，支持固定语义的顶点输入、浮点常量、算术、点积、矩阵乘法、两路 2D 采样及写掩码。暂不支持分支、相对寻址、多流输入、SM3 或共享资源。 |
+| [WGL 和 OpenGL](crates/stratum32-core/src/dx/gl/mod.rs) | GDI 像素格式、按线程绑定上下文、扩展查询、交换缓冲区。支持传统即时模式、客户端数组、索引绘制、显示列表、矩阵栈、双纹理、单面顶点光照、雾、平面与平滑着色、裁剪矩形、深度、模板与混合，以及颜色读回和纹理复制。GLU 支持 `gluPerspective`、`gluLookAt`、`gluOrtho2D`。 |
+| [Direct3D 9 / 9Ex](crates/stratum32-core/src/dx/d3d9.rs) | 模式枚举、窗口与全屏、设备创建与重置、FVF、顶点和索引缓冲、UP 绘制、Present/PresentEx。支持 2D、立方体及体积纹理的 mip 链、逐级锁定和上传。可同时写 4 个同尺寸的单采样颜色目标，支持 `GetRenderTargetData`。主缓冲区可单独启用 4× MSAA。 |
+| [DX9 着色器](crates/stratum32-core/src/dx/shader/translate.rs) | 将 VS 1.1、PS 1.1–1.4、VS/PS 2.x 和 3.0 的常用字节码翻译成 GLSL ES。支持最多 16 路顶点流、地址寄存器、浮点/整数/布尔常量、条件、循环、子程序、谓词、矩阵、导数、纹理采样、深度与多颜色输出。16 个像素采样器和 4 个顶点采样器独立绑定。 |
 | [WinINet](crates/stratum32-core/src/hle/wininet.rs) | 网页支持 `InternetOpenUrlA/W` 和 `InternetConnect` → `HttpOpenRequest` → `HttpSendRequest`，可查询状态码、类型和长度，分段读取或定位。完全访问可用 GET、HEAD、POST、PUT、PATCH、DELETE、OPTIONS 及受限自定义请求头。单次上传及每进程缓存响应体上限各 8 MiB，超时 15 秒，不带浏览器凭据。 |
-| 边界 | 暂未实现硬件 MIDI/CD 音轨合成、物理手柄与未注册 DLL（如 OpenGL/DirectShow） |
+| 边界 | 暂未实现硬件 MIDI/CD 音轨合成、物理手柄与未注册 DLL（如 DirectShow） |
+
+### 图形兼容性边界
+
+- OpenGL 侧面向使用固定管线的旧程序。尚缺双面光照、现代 OpenGL 的可编程接口和多窗口独立后缓冲。图形命令由网页的 WebGL2 执行。
+- DX9 接收已编译的着色器令牌，没有提供 HLSL 源码编译器。设备能力会向网页客体报告 VS/PS 3.0，仍有寄存器组合、精度、插值和资源格式未覆盖。暂不支持实例化、自动生成 mip、共享资源或在多采样后缓冲上附加其他颜色目标。
+- [浏览器回归](web/scripts/apis.mjs)会检查 OpenGL 显示列表、光照、模板和像素读回、多个着色器版本、分支与循环、纹理面与切片、离屏回采方向及多重采样。具体实现限制见[架构说明](ARCHITECTURE.md#图形管线)。
 
 未知指令会报告 EIP 和指令字节，未知导入在调用时报告 EIP 与 `DLL!函数名`。请仅运行可信的自编译或本地自有程序。许可证采用 [MIT](LICENSE)。

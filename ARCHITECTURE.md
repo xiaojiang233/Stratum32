@@ -96,7 +96,7 @@ CLI 和网页用同一个 `guest_memory_size` 校验 64–1024 MiB 的选择。�
 | 返回状态 | 如何恢复 |
 | --- | --- |
 | Yield::Message | GetMessage 无匹配消息或 MessageBox 等待选择。EIP 保留在 thunk，栈和步数不变。输入、定时器或光标刷新后重试（存在待加载延迟文件时不切换到工作线程） |
-| Yield::Poll | 空 PeekMessage 或 `IDirect3DDevice8::Present` 后交还宿主，下一帧继续执行 |
+| Yield::Poll | 空 PeekMessage、Direct3D Present 或 WGL SwapBuffers 后交还宿主，下一帧继续执行 |
 | Yield::Sleep(ms) | Sleep 已完成平栈，CLI 等待或浏览器到达唤醒时间后继续 |
 | Yield::Wait | 线程阻塞在 `WaitForSingleObject` / `MsgWaitForMultipleObjects`，由事件置位、线程退出、消息投递或超时唤醒 |
 
@@ -115,15 +115,43 @@ CLI 和网页用同一个 `guest_memory_size` 校验 64–1024 MiB 的选择。�
 - [输入](crates/stratum32-core/src/classic/input.rs) 通过 `post_pointer` 先按逆 Z 序命中测试可见次级窗口（标题栏拖动、关闭按钮、下拉列表与子控件），再落回主窗口。菜单与按钮产生 `WM_COMMAND`，列表与组合框产生 `LBN_SELCHANGE`/`CBN_SELCHANGE`，滚动条产生 `WM_HSCROLL` 或 `WM_VSCROLL`。`MessageBox` 打开时阻断底层所有顶层窗口点击。
 - [WASM](crates/stratum32-wasm/src/lib.rs) 的 `take_frame` 导出像素指针、尺寸和脏区。纯客户绘制时把脏区平移到桌面，窗口或控件状态变化时合成整帧。[Canvas](web/src/display.ts) 每次重新创建 WASM 内存视图，在下一次 WASM 调用前用 `putImageData` 提交。CLI 直接读取相同的帧缓冲。
 
-## DirectX 7/8、流式音频与 SEH
+## 图形管线
 
 - **COM vtable ABI**（[dx/mod.rs](crates/stratum32-core/src/dx/mod.rs)、[dx/abi.rs](crates/stratum32-core/src/dx/abi.rs)）：在客户堆分配接口对象，首 DWORD 指向只读 vtable，槽位填入可复用 thunk。支持 `IDirectDraw7`/`IDirectDrawSurface7`/`IDirectDrawPalette`/`IDirectDrawClipper`、`IDirect3D8`/`IDirect3DDevice8`/纹理/表面/顶点与索引缓冲、`IDirectInput8A`/`IDirectInputDevice8A`（键盘与手柄空枚举）、`IDirectSound8`/`IDirectSoundBuffer8`/`IDirectSoundNotify`，共享引用计数并严格按 `接口::方法名` 报错。
 - **DirectDraw 7 → 软件帧缓冲**（[dx/ddraw.rs](crates/stratum32-core/src/dx/ddraw.rs)）：支持 8/16/24/32 bpp 表面、`DDSCAPS_COMPLEX | DDSCAPS_FLIP` 后备缓冲、`Blt`/`BltFast`（填充、色键透明与缩放）、`Flip` 与 `GetDC`/`ReleaseDC` 互通，直接输出到 `graphics.front`。
 - **Direct3D 8 → WebGL2**（[dx/d3d.rs](crates/stratum32-core/src/dx/d3d.rs)、[dx/resources.rs](crates/stratum32-core/src/dx/resources.rs)、[web/src/directx.ts](web/src/directx.ts)）：支持 DXT1/DXT3/DXT5 软解压、双纹理阶段（`op=7` 41 字 header + 9 字/顶点含 `uv1`）、离屏 RenderTarget FBO（`op=8`）、矩阵/UV 变换（保留 `D3DFVF_XYZRHW`）、6 字段 `D3DVIEWPORT8`（`gl.depthRange(minZ, maxZ)`）与相邻 quad 批处理。
 - **Direct3D 9** 的[适配层](crates/stratum32-core/src/dx/d3d9.rs)使用独立的 32 位 COM 虚表和 IID，按 56 字节的 D3DPRESENT_PARAMETERS 和 D3D9 表面描述处理参数。将 FVF、采样状态、流偏移及带符号的 BaseVertexIndex 转入共用固定管线。绑定资源由设备持有引用，解绑、Reset 或销毁时释放。[D3D9Ex](crates/stratum32-core/src/dx/ex.rs) 与基础接口共用虚表前缀，仅 Ex 对象支持扩展 IID 和新增槽位。4× MSAA 主缓冲使用 RGB8 和 DEPTH_COMPONENT16 多采样缓冲，Present 时通过 blit 解析到无 alpha 画布。未覆盖的 HRESULT 方法返回 D3DERR_NOTAVAILABLE。[浏览器测试](web/scripts/apis.mjs)从内存构造 PE，经 IAT、虚表和 WebGL2 绘制三角形，回读前景和背景像素。
-- **D3D9 顶点与贴图** 的[顶点声明](crates/stratum32-core/src/dx/declaration.rs)按流 0 解析 POSITION 或 POSITIONT、D3DCOLOR 和两组 FLOAT2 纹理坐标。声明保留原始元素用于 GetDeclaration，绘制前检查偏移、步幅和缓冲区范围。[纹理资源](crates/stratum32-core/src/dx/resources.rs)按宽高逐级减半至 1×1，Levels 为 0 表示完整链。每级独立计算行距和字节范围，DXT1/3/5 按 4×4 块计算。表面与纹理按所有者和级别共享锁。第 0 级沿用旧上传命令，命令 13 上传其余级别。WebGL2 按纹理阶段绑定采样器，使用客体写入的各级数据。测试用黑色基级和绿色次级验证缩小采样。当前渲染目标只支持第 0 级，暂不自动生成 mip 数据。
+
+### WGL 和传统 OpenGL
+
+[GDI 和 WGL 分派](crates/stratum32-core/src/dx/gl/mod.rs)将像素格式关联到窗口，按客体线程记录 HDC 与 HGLRC，检查当前上下文和跨线程占用。扩展查询返回已注册的客体 thunk，未支持的名字返回空指针。`SwapBuffers` 触发与 Present 相同的显示和调度路径。
+
+- [顶点处理](crates/stratum32-core/src/dx/gl/vertex.rs)按 x86 参数宽度读取标量、向量和数组，拆分四边形，对顶点做模型视图与投影变换，将 OpenGL 剪裁空间的深度换算到共用绘制格式。命令 14 携带颜色掩码、剔除方向、点大小、裁剪矩形、雾、模板与多边形偏移状态。
+- [单面光照](crates/stratum32-core/src/dx/gl/lighting.rs)在设置光源时将位置和聚光方向转至眼空间，提交顶点时用模型视图矩阵的逆转置变换法线。支持 8 盏光源、环境光、漫反射、镜面反射、发射色、距离衰减与聚光。平面着色时拆分共享顶点的图元，为每个图元选择指定顶点的颜色。
+- [纹理](crates/stratum32-core/src/dx/gl/texture.rs)按解包行长与对齐处理 RGB、RGBA、BGR、BGRA 等格式，命令 15 和 16 分别更新子区域和整级图像。两组坐标、纹理矩阵和采样状态分开维护。
+- [显示列表](crates/stratum32-core/src/dx/gl/lists.rs)在录制时复制顶点、矩阵和像素数据。回放按当前绑定与矩阵执行，列表引用在回放时解析。每个上下文最多保存 16 MiB 列表数据，嵌套深度最多 32 层，单次调用另有工作量上限。
+
+### DX9 顶点、资源和着色器
+
+[顶点声明](crates/stratum32-core/src/dx/declaration.rs)保留原始元素供 GetDeclaration 读取。固定管线与 UP 绘制使用流 0。可编程管线按 DCL 语义和索引匹配声明，支持 0–15 号顶点流，每个流独立检查偏移、步幅和缓冲区容量。绘制前按最短流限制索引，并将半精度、归一化整数、打包颜色等展开为 float4。命令 17 携带每顶点的属性槽数，固定管线继续用命令 7。
+
+[纹理资源](crates/stratum32-core/src/dx/resources.rs)按 mip 级别连续分配。立方体每级含六个面，体积纹理每级的宽、高、深分别减半至 1。表面和体积视图保留所有者，按所有者、级别与面共享锁。二维和立方体纹理支持 DXT1/3/5 解码。命令 4、13 上传二维各级，20 上传立方体或体积数据。立方体边长上限 2048，体积纹理各维上限 256。
+
+[着色器对象](crates/stratum32-core/src/dx/shader.rs)保存原始字节码供 GetFunction 使用。[翻译器](crates/stratum32-core/src/dx/shader/translate.rs)只向固定 GLSL ES 模板写入经过检查的操作和数字，跳过注释。每个程序限制在 8192 个 DWORD、768 条输入指令和 192 KiB 生成源码内。子程序最多内联 4 层，展开后最多 2048 条指令。每次着色器调用最多执行 4096 次循环迭代，达到上限时退出循环。无法翻译的程序在创建时返回 D3DERR_INVALIDCALL。
+
+- 命令 10、11、12 分别绑定着色器、修改常量和重置状态。VS 和 PS 分别有 256 和 224 个 float4 常量，另各有 16 个 int4 和 16 个 BOOL。WebGL2 使用两个 std140 常量块，按两阶段代码和采样类型缓存最多 32 个程序组合。
+- 命令 18 传递额外采样器。PS 使用槽 0–15，VS 的 D3D9 编号 257–260 映射到槽 16–19。SM2/3 按声明核对纹理维度。[PS 1.x](crates/stratum32-core/src/dx/shader/translate/legacy.rs)从绑定推导维度，并行指令完成两边求值后再写回。命令 21 和 22 分别传递凹凸映射状态和隐式采样器维度。
+- 命令 19 绑定至多四个同尺寸的单采样颜色目标，纹理目标限二维第 0 级。绑定前先上传脏数据，拒绝在同一次绘制中读写同一个纹理。纹理首行对应 FBO 的 y=0。若后缓冲区与其他目标同时绑定，先暂存后缓冲区颜色，在切换或显示时翻转复制回画布。
+
+### 同步读回和验证
+
+[网页显示层](web/src/display.ts)向 [WASM](crates/stratum32-wasm/src/lib.rs) 注册同步读回接口。`glReadPixels`、`glCopyTexImage2D`、`glCopyTexSubImage2D` 和 `GetRenderTargetData` 会先提交尚未显示的绘制命令，读取指定区域，再由 Rust 检查返回长度并按客体格式写回。OpenGL 从下向上排列像素，D3D9 按顶行优先写入同尺寸同格式的系统内存表面。宿主回调不重入运行中的虚拟机。
+
+[浏览器测试](web/scripts/apis.mjs)从内存构造 PE32，经导入表、COM 虚表和 WebGL2 绘制，并检查画布及客体读回值。测试覆盖已列出的具体路径，未做全指令一致性认证，也未验证 Half-Life 系列。
+
+## 流式音频、SEH 和系统接口
+
 - **DirectSound + MMIO 流式 BGM**（[dx/sound.rs](crates/stratum32-core/src/dx/sound.rs)、[hle/winmm.rs](crates/stratum32-core/src/hle/winmm.rs)、[web/src/game.ts](web/src/game.ts)）：`winmm.dll` 从 VFS 直接提供 128 KiB 客体 `MMIO_ALLOCBUF` 窗口并支持按需延迟读取，同时为缺失的手柄和波形设备返回无设备状态；`IDirectSoundNotify` 按 `audio_us` 真实音频游标触发播放偏移事件及 `DSBPN_OFFSETSTOP`，唤醒工作线程续填缓冲。`Unlock` 在播放中的流式缓冲上发送增量 PCM 补丁（`op=2`），`SetVolume`/`SetPan` 实时更新增益与声像。浏览器端对一次性音效使用 `AudioBufferSourceNode`，对流式 BGM 使用内联 `AudioWorkletNode`（6 秒立体声环形缓冲 + 线性插值重采样）。
-- **可编程管线** 由[受限翻译器](crates/stratum32-core/src/dx/shader.rs)读取最多 1,024 个 DWORD 的 VS/PS 2.0 标记，拒绝不支持的操作码、寄存器和寻址模式。固定模板生成 GLSL，注释和客体字符串不会成为源码。绑定、常量和重置分别使用图形命令 10、11、12。WebGL2 最多缓存 32 种着色器组合。当前实现只覆盖固定输入语义的直线程序，设备能力表保守地不宣称完整 SM2 支持。
 - **WinMM MIDI 输出** 通过[虚拟端口](crates/stratum32-core/src/hle/winmm/midi.rs)排队短消息、重置和双声道音量。浏览器的[合成器](web/src/midi.ts)响应 16 通道、32 复音、音符开关、力度、通道及复音压力、弯音、延音、音量、表情、声像和程序切换。支持无回调、窗口消息和 stdcall 函数回调。长消息只识别 GM 系统重置类 SysEx，其他消息返回不支持。无外部音色库或硬件端口，CLI 默认无设备。
 - **SEH 与硬件异常**（[bridge/seh.rs](crates/stratum32-core/src/bridge/seh.rs)）：支持按当前线程 `FS:[0]` 异常链派发 `RaiseException` 以及 `#DE`（除零/商溢出）和访问违例（AV）硬件异常（无处理器时保持显式报错），并应用客体修改后的 `CONTEXT`。
 - **WinINet** 由[兼容层](crates/stratum32-core/src/hle/wininet.rs)维护每进程会话、连接、请求和读取游标。同步操作挂起时保留原 thunk、ESP 和活动进程。收到传输结果后重试同一调用，HTTP 错误状态仍可读取响应体，传输错误写入线程的 LastError。[浏览器](web/src/internet.ts)默认离线。单站模式逐次检查 HTTPS 源，只允许无自定义头和请求体的 GET，拒绝重定向。用户手动开启完全访问后，当前程序和子进程可以访问任意 HTTP(S) 站点，包括本机和局域网，允许常用请求方法、受限请求头、二进制上传和重定向。两种模式都遵循浏览器跨域限制，不携带 Cookie、Authorization 或 referrer。请求超时 15 秒，单次上传上限 8 MiB，每进程最多 64 个句柄、8 MiB 已缓冲响应体。撤销时中止在途传输，已发送的数据无法收回。重置、换程序或增加挂载均清除授权。CLI 的 WinINet 仍离线。
@@ -135,4 +163,4 @@ CLI 和网页用同一个 `guest_memory_size` 校验 64–1024 MiB 的选择。�
 
 ## 后续扩展
 
-D3D9 多流顶点输入、自动生成 mip 链、更多着色器指令、硬件 MIDI、OpenGL、DirectShow、异步 WinSock 及 WASM 热点块的间接跳转优化。
+D3D9 实例化、自动生成 mip 链、更多输入语义与格式、OpenGL 双面光照及多窗口后缓冲、硬件 MIDI、DirectShow、异步 WinSock 及 WASM 热点块的间接跳转优化。
