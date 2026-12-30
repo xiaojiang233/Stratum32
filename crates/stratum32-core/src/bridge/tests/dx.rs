@@ -795,3 +795,44 @@ fn shader9_checked_tokens_constants_and_bindings() {
     assert_eq!(m.memory.read_u32(out).unwrap(), 0);
     assert_eq!(method(&mut m, ps, 2, &[]), 0);
 }
+
+#[test]
+fn declaration9_roundtrip_binding_and_stride_validation() {
+    let mut m = machine();
+    m.enable_gpu();
+    let p = page(&mut m);
+    let d = factory(&mut m, "d3d9.dll", "Direct3DCreate9", &[32]);
+    let out = p + 64;
+    assert_eq!(method(&mut m, d, 16, &[0, 1, 0, 32, p, out]), 0);
+    let dev = m.memory.read_u32(out).unwrap();
+    let bad = 0x8876086c;
+    let data = p + 128;
+    let raw = [
+        0, 0, 0, 0, 4, 0, 10, 0, 0, 0, 8, 0, 3, 0, 9, 0, 255, 0, 0, 0, 17, 0, 0, 0,
+    ];
+    for (at, value) in [(0, 1), (6, 12), (10, 0), (10, 5), (16, 0)] {
+        m.memory.write(data, &raw).unwrap();
+        m.memory.write_u8(data + at, value).unwrap();
+        assert_eq!(method(&mut m, dev, 86, &[data, out]), bad);
+        assert_eq!(m.memory.read_u32(out).unwrap(), 0);
+    }
+    m.memory.write(data, &raw).unwrap();
+    assert_eq!(method(&mut m, dev, 86, &[data, out]), 0);
+    let decl = m.memory.read_u32(out).unwrap();
+    assert_eq!(method(&mut m, decl, 4, &[0, out]), 0);
+    assert_eq!(m.memory.read_u32(out).unwrap(), 3);
+    m.memory.write(data, &[0; 24]).unwrap();
+    assert_eq!(method(&mut m, decl, 4, &[data, out]), 0);
+    assert_eq!(m.memory.bytes(data, 24).unwrap(), raw);
+    assert_eq!(method(&mut m, dev, 87, &[decl]), 0);
+    assert_eq!(method(&mut m, decl, 2, &[]), 1);
+    assert_eq!(method(&mut m, dev, 88, &[out]), 0);
+    assert_eq!(m.memory.read_u32(out).unwrap(), decl);
+    assert_eq!(method(&mut m, dev, 90, &[out]), 0);
+    assert_eq!(m.memory.read_u32(out).unwrap(), 0);
+    assert_eq!(method(&mut m, dev, 83, &[4, 1, p + 512, 20]), bad);
+    assert_eq!(method(&mut m, dev, 83, &[4, 1, p + 512, 24]), 0);
+    assert_eq!(method(&mut m, dev, 89, &[0x44]), 0);
+    assert_eq!(method(&mut m, decl, 2, &[]), 0);
+    assert_eq!(method(&mut m, dev, 87, &[decl]), bad);
+}

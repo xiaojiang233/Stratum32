@@ -5,18 +5,18 @@ import { bytes, data, mem, store, program } from './pe-fixture.mjs';
 import { chromium } from 'playwright-core';
 import { preview } from 'vite';
 
-function triangle(ex = false) {
+function triangle(ex = false, declared = false) {
   const create = ex ? 'Direct3DCreate9Ex' : 'Direct3DCreate9';
   return program({ kernel32: ['Sleep', 'ExitProcess'], d3d9: [create] },
     ({ emit, call, method, buf }) => {
       const root = data + 64, dev = data + 68;
       for (const [offset, value] of [[0, 320], [4, 240], [24, 1], [32, 1]]) buf.writeUInt32LE(value, offset);
       [[20,20], [280,20], [20,210]].forEach(([x,y], i) => {
-        const v = 80 + i * 20;
+        const v = declared ? 88 + i * 24 : 80 + i * 20;
         buf.writeFloatLE(x, v);
         buf.writeFloatLE(y, v + 4);
         buf.writeFloatLE(1, v + 12);
-        buf.writeUInt32LE(0xffff0000, v + 16);
+        buf.writeUInt32LE(0xffff0000, declared ? v - 8 : v + 16);
       });
       if (ex) {
         buf.writeUInt32LE(4, 16);
@@ -29,8 +29,12 @@ function triangle(ex = false) {
       }
       method(dev, 43, 0, 0, 1, 0xff002244, 0, 0);
       method(dev, 41);
-      method(dev, 89, 0x44);
-      method(dev, 83, 4, 1, data + 80, 20);
+      if (declared) {
+        buf.set([0,0,0,0,4,0,10,0, 0,0,8,0,3,0,9,0, 255,0,0,0,17,0,0,0],160);
+        method(dev,86,data+160,data+184);
+        method(dev,87,mem(data+184));
+      } else method(dev, 89, 0x44);
+      method(dev, 83, 4, 1, data + 80, declared ? 24 : 20);
       method(dev, 42);
       if (ex) method(dev, 121, 0, 0, 0, 0, 0);
       else method(dev, 17, 0, 0, 0, 0);
@@ -196,6 +200,13 @@ try {
   }), [320, 240, [255,0,0,255], [0,34,68,255]]);
   await wait('Exited (0)');
   console.log('D3D9 PE32 triangle and background pixels passed in WebGL2.');
+  await load('declaration.exe', triangle(false,true));
+  await page.click('#run');
+  await wait('Sleeping');
+  assert.deepEqual(await page.locator('canvas').evaluate(c =>
+    [...c.getContext('2d').getImageData(50,50,1,1).data]),[255,0,0,255]);
+  await wait('Exited (0)');
+  console.log('D3D9 declaration with color first, padding and POSITIONT passed.');
   await load('msaa.exe', triangle(true));
   await page.click('#run');
   await wait('Sleeping');

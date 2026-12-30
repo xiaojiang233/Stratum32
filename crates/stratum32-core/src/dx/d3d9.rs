@@ -172,10 +172,15 @@ pub(super) fn invoke(m: &mut Machine, kind: Interface, n: &str, a: &[u32]) -> Re
             }
             return d3d::invoke(m, kind, n, args);
         }
+        (Device9, "CreateVertexDeclaration" | "SetVertexDeclaration" | "GetVertexDeclaration") => {
+            return declaration::invoke(m, n, a)
+        }
         (Device9, "SetFVF") => {
             if !matches!(a[1] & 14, 2 | 4) || (a[1] >> 8) & 15 > 2 {
                 return Ok(INVALID);
             }
+            bind(m, r.declaration, 0)?;
+            m.dx.render.declaration = 0;
             return d3d::invoke(m, kind, "SetVertexShader", a);
         }
         (Device9, "GetFVF") => return d3d::invoke(m, kind, "GetVertexShader", a),

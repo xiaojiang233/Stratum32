@@ -27,7 +27,9 @@ pub(crate) struct Render {
     stages: BTreeMap<(u32, u32), u32>,
     matrices: BTreeMap<u32, [f32; 16]>,
     viewport: [u32; 6],
-    fvf: u32,
+    pub(super) fvf: u32,
+    pub(super) declarations: BTreeMap<u32, declaration::Declaration>,
+    pub(super) declaration: u32,
     pub(super) stream: (u32, u32),
     pub(super) stream_offset: u32,
     pub(super) creation: [u32; 4],
@@ -42,7 +44,7 @@ pub(crate) struct Render {
     pub fullscreen: bool,
 }
 impl Render {
-    fn bound_resources(&self) -> [u32; 8] {
+    fn bound_resources(&self) -> [u32; 9] {
         if self.api9 {
             [
                 self.stream.0,
@@ -53,9 +55,10 @@ impl Render {
                 self.depth_stencil,
                 self.shaders.bound[0],
                 self.shaders.bound[1],
+                self.declaration,
             ]
         } else {
-            [0; 8]
+            [0; 9]
         }
     }
 }
@@ -69,6 +72,7 @@ impl Machine {
         let root = r.api9.then_some(r.root);
         let held = r.bound_resources();
         r.shaders.reset(&mut r.commands, r.enabled);
+        r.declaration = 0;
         r.api9 = false;
         r.root = 0;
         r.render_target = 0;
@@ -258,6 +262,7 @@ fn reset(m: &mut Machine, p: u32, nine: bool) -> Result<bool> {
     m.replace_backbuffer(w, h)?;
     let r = &mut m.dx.render;
     r.shaders.reset(&mut r.commands, r.enabled);
+    r.declaration = 0;
     r.api9 = nine;
     r.fvf = 0;
     r.stream = (0, 0);
@@ -553,11 +558,16 @@ impl Render {
 fn draw(m: &mut Machine, n: &str, a: &[u32]) -> Result<u32> {
     let r = &m.dx.render;
     let fvf = r.fvf;
-    let pre = match fvf & 14 {
-        2 => false,
-        4 => true,
-        _ if r.api9 => return Ok(INVALID),
-        _ => return Err(format!("unsupported FVF {fvf:#x}")),
+    let decl = r.declarations.get(&r.declaration).map(|d| d.layout);
+    let pre = if let Some(layout) = decl {
+        layout.transformed
+    } else {
+        match fvf & 14 {
+            2 => false,
+            4 => true,
+            _ if r.api9 => return Ok(INVALID),
+            _ => return Err(format!("unsupported FVF {fvf:#x}")),
+        }
     };
     let programmable = r.shaders.bound[0] != 0;
     if programmable && pre {
@@ -640,9 +650,18 @@ fn draw(m: &mut Machine, n: &str, a: &[u32]) -> Result<u32> {
         offset += 4
     }
     let uv_count = (fvf >> 8) & 0xf;
-    let has_uv = uv_count >= 1;
-    let has_uv1 = uv_count >= 2;
-    if stride < offset + uv_count * 8 || stride > 4096 {
+    let layout = decl.unwrap_or(declaration::Layout {
+        position: 0,
+        transformed: pre,
+        float4: pre,
+        color: (fvf & 0x40 != 0).then_some(color),
+        uv: [
+            (uv_count >= 1).then_some(offset),
+            (uv_count >= 2).then_some(offset + 8),
+        ],
+        size: offset + uv_count * 8,
+    });
+    if stride < layout.size || stride > 4096 {
         if r.api9 {
             return Ok(INVALID);
         }
@@ -689,37 +708,36 @@ fn draw(m: &mut Machine, n: &str, a: &[u32]) -> Result<u32> {
         let src = m.memory.bytes(v, stride as usize)?;
         let word = |o: u32| u32::from_le_bytes(src[o as usize..o as usize + 4].try_into().unwrap());
         let f = |o| f32::from_bits(word(o));
+        let pos = |n| f(layout.position + n);
         let clip = if pre {
-            let w = if f(12) == 0. { 1. } else { 1. / f(12) };
+            let w = if pos(12) == 0. { 1. } else { 1. / pos(12) };
             [
-                ((f(0) + 0.5 - vx as f32) * 2. / vw as f32 - 1.) * w,
-                (1. - (f(4) + 0.5 - vy as f32) * 2. / vh as f32) * w,
-                f(8) * w,
+                ((pos(0) + 0.5 - vx as f32) * 2. / vw as f32 - 1.) * w,
+                (1. - (pos(4) + 0.5 - vy as f32) * 2. / vh as f32) * w,
+                pos(8) * w,
                 w,
             ]
-        } else if programmable {
-            [f(0), f(4), f(8), 1.]
         } else {
-            r.transform([f(0), f(4), f(8), 1.])
+            let position = [
+                pos(0),
+                pos(4),
+                pos(8),
+                if layout.float4 { pos(12) } else { 1. },
+            ];
+            if programmable {
+                position
+            } else {
+                r.transform(position)
+            }
         };
         cmd.extend(clip.map(f32::to_bits));
-        cmd.push(if fvf & 0x40 != 0 {
-            word(color)
-        } else {
-            0xffffffff
-        });
-        let uv0 = if programmable && has_uv {
-            [f(offset), f(offset + 4)]
-        } else if has_uv {
-            r.uv(f(offset), f(offset + 4), pre)
-        } else {
-            [0., 0.]
+        cmd.push(layout.color.map(word).unwrap_or(0xffffffff));
+        let uv0 = match layout.uv[0] {
+            Some(o) if programmable => [f(o), f(o + 4)],
+            Some(o) => r.uv(f(o), f(o + 4), pre),
+            None => [0., 0.],
         };
-        let uv1 = if has_uv1 {
-            [f(offset + 8), f(offset + 12)]
-        } else {
-            uv0
-        };
+        let uv1 = layout.uv[1].map(|o| [f(o), f(o + 4)]).unwrap_or(uv0);
         cmd.extend(uv0.map(f32::to_bits));
         cmd.extend(uv1.map(f32::to_bits));
     }

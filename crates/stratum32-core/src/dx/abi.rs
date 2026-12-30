@@ -5,6 +5,7 @@ pub(super) enum Interface {
     D3d9,
     D3d9Ex,
     Device9Ex,
+    Declaration9,
     VertexShader9,
     PixelShader9,
     Device9,
@@ -35,6 +36,7 @@ impl Interface {
         match self {
             D3d9Ex => "IDirect3D9Ex",
             Device9Ex => "IDirect3DDevice9Ex",
+            Declaration9 => "IDirect3DVertexDeclaration9",
             VertexShader9 => "IDirect3DVertexShader9",
             PixelShader9 => "IDirect3DPixelShader9",
             D3d9 => "IDirect3D9",
@@ -63,6 +65,13 @@ impl Interface {
     }
     pub fn methods(self) -> &'static [(&'static str, u32)] {
         match self {
+            Declaration9 => &[
+                ("QueryInterface", 3),
+                ("AddRef", 1),
+                ("Release", 1),
+                ("GetDevice", 2),
+                ("GetDeclaration", 3),
+            ],
             VertexShader9 | PixelShader9 => &[
                 ("QueryInterface", 3),
                 ("AddRef", 1),
@@ -686,8 +695,8 @@ impl Interface {
             Input | Keyboard => "dinput8.dll",
             Sound | Buffer | Notify => "dsound.dll",
             Draw1 | Draw | DdSurface | DdPalette | DdClipper => "ddraw.dll",
-            VertexShader9 | PixelShader9 | D3d9Ex | Device9Ex | D3d9 | Device9 | Texture9
-            | Surface9 | Vertices9 | Indices9 => "d3d9.dll",
+            Declaration9 | VertexShader9 | PixelShader9 | D3d9Ex | Device9Ex | D3d9 | Device9
+            | Texture9 | Surface9 | Vertices9 | Indices9 => "d3d9.dll",
             _ => "d3d8.dll",
         }
     }
@@ -695,6 +704,7 @@ impl Interface {
         Some(match n {
             "IDirect3D9Ex" => D3d9Ex,
             "IDirect3DDevice9Ex" => Device9Ex,
+            "IDirect3DVertexDeclaration9" => Declaration9,
             "IDirect3DVertexShader9" => VertexShader9,
             "IDirect3DPixelShader9" => PixelShader9,
             "IDirect3D9" => D3d9,
