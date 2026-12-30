@@ -15,7 +15,7 @@ function glQuad() {
     kernel32: ['Sleep','ExitProcess'], user32:['GetDC'],
     gdi32: ['ChoosePixelFormat','SetPixelFormat','SwapBuffers'],
     opengl32:['wglCreateContext','wglMakeCurrent','glEnable','glTexImage2D',
-      'glBegin','glTexCoord2f','glVertex2f','glEnd','glGetError'],
+      'glBegin','glTexCoord2f','glVertex2f','glEnd','glGetError','glReadPixels'],
   }, ({call,buf,emit})=>{
     const dc=data+48, pixel=data+64;
     buf.set([40,0,1,0,37,0,0,0,0,24]);
@@ -35,9 +35,12 @@ function glQuad() {
       call('glVertex2f',u?one:neg,v?one:neg);
     }
     call('glEnd');
+    call('glReadPixels', 2, 2, 1, 1, 0x1908, 0x1401, data+96);
     call('SwapBuffers',mem(dc));
     call('Sleep',900);
     call('glGetError');
+    // Require a nonzero green channel before SwapBuffers and no GL errors.
+    emit(0x80, 0x3d, ...bytes(data+97), 0x60, 0x73, 0x05, 0xb8, ...bytes(1));
     call('ExitProcess',[0x50]);
   });
 }
@@ -267,6 +270,24 @@ function shaderTargets() {
   });
 }
 
+function readRenderTarget() {
+  return program({kernel32:['ExitProcess'],d3d9:['Direct3DCreate9']},({call,method,emit,buf})=>{
+    const root=data+64,dev=data+68,src=data+72,dst=data+76,lock=data+80;
+    [320,240,22,1,0,0,1,0,1].forEach((v,i)=>buf.writeUInt32LE(v,4*i));
+    call('Direct3DCreate9',32);
+    emit(...store(root));
+    method(root,16,0,1,0,32,data,dev);
+    method(dev,18,0,0,0,src);
+    method(dev,36,320,240,22,2,dst,0);
+    method(dev,43,0,0,1,0xff123456,0,0);
+    method(dev,32,mem(src),mem(dst));
+    method(dst,13,lock,0,16);
+    // Return zero only when the first X8R8G8B8 pixel matches the clear.
+    emit(0xa1,...bytes(lock+4),0x8b,0x00,0x35,...bytes(0xff123456));
+    call('ExitProcess',[0x50]);
+  });
+}
+
 function midiOutput() {
   return program({
     kernel32: ['Sleep', 'ExitProcess'],
@@ -402,7 +423,7 @@ try {
   });
   assert.ok(quad[0][0]>245 && quad[0][1]<10 && quad[1][0]<10 && quad[1][1]>245,JSON.stringify(quad));
   await wait('Exited (0)');
-  console.log('WGL and OpenGL immediate quad with padded RGB rows passed in WebGL2.');
+  console.log('WGL, textured OpenGL quad and synchronous glReadPixels before swap passed.');
   await load('triangle.exe', triangle());
   await page.click('#run');
   await wait('Sleeping');
@@ -472,6 +493,10 @@ try {
   }),[[0,255,0,255],[64,0,255,255],[192,0,255,255]]);
   await wait('Exited (0)');
   console.log('D3D9 MRT oC1 sampled via s15 and TEXLDL passed.');
+  await load('readback.exe', readRenderTarget());
+  await page.click('#run');
+  await wait('Exited (0)');
+  console.log('D3D9 GetRenderTargetData into a locked system-memory surface passed.');
   // Observe the actual samples sent to the Web Audio destination.
   await page.evaluate(() => {
     const connect = AudioNode.prototype.connect;

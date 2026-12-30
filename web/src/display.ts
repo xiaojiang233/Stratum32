@@ -94,28 +94,40 @@ export function standby() {
   drawStandby(canvas);
 }
 
+function presentGpu(source: HTMLCanvasElement, title: string) {
+  if (canvas.width !== source.width || canvas.height !== source.height) {
+    canvas.width = source.width;
+    canvas.height = source.height;
+  }
+  context.imageSmoothingEnabled = false;
+  context.drawImage(source, 0, 0);
+  active = true;
+  canvas.tabIndex = 0;
+  canvas.style.setProperty('--native-width', source.width + 'px');
+  canvas.setAttribute('aria-label', 'WebGL2');
+  label.textContent = title;
+  size.textContent = source.width + ' × ' + source.height;
+  tag.textContent = 'WebGL2';
+  close.hidden = false;
+}
+
+// The emulator is mutably borrowed during this callback. Consume the views
+// synchronously without any nested call into the running WASM instance.
+export const gpuHost = {
+  readPixels(commands: Uint32Array, id: number, rect: Uint32Array) {
+    dx ??= new DirectX();
+    dx.submit(commands, source => presentGpu(source, label.textContent || 'WebGL2'));
+    return dx.readPixels(id, rect);
+  },
+};
+
 export function present(vm: Emulator, memory: WebAssembly.Memory) {
   const gpuView = vm.take_gpu_view();
   if (gpuView.length) {
     const title = vm.window_title || 'Direct3D';
     const stream = new Uint32Array(memory.buffer, gpuView[0], gpuView[1]);
     dx ??= new DirectX();
-    dx.submit(stream, (source) => {
-      if (canvas.width !== source.width || canvas.height !== source.height) {
-        canvas.width = source.width;
-        canvas.height = source.height;
-      }
-      context.imageSmoothingEnabled = false;
-      context.drawImage(source, 0, 0);
-      active = true;
-      canvas.tabIndex = 0;
-      canvas.style.setProperty('--native-width', source.width + 'px');
-      canvas.setAttribute('aria-label', 'Direct3D');
-      label.textContent = title;
-      size.textContent = source.width + ' × ' + source.height;
-      tag.textContent = 'WebGL2';
-      close.hidden = false;
-    });
+    dx.submit(stream, source => presentGpu(source, title));
   }
   if (dx && !vm.modal() && vm.exit_code === undefined) return;
   const title = vm.window_title;

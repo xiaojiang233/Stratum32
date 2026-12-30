@@ -81,6 +81,51 @@ fn pixels(
 }
 
 impl Context {
+    pub(super) fn read_pixels(&self, mem: &mut Memory, r: &mut Render, a: &[u32]) -> GlResult<()> {
+        let (w, h, fmt, ty, p) = (a[2], a[3], a[4], a[5], a[6]);
+        if w > 4096 || h > 4096 {
+            return Err(VALUE);
+        }
+        let bytes = match (fmt, ty) {
+            (0x1906, 0x1401) => 1,
+            (0x1907 | 0x80e0, 0x1401) => 3,
+            (0x1908 | 0x80e1, 0x1401) => 4,
+            _ => return Err(ENUM),
+        };
+        if w == 0 || h == 0 {
+            return Ok(());
+        }
+        let row = if self.pack_row == 0 { w } else { self.pack_row };
+        let stride = row
+            .checked_mul(bytes)
+            .and_then(|s| s.checked_add(self.pack - 1))
+            .ok_or(VALUE)?
+            & !(self.pack - 1);
+        let len = stride
+            .checked_mul(h - 1)
+            .and_then(|s| s.checked_add(w * bytes))
+            .ok_or(VALUE)?;
+        let out = mem.bytes_mut(p, len as usize).map_err(|_| OP)?;
+        let data = r.read_pixels(0, [a[0], a[1], w, h]).ok_or(OP)?;
+        for (j, src) in data.chunks_exact((w * 4) as usize).enumerate() {
+            let dst = &mut out[j * stride as usize..][..(w * bytes) as usize];
+            for (px, rgba) in dst
+                .chunks_exact_mut(bytes as usize)
+                .zip(src.as_chunks::<4>().0)
+            {
+                if fmt == 0x1906 {
+                    px[0] = rgba[3];
+                    continue;
+                }
+                px.copy_from_slice(&rgba[..bytes as usize]);
+                if matches!(fmt, 0x80e0 | 0x80e1) {
+                    px.swap(0, 2);
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn ensure_texture(&mut self, id: u32, seq: &mut u32) -> GlResult<&mut Texture> {
         if self.textures.len() >= 4096 && !self.textures.contains_key(&id) {
             return Err(OOM);
@@ -150,6 +195,8 @@ impl Context {
                     }
                 }
                 0xcf2 if a[1] <= i32::MAX as u32 => self.row_length = a[1],
+                0xd02 if a[1] <= i32::MAX as u32 => self.pack_row = a[1],
+                0xd02 | 0xcf2 => return Err(VALUE),
                 _ => return Err(ENUM),
             },
             "glTexEnvf" | "glTexEnvi" | "glTexEnvfv" => {
@@ -171,14 +218,17 @@ impl Context {
                 self.ensure_texture(a[1], seq)?;
                 self.bound[self.active] = a[1];
             }
-            "glTexImage2D" | "glTexSubImage2D" => {
-                let sub = n == "glTexSubImage2D";
-                let (level, x, y, w, h) = if sub {
-                    (a[1], a[2], a[3], a[4], a[5])
-                } else {
-                    (a[1], 0, 0, a[3], a[4])
-                };
-                if level > 12 || w > 4096 || h > 4096 || (!sub && a[5] != 0) {
+            "glTexImage2D" | "glTexSubImage2D" | "glCopyTexImage2D" | "glCopyTexSubImage2D" => {
+                let sub = n.contains("SubImage");
+                let copy = n.starts_with("glCopy");
+                let (x, y) = if sub { (a[2], a[3]) } else { (0, 0) };
+                let start = 3 + usize::from(sub) + 2 * usize::from(copy);
+                let (level, w, h) = (a[1], a[start], a[start + 1]);
+                if level > 12
+                    || w > (4096 >> level)
+                    || h > (4096 >> level)
+                    || (!sub && a[start + 2] != 0)
+                {
                     return Err(VALUE);
                 }
                 if sub {
@@ -187,14 +237,25 @@ impl Context {
                         .get(&id)
                         .and_then(|t| t.levels.get(&level))
                         .ok_or(OP)?;
-                    if x > tw || y > th || w > tw - x || h > th - y || a[8] == 0 {
+                    if x > tw || y > th || w > tw - x || h > th - y || (!copy && a[8] == 0) {
                         return Err(VALUE);
                     }
                 }
                 if r.commands.len().saturating_add((w * h) as usize) > 32 << 20 {
                     return Err(OOM);
                 }
-                let rgba = pixels(mem, [w, h], a[6], a[7], a[8], self.unpack, self.row_length)?;
+                let rgba = if copy {
+                    r.read_pixels(0, [a[start - 2], a[start - 1], w, h])
+                        .ok_or(OP)?
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .copied()
+                        .map(u32::from_le_bytes)
+                        .collect()
+                } else {
+                    pixels(mem, [w, h], a[6], a[7], a[8], self.unpack, self.row_length)?
+                };
                 let tex = self.ensure_texture(id, seq)?;
                 if !sub {
                     tex.levels.insert(level, [w, h]);

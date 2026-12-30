@@ -66,6 +66,7 @@ struct Context {
     unpack: u32,
     row_length: u32,
     pack: u32,
+    pack_row: u32,
     fog: [f32; 4],
     fog_color: [f32; 4],
 }
@@ -105,6 +106,7 @@ impl Context {
             unpack: 4,
             row_length: 0,
             pack: 4,
+            pack_row: 0,
             fog: [0x800 as f32, 1., 0., 1.],
             fog_color: [0.; 4],
         }
@@ -187,7 +189,8 @@ pub(crate) fn argc(dll: &str, n: &str) -> Option<u32> {
             | "glRotatef" | "glColorPointer" | "glVertexPointer" | "glTexCoordPointer"
             | "glDrawElements" => 4,
             "glTranslated" | "glScaled" => 6,
-            "glRotated" => 8,
+            "glReadPixels" => 7,
+            "glRotated" | "glCopyTexImage2D" | "glCopyTexSubImage2D" => 8,
             "glOrtho" | "glFrustum" => 12,
             "glTexImage2D" | "glTexSubImage2D" => 9,
             _ => return vertex::format(n).map(|fmt| fmt.slots()),
@@ -417,6 +420,7 @@ impl Context {
                     0xb72 => self.depth_write as u32,
                     0xcf5 => self.unpack,
                     0xd05 => self.pack,
+                    0xd02 => self.pack_row,
                     0xcf2 => self.row_length,
                     0xd52..=0xd54 => 8,
                     0xd56 => 24,
@@ -621,7 +625,10 @@ impl Context {
             "glDrawBuffer" | "glReadBuffer" if matches!(a[0], 0x404 | 0x405) => {}
             "glPolygonMode" if a[1] == 0x1b02 => {}
             "glShadeModel" | "glPolygonMode" | "glDrawBuffer" | "glReadBuffer" => return Err(ENUM),
+            "glReadPixels" => self.read_pixels(mem, r, a)?,
             "glPixelStorei"
+            | "glCopyTexImage2D"
+            | "glCopyTexSubImage2D"
             | "glBindTexture"
             | "glDeleteTextures"
             | "glGenTextures"

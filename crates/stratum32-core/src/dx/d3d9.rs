@@ -345,6 +345,12 @@ pub(super) fn invoke(m: &mut Machine, kind: Interface, n: &str, a: &[u32]) -> Re
                 r.commands.extend(ids);
             }
         }
+        (Device9, "GetRenderTargetData") => {
+            if !valid(m, a[1], Surface9) || !valid(m, a[2], Surface9) {
+                return Ok(INVALID);
+            }
+            return resources::read_target(m, a[1], a[2]);
+        }
         (Device9, "SetDepthStencilSurface") => {
             if a[1] != 0 && (!valid(m, a[1], Surface9) || m.resource(a[1])?.usage & 2 == 0) {
                 return Ok(INVALID);

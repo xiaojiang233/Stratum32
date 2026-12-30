@@ -85,6 +85,7 @@ fn checked_indexed_arrays_do_not_emit_partial_draws() {
     assert_eq!(cmd[55], 2f32.to_bits());
     assert_eq!(cmd[57], 0.5f32.to_bits());
     assert_eq!(cmd[59], 0xffff0000);
+    m.memory.write_u32(p + 64, 0).unwrap();
     m.memory.write_u32(p + 68, u32::MAX).unwrap();
     gl(&mut m, "glDrawElements", &[4, 2, 0x1405, p + 64]);
     assert_eq!(gl(&mut m, "glGetError", &[]), 0x502);
@@ -96,4 +97,46 @@ fn checked_indexed_arrays_do_not_emit_partial_draws() {
     );
     assert_eq!(gl(&mut m, "glGetError", &[]), 0x502);
     assert!(m.take_gpu().is_empty());
+}
+
+#[test]
+fn gl_readback_checks_bounds_pack_and_forwarding() {
+    let mut m = machine();
+    let p = 0x16000;
+    setup(&mut m, p);
+    gl(&mut m, "glPixelStorei", &[0xd02, 2]); // PACK_ROW_LENGTH
+    gl(&mut m, "glClear", &[0x4000]);
+    m.set_gpu_reader(|commands, id, area| {
+        assert!(commands.contains(&2));
+        assert_eq!((id, area), (0, [3, 4, 1, 2]));
+        Some(vec![1, 2, 3, 4, 5, 6, 7, 8])
+    });
+    gl(
+        &mut m,
+        "glReadPixels",
+        &[3, 4, 1, 2, 0x80e0, 0x1401, u32::MAX],
+    );
+    assert_eq!(gl(&mut m, "glGetError", &[]), 0x502);
+    m.memory.write(p, &[42; 12]).unwrap();
+    gl(&mut m, "glReadPixels", &[3, 4, 1, 2, 0x80e0, 0x1401, p]);
+    assert_eq!(gl(&mut m, "glGetError", &[]), 0);
+    assert_eq!(
+        m.memory.bytes(p, 12).unwrap(),
+        &[3, 2, 1, 42, 42, 42, 42, 42, 7, 6, 5, 42]
+    );
+    assert!(m.take_gpu().is_empty());
+    m.set_gpu_reader(|_, _, _| Some(vec![1, 2, 3, 4]));
+    gl(
+        &mut m,
+        "glCopyTexImage2D",
+        &[0xde1, 0, 0x1908, 0, 0, 1, 1, 0],
+    );
+    let image = m.take_gpu();
+    assert_eq!(image[0], 16);
+    assert_eq!(&image[2..], &[0, 0, 1, 1, 0x04030201]);
+    gl(&mut m, "glCopyTexSubImage2D", &[0xde1, 0, 0, 0, 0, 0, 1, 1]);
+    let sub = m.take_gpu();
+    assert_eq!(&sub, &[15, image[1], 0, 0, 0, 1, 1, 0x04030201]);
+    gl(&mut m, "glReadPixels", &[0, 0, 2, 2, 0x1908, 0x1401, p]); // short host reply
+    assert_eq!(gl(&mut m, "glGetError", &[]), 0x502);
 }

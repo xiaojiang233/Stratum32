@@ -24,6 +24,7 @@ import {
 import init, { Emulator } from './pkg/stratum32_wasm';
 import {
   standby,
+  gpuHost,
   present,
   connectInput,
   focusWindow,
@@ -572,6 +573,7 @@ function load(file: Resource, mounts: Map<string, Resource>, folder?: MountedFol
   const mib = (el('memory-mib') as HTMLSelectElement).value;
   const next = new Emulator(file.bytes, 'C:\\' + guestRel, args, !!folder, mib ? Number(mib) : undefined);
   try {
+    next.set_gpu_host(gpuHost);
     if (folder) {
       mountFolder(next, folder);
       trace.checked = false;

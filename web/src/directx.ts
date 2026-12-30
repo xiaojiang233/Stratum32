@@ -464,6 +464,32 @@ export class DirectX {
       count,
     );
   }
+  readPixels(id: number, rect: Uint32Array) {
+    const gl = this.gl;
+    const [x, y, w, h] = rect;
+    if (w > 4096 || h > 4096) throw Error('Invalid pixel read size');
+    const rgba = new Uint8Array(w * h * 4);
+    if (!id) this.resolveMirror();
+    const previous = gl.getParameter(gl.READ_FRAMEBUFFER_BINDING);
+    const source = id ? gl.createFramebuffer() : null;
+    try {
+      gl.bindFramebuffer(gl.READ_FRAMEBUFFER, source);
+      if (id) {
+        const tex = this.textures.get(id);
+        if (!tex || !source) throw Error('Missing readback surface');
+        gl.framebufferTexture2D(gl.READ_FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+        if (gl.checkFramebufferStatus(gl.READ_FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE)
+          throw Error('Incomplete readback surface');
+      }
+      gl.readPixels(x | 0, y | 0, w, h, gl.RGBA, gl.UNSIGNED_BYTE, rgba);
+      if (gl.getError() !== gl.NO_ERROR) throw Error('WebGL readback failed');
+      return rgba;
+    } finally {
+      gl.bindFramebuffer(gl.READ_FRAMEBUFFER, previous);
+      gl.deleteFramebuffer(source);
+    }
+  }
+
   submit(data: Uint32Array, onPresent: (source: HTMLCanvasElement) => void) {
     const gl = this.gl;
     let i = 0;

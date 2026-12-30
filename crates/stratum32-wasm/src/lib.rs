@@ -8,6 +8,31 @@ extern "C" {
 }
 
 #[cfg(target_arch = "wasm32")]
+#[wasm_bindgen]
+extern "C" {
+    #[derive(Clone)]
+    #[wasm_bindgen(
+        typescript_type = "{ readPixels(commands: Uint32Array, id: number, rect: Uint32Array): Uint8Array }"
+    )]
+    pub type GpuHost;
+    #[wasm_bindgen(method,catch,js_name=readPixels)]
+    fn read_pixels(
+        this: &GpuHost,
+        commands: &[u32],
+        id: u32,
+        rect: &[u32],
+    ) -> Result<Vec<u8>, JsValue>;
+}
+
+#[cfg(target_arch = "wasm32")]
+impl GpuHost {
+    fn install(&self, m: &mut Machine) {
+        let host = self.clone();
+        m.set_gpu_reader(move |commands, id, rect| host.read_pixels(commands, id, &rect).ok());
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
 #[derive(Default)]
 struct Backend {
     name: String,
@@ -34,6 +59,8 @@ impl Backend {
 pub struct Emulator {
     #[cfg(target_arch = "wasm32")]
     backend: Backend,
+    #[cfg(target_arch = "wasm32")]
+    gpu_host: Option<GpuHost>,
     procs: Vec<Machine>,
     active: usize,
     fg: usize,
@@ -85,6 +112,8 @@ impl Emulator {
         Ok(Self {
             #[cfg(target_arch = "wasm32")]
             backend: Backend::default(),
+            #[cfg(target_arch = "wasm32")]
+            gpu_host: None,
             procs: vec![machine],
             active: 0,
             fg: 0,
@@ -166,6 +195,14 @@ impl Emulator {
     pub fn file(&self, path: &str) -> Option<Vec<u8>> {
         self.procs[self.fg].vfs.get(path).map(<[u8]>::to_vec)
     }
+    #[cfg(target_arch = "wasm32")]
+    pub fn set_gpu_host(&mut self, host: GpuHost) {
+        for m in &mut self.procs {
+            host.install(m);
+        }
+        self.gpu_host = Some(host);
+    }
+
     pub fn take_gpu(&mut self) -> Vec<u32> {
         self.procs[self.fg].take_gpu()
     }
@@ -281,6 +318,9 @@ impl Emulator {
                 #[cfg(target_arch = "wasm32")]
                 {
                     child.set_font_renderer(rasterize);
+                    if let Some(host) = &self.gpu_host {
+                        host.install(&mut child);
+                    }
                     self.backend.install(&mut child);
                 }
                 self.procs.push(child);

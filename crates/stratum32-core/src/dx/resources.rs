@@ -639,3 +639,73 @@ pub(super) fn invoke(m: &mut Machine, kind: Interface, n: &str, a: &[u32]) -> Re
     }
     Ok(0)
 }
+
+// D3D9's system-memory copy is synchronous. The canvas is bottom-up in
+// WebGL, while texture targets already store D3D's first row at GL y=0.
+pub(super) fn read_target(m: &mut Machine, src: u32, dst: u32) -> Result<u32> {
+    let (s, d) = (m.resource(src)?, m.resource(dst)?);
+    let busy = |id, v: Resource| {
+        m.dx.render
+            .image_locks
+            .contains_key(&(if v.owner == 0 { id } else { v.owner }, v.level))
+    };
+    if s.usage & 1 == 0
+        || s.pool != 0
+        || s.samples != 0
+        || s.level != 0
+        || d.pool != 2
+        || (s.w, s.h, s.fmt) != (d.w, d.h, d.fmt)
+        || busy(src, s)
+        || busy(dst, d)
+    {
+        return Ok(INVALID);
+    }
+    if !matches!(s.fmt, 21..=26) {
+        return Ok(0x8876086a);
+    }
+    let id = if src == m.dx.render.back {
+        0
+    } else if s.owner != 0 {
+        s.owner
+    } else {
+        src
+    };
+    if id != 0 {
+        m.upload(id)?;
+    }
+    let Some(rgba) = m.dx.render.read_pixels(id, [0, 0, s.w, s.h]) else {
+        return Ok(0x8876086a);
+    };
+    let dest = m.memory.bytes_mut(d.data, d.size as usize)?;
+    for (y, row) in dest.chunks_exact_mut(d.pitch() as usize).enumerate() {
+        let j = if id == 0 { s.h as usize - 1 - y } else { y };
+        let first = j * s.w as usize;
+        for (px, &[r, g, b, a]) in row
+            .chunks_exact_mut(d.bpp as usize)
+            .zip(&rgba.as_chunks::<4>().0[first..])
+        {
+            let v = match d.fmt {
+                21 | 22 => {
+                    px.copy_from_slice(&[b, g, r, if d.fmt == 22 { 255 } else { a }]);
+                    continue;
+                }
+                23 => (r as u16 >> 3) << 11 | (g as u16 >> 2) << 5 | (b as u16 >> 3),
+                24 | 25 => {
+                    u16::from(d.fmt == 24 || a >= 128) << 15
+                        | (r as u16 >> 3) << 10
+                        | (g as u16 >> 3) << 5
+                        | (b as u16 >> 3)
+                }
+                _ => {
+                    (a as u16 >> 4) << 12
+                        | (r as u16 >> 4) << 8
+                        | (g as u16 >> 4) << 4
+                        | (b as u16 >> 4)
+                }
+            };
+            px.copy_from_slice(&v.to_le_bytes());
+        }
+    }
+    m.modified(dst)?;
+    Ok(0)
+}

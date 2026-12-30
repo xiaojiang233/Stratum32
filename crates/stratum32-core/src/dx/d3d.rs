@@ -8,8 +8,10 @@ pub(super) fn display_format(bits: u32) -> u32 {
     }
 }
 
+type Reader = dyn Fn(&[u32], u32, [u32; 4]) -> Option<Vec<u8>>;
 #[derive(Default)]
 pub(crate) struct Render {
+    reader: Option<Box<Reader>>,
     pub(super) resources: BTreeMap<u32, resources::Resource>,
     pub(super) image_locks: BTreeMap<(u32, u32), u32>,
     pub(super) back: u32,
@@ -46,6 +48,19 @@ pub(crate) struct Render {
     pub fullscreen: bool,
 }
 impl Render {
+    // Readback is a synchronization point. Submit earlier draws before
+    // returning pixels to the guest, even if it hasn't presented yet.
+    pub(super) fn read_pixels(&mut self, id: u32, area: [u32; 4]) -> Option<Vec<u8>> {
+        let read = self.reader.as_ref()?;
+        let [_, _, w, h] = area;
+        if !self.enabled || w > 4096 || h > 4096 {
+            return None;
+        }
+        self.batch = None;
+        let data = read(&self.commands, id, area);
+        self.commands.clear();
+        data.filter(|p| p.len() == (w * h * 4) as usize)
+    }
     fn bound_resources(&self) -> Vec<u32> {
         if self.api9 {
             let mut held = vec![
@@ -143,6 +158,12 @@ impl Machine {
         Ok(())
     }
 
+    pub fn set_gpu_reader(
+        &mut self,
+        reader: impl Fn(&[u32], u32, [u32; 4]) -> Option<Vec<u8>> + 'static,
+    ) {
+        self.dx.render.reader = Some(Box::new(reader));
+    }
     pub fn enable_gpu(&mut self) {
         self.dx.render.enabled = true;
     }
