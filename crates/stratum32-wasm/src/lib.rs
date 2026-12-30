@@ -130,9 +130,11 @@ impl Emulator {
         }
     }
 
-    pub fn mount(&mut self, path: &str, bytes: &[u8]) {
+    // Take ownership of the buffer wasm-bindgen already copied into linear
+    // memory. A second full copy can cost hundreds of MiB for game archives.
+    pub fn mount(&mut self, path: &str, bytes: Vec<u8>) {
         let idx = self.vfs_owner();
-        self.procs[idx].vfs.mount(path, bytes.to_vec());
+        self.procs[idx].vfs.mount(path, bytes);
     }
     pub fn defer_file(&mut self, path: &str, size: f64) {
         let vfs = &mut self.procs[self.fg].vfs;

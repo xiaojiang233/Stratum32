@@ -50,7 +50,7 @@ CLI 和网页用同一个 `guest_memory_size` 校验 64–1024 MiB 的选择。�
 
 [CpuBackend](crates/stratum32-core/src/cpu/mod.rs) 接收 Cpu 和 Memory。默认后端为 [BlockInterpreter](crates/stratum32-core/src/cpu/block.rs)：按基本块将 `iced-x86` 解码结果降维为紧凑微指令（支持常用整数、x87 热点指令、冷门指令回退槽与 `FallbackTerm`），通过 `Memory::code_gen` 代际计数替代每指令字节比对，并在块内直连跳转目标、使用局部 `LazyFlags` 延迟计算算术标志位、对前向无重叠 `rep movs*` / `rep stos*` 做整块快路径拷贝；内存 1/2/4 字节读写在单页内走内联快路径，移位改为 O(1) 位运算。单步、断点与 `--trace-from` 仍走精确单指令路径。同时保留 `CachedInterpreter` 与 `Interpreter` 便于对照验证。通过 `Machine::set_backend` 替换后端。浏览器另外提供可选的 WASM 动态编译后端。
 
-`run_slice(budget)` 在预算耗尽、让出执行权、回调结束、退出或错误时返回，并在入口处轮询音频通知。默认每步推进虚拟时钟 1 微秒（启用 Direct3D 帧后按每 256 步推进 1 微秒以配合 `Present` 节奏）；音频流游标可通过 `advance_audio(ms)` 独立按墙钟推进，保证帧率低于 60 FPS 时 BGM 仍维持 1× 音高和速度。Sleep 额外计入请求的时长，消息泵空闲时由宿主通过 `advance_time` 计入经过的时间。`drain_output` 取走按产生顺序排队的 stdout、stderr 和 API Trace。WriteFile 的输出先于该调用的返回值日志。
+`run_slice(budget)` 在预算耗尽、让出执行权、回调结束、退出或错误时返回，并在入口处轮询音频通知。默认每步推进虚拟时钟 1 微秒（Direct3D 或已开始显示独占 DirectDraw 主表面时，每 256 步推进 1 微秒，避免一次绘制消耗整个定时周期、让 `WM_TIMER` 持续占用消息泵）；音频流游标可通过 `advance_audio(ms)` 独立按墙钟推进，保证帧率低于 60 FPS 时 BGM 仍维持 1× 音高和速度。Sleep 额外计入请求的时长，消息泵空闲时由宿主通过 `advance_time` 计入经过的时间。`drain_output` 取走按产生顺序排队的 stdout、stderr 和 API Trace。WriteFile 的输出先于该调用的返回值日志。
 
 ## x86 → WASM 热点基本块
 
@@ -112,11 +112,12 @@ CLI 和网页用同一个 `guest_memory_size` 校验 64–1024 MiB 的选择。�
 
 - [GDI](crates/stratum32-core/src/gdi/) 保存主客户表面、`surfaces` 次级窗口表面、兼容 DC 和位图。DIB 可以直接引用客体内存。系统色和画刷使用 COLORREF，写入显示表面时转为 RGBA。
 - [Classic](crates/stratum32-core/src/classic/) 在合成帧时先通过 `cache_missing_glyphs` 经由 `set_font_renderer`（浏览器端为 [font.js](crates/stratum32-wasm/src/font.js)）缓存非内置字形，再按桌面、主窗口、Z 序次级窗口、展开的 `ComboBox` 下拉列表与对话框顺序合成。控件覆盖 BUTTON、STATIC、单行 EDIT、SCROLLBAR、LISTBOX、COMBOBOX、`msctls_progress32` 与 `msctls_trackbar32`。
-- [输入](crates/stratum32-core/src/classic/input.rs) 通过 `post_pointer` 先按逆 Z 序命中测试可见次级窗口（标题栏拖动、关闭按钮、下拉列表与子控件），再落回主窗口。菜单与按钮产生 `WM_COMMAND`，列表与组合框产生 `LBN_SELCHANGE`/`CBN_SELCHANGE`，滚动条产生 `WM_HSCROLL` 或 `WM_VSCROLL`。`MessageBox` 打开时阻断底层所有顶层窗口点击。
+- [输入](crates/stratum32-core/src/classic/input.rs) 通过 `post_pointer` 先按逆 Z 序命中测试可见次级窗口（标题栏拖动、关闭按钮、下拉列表与子控件），再落回主窗口。菜单与按钮产生 `WM_COMMAND`，列表与组合框产生 `LBN_SELCHANGE`/`CBN_SELCHANGE`，滚动条产生 `WM_HSCROLL` 或 `WM_VSCROLL`。独占 DirectDraw 自绘对话框同样遵循子窗口 Z 序与鼠标捕获，消息的 `lParam` 使用客户区坐标，`MSG.pt` 保留屏幕坐标。`MessageBox` 打开时阻断底层所有顶层窗口点击。
 - [WASM](crates/stratum32-wasm/src/lib.rs) 的 `take_frame` 导出像素指针、尺寸和脏区。纯客户绘制时把脏区平移到桌面，窗口或控件状态变化时合成整帧。[Canvas](web/src/display.ts) 每次重新创建 WASM 内存视图，在下一次 WASM 调用前用 `putImageData` 提交。CLI 直接读取相同的帧缓冲。
 
 ## 图形管线
 
+- [OLE32](crates/stratum32-core/src/hle/ole32.rs) 在当前进程内管理 `CoRegisterClassObject` 的注册引用和撤销令牌。`CoCreateInstance` 先按 CLSID 与上下文匹配可用注册项，调用客体的 `QueryInterface(IID_IClassFactory)`，未匹配时再查 `InprocServer32`。两条路径共用客体 `CreateInstance` 与 `Release` 回调，不提供跨进程 COM 封送。
 - **COM vtable ABI**（[dx/mod.rs](crates/stratum32-core/src/dx/mod.rs)、[dx/abi.rs](crates/stratum32-core/src/dx/abi.rs)）：在客户堆分配接口对象，首 DWORD 指向只读 vtable，槽位填入可复用 thunk。支持 `IDirectDraw7`/`IDirectDrawSurface7`/`IDirectDrawPalette`/`IDirectDrawClipper`、`IDirect3D8`/`IDirect3DDevice8`/纹理/表面/顶点与索引缓冲、`IDirectInput8A`/`IDirectInputDevice8A`（键盘与手柄空枚举）、`IDirectSound8`/`IDirectSoundBuffer8`/`IDirectSoundNotify`，共享引用计数并严格按 `接口::方法名` 报错。
 - **DirectDraw 7 → 软件帧缓冲**（[dx/ddraw.rs](crates/stratum32-core/src/dx/ddraw.rs)）：支持 8/16/24/32 bpp 表面、`DDSCAPS_COMPLEX | DDSCAPS_FLIP` 后备缓冲、`Blt`/`BltFast`（填充、色键透明与缩放）、`Flip` 与 `GetDC`/`ReleaseDC` 互通，直接输出到 `graphics.front`。
 - **Direct3D 8 → WebGL2**（[dx/d3d.rs](crates/stratum32-core/src/dx/d3d.rs)、[dx/resources.rs](crates/stratum32-core/src/dx/resources.rs)、[web/src/directx.ts](web/src/directx.ts)）：支持 DXT1/DXT3/DXT5 软解压、双纹理阶段（`op=7` 41 字 header + 9 字/顶点含 `uv1`）、离屏 RenderTarget FBO（`op=8`）、矩阵/UV 变换（保留 `D3DFVF_XYZRHW`）、6 字段 `D3DVIEWPORT8`（`gl.depthRange(minZ, maxZ)`）与相邻 quad 批处理。

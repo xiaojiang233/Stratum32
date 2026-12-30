@@ -106,6 +106,8 @@ npm run dev
 2. 多个 EXE 时从 **Files** 选目标程序。确认容量，按需填写参数。例如测试原版 Half-Life 的 OpenGL 路径时，可选 `hl.exe` 并填写 `-game valve -gl -windowed`。点 **Reset** 应用。
 3. 需要联网时，在重置后选择授权，再点 **Run**。出现故障时先保留日志中的首个未实现 API、模块名和 EIP。可用 CLI 的 `--imports` 查看静态导入，运行时动态加载的库需要另外检查。
 
+《红色警戒 2》共和国之辉 1.0 可直接用 **Open folder** 选中含 `Ra2.exe`、`Game.exe` 和 `Ra2.mix` 的解压目录，在 **Files** 中启动 `Ra2.exe`，让它创建游戏进程。单机遭遇战不需要联网。启动时游戏会扫描自定义地图。如果停留在“载入中”但指令数还在增长，可以先等它完成。网页的 `redraws/s` 表示画布更新次数，`s since redraw` 表示距上次更新的秒数。在含 `war of world.mpr` 的版本中，如果不玩这张自定义地图，可以临时把它移到挂载目录之外再打开目录。游戏和模拟器都不需要改动。若持续显示 `Waiting for input`，检查是否弹出了错误对话框。命令行排查大目录时请显式增大 `--limit`，默认 20 亿步可能在主菜单出现前用完。
+
 图形兼容性测试需要启用 WebGL2。当前使用独立 PE32 程序验证了下表中的部分绘制路径，尚未在 Half-Life 系列游戏中验证启动、关卡渲染或帧率。网页端仍不提供原生 WinSock 联机。
 
 ## 构建与测试
@@ -122,6 +124,11 @@ cargo check --locked --workspace --target wasm32-unknown-unknown
 cd web
 npm run build
 npm run test:jit
+# 可选，繁体中文版 RA2 1.0、1024×768，使用本地游戏目录检查菜单、遭遇战和战场
+GAME_DIR="/path/to/ra2" npm run test:ra2
+GAME_DIR="/path/to/ra2" STRATUM32_JIT=1 npm run test:ra2
+# 只验证主菜单，便于比较不同地图目录的启动时间与指令数
+GAME_DIR="/path/to/ra2" npm run test:ra2 -- --menu-only
 # PE32 经 WGL、OpenGL 和 DX9 真实调用 WebGL2，检查画布和客体读回的像素
 npm run test:apis
 # 可选，目录启动、惰性元数据查询、512 MiB 和 1 GiB 的实际分配及末端读写
@@ -186,7 +193,7 @@ i686-w64-mingw32-clang -Os -mno-sse -nostdlib -fno-stack-protector fixtures/hell
 | [kernel32 / win2k](crates/stratum32-core/src/hle/win2k.rs) | 模块加载与释放、内存、同步文件 I/O、内存映射、INI 键值与整节读写（含延迟挂载、CP932 和带 BOM 的 UTF-16LE）、英日日期时间格式（A/W）、闰日校验、子目录与通配搜索、延迟 VFS 文件大小、`GetFileAttributesExA/W`、`FindFirstFileExA/W`、`GetFileSizeEx`、`SetFilePointerEx`（当前文件内容偏移限 32 位）、事件/线程/互斥量/`WaitFor*`、`Interlocked*`、环境与错误码 |
 | [user32 / win2k_user / controls](crates/stratum32-core/src/hle/user32.rs) | 多顶层窗口与 Z 序、模态/非模态与 `WS_CHILD` 透明对话框（含 `DWL_DLGPROC`）、子控件子类化与更新矩形（`InvalidateRect`/`GetUpdateRect`/`ValidateRect`/`BeginPaint`/`UpdateWindow`）、`WM_ACTIVATEAPP`/`WM_ACTIVATE`/`WM_DRAWITEM`、菜单、定时器、剪贴板、常见标准与通用控件 |
 | [gdi32](crates/stratum32-core/src/hle/gdi32.rs) | 软件 DC（主窗口与次级表面）、画笔/画刷/调色板、文本（含宿主 Canvas 字体回退）、矩形/椭圆/线条、兼容位图、1–32 位 DIB、`BitBlt`/`StretchBlt`/`PatBlt` 常用光栅操作 |
-| [comctl32 / comdlg32 / shell32 / ole32 / oleaut32 / version / shlwapi / imm32](crates/stratum32-core/src/hle/mod.rs) | 常用通用控件初始化、文件/颜色对话框、Shell 辅助函数、最小 COM/OLE、版本查询、盘符、UNC、路径合并与规范化、文件扩展名和命令行参数（ANSI 按 CP932、宽字符按 UTF-16 计算地址）与 IME 兼容存根 |
+| [comctl32 / comdlg32 / shell32 / ole32 / oleaut32 / version / shlwapi / imm32](crates/stratum32-core/src/hle/mod.rs) | 常用通用控件初始化、文件/颜色对话框、Shell 辅助函数、进程内 COM 类工厂注册与激活、版本查询、盘符、UNC、路径合并与规范化、文件扩展名和命令行参数（ANSI 按 CP932、宽字符按 UTF-16 计算地址）与 IME 兼容存根 |
 | [msvcrt](crates/stratum32-core/src/hle/msvcrt.rs) | Win2000 常用 `cdecl` CRT 子集：堆分配、`mem*`/`str*`/`wcs*`/`is*`/`to*`、变参 `printf`/`scanf`、stdio `FILE*`、数学、`rand`/`srand`、启动与退出回调 |
 | [winmm / advapi32](crates/stratum32-core/src/hle/winmm.rs) | `timeGetTime`、`mmio*`（128 KiB 客体缓冲 + 延迟加载）、浏览器 WinMM MIDI 输出（基础波形、16 通道、32 复音、无外置音色库），手柄与 waveOut 无设备回退、进程私有注册表 |
 | [WinSock](crates/stratum32-core/src/hle/wsock.rs) | IPv4 地址转换、字节序、线程错误码、启动引用计数。原生端支持按对端授权或显式完全访问、`gethostbyname`、TCP 客户端、UDP、`MSG_PEEK`、`FIONBIO` 和常用套接字选项。网页端保留离线行为 |

@@ -94,6 +94,9 @@ let programKey: string | undefined;
 let lastPerf = 0,
   lastSteps = 0,
   lastFrames = 0,
+  observedFrames = 0,
+  softwareUpdates = 0,
+  lastUpdate = 0,
   lastAudio = 0;
 let nextPresent = 0;
 let loading = false;
@@ -240,10 +243,14 @@ let scrollPending = false;
 function drain() {
   if (!vm) return;
   const opening = el('window-close').hidden;
-  present(vm, memory);
+  const updated = present(vm, memory);
   mixer.pushMidi(vm.take_midi());
   if (mountedFolder) {
-    el('perf').dataset.frames = String(vm.frame_count());
+    // DirectDraw can write to the front buffer without Flip. Count actual
+    // software redraws for the display only, never throttle each Blt/Unlock.
+    if (updated) softwareUpdates++;
+    const frames = vm.frame_count();
+    el('perf').dataset.frames = String(frames);
     mixer.push(vm.take_audio());
     try {
       persist(vm, mountedFolder);
@@ -252,13 +259,19 @@ function drain() {
     }
     const now = performance.now(),
       elapsed = now - lastPerf;
+    if (updated || frames !== observedFrames) lastUpdate = now;
+    observedFrames = frames;
     if (elapsed >= 1000) {
-      const fps = ((vm.frame_count() - lastFrames) * 1000) / elapsed;
+      const presented = frames > lastFrames ? frames - lastFrames : 0;
+      const progress = presented || softwareUpdates
+        ? (((presented || softwareUpdates) * 1000) / elapsed).toFixed(1) + (presented ? ' FPS' : ' redraws/s')
+        : Math.floor((now - lastUpdate) / 1000) + 's since redraw';
       el('perf').textContent =
-        ((vm.steps - lastSteps) / elapsed / 1000).toFixed(1) + ' MIPS · ' + fps.toFixed(1) + ' FPS';
+        (Math.max(0, vm.steps - lastSteps) / elapsed / 1000).toFixed(1) + ' MIPS · ' + progress;
       lastPerf = now;
       lastSteps = vm.steps;
-      lastFrames = vm.frame_count();
+      lastFrames = frames;
+      softwareUpdates = 0;
     }
   }
   if (opening && running) focusWindow();
@@ -598,8 +611,8 @@ function load(file: Resource, mounts: Map<string, Resource>, folder?: MountedFol
   nextPresent = 0;
   delete el('perf').dataset.frames;
   el('perf').textContent = '';
-  lastPerf = performance.now();
-  lastSteps = lastFrames = lastAudio = 0;
+  lastPerf = lastUpdate = performance.now();
+  lastSteps = lastFrames = observedFrames = lastAudio = softwareUpdates = 0;
   resSelect.value = currentResolution();
   standby();
   idleSince = 0;

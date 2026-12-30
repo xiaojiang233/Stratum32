@@ -341,7 +341,7 @@ fn run() -> Result<u32> {
             break Ok(0);
         }
         if active == fg && game && polls > 500 {
-            break Err("no Present in 500 polls".into());
+            break Err("no Present or software redraw in 500 polls".into());
         }
         if machine.steps >= limit {
             break Err(format!("step limit reached, EIP={:#010x}", machine.cpu.eip));
@@ -459,7 +459,10 @@ fn run() -> Result<u32> {
                         active = n;
                     }
                 } else if reason == Yield::Poll || procs[fg].has_timers() {
-                    if procs[fg].frame_count() != last_frame {
+                    // A game can update its DirectDraw primary surface in place
+                    // without calling Flip or incrementing the Present counter.
+                    let software_redraw = game && procs[fg].take_dirty_rect().is_some();
+                    if software_redraw || procs[fg].frame_count() != last_frame {
                         polls = 0;
                         last_frame = procs[fg].frame_count()
                     } else {

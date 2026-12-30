@@ -129,14 +129,14 @@ export function present(vm: Emulator, memory: WebAssembly.Memory) {
     dx ??= new DirectX();
     dx.submit(stream, source => presentGpu(source, title));
   }
-  if (dx && !vm.modal() && vm.exit_code === undefined) return;
+  if (dx && !vm.modal() && vm.exit_code === undefined) return false;
   const title = vm.window_title;
   if (title === undefined) {
     if (active) standby();
-    return;
+    return false;
   }
   const frame = vm.take_frame();
-  if (!frame.length) return;
+  if (!frame.length) return false;
   const [ptr, w, h, x, y, dw, dh] = frame;
   if (label.textContent !== (title || 'Win32 window')) {
     label.textContent = title || 'Win32 window';
@@ -155,6 +155,7 @@ export function present(vm: Emulator, memory: WebAssembly.Memory) {
   // Recreate the view after every WASM call. Memory growth can detach an old buffer.
   const rgba = new Uint8ClampedArray(memory.buffer, ptr, w * h * 4);
   context.putImageData(new ImageData(rgba, w, h), 0, 0, x, y, dw, dh);
+  return true;
 }
 
 const vk: Record<string, number> = {
