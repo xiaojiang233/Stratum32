@@ -110,6 +110,7 @@ pub(crate) enum Action {
     Return(u32),
     ExitThread(u32),
     Raise,
+    Unwind,
     Wait,
     Block {
         handles: Vec<u32>,
@@ -141,6 +142,7 @@ enum Resume {
     Window(Call, [u32; 4], Finish),
     Invoke(Call, InvokeFinish),
     Handler(seh::Exception),
+    Unwind(seh::Unwind),
     Jump(u32),
 }
 pub(crate) struct Frame {
@@ -241,6 +243,7 @@ impl Machine {
                 }
             }
             Some(Resume::Handler(exception)) => return exception.resume(self, result),
+            Some(Resume::Unwind(unwind)) => return unwind.resume(self, result),
             Some(Resume::Jump(va)) => {
                 self.cpu.eip = va;
                 self.state = State::Running;
@@ -325,6 +328,7 @@ impl Machine {
                 return self.exit_current_thread();
             }
             Action::Raise => return seh::raise(self, call),
+            Action::Unwind => return seh::unwind(self, call),
             Action::Return(value) => self.complete_call(call, value),
             // Retry the same thunk with its original arguments once a message matches.
             Action::Wait => self.state = State::Yield(Yield::Message),

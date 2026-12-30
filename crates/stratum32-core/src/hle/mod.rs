@@ -192,6 +192,7 @@ pub(crate) fn invoke(m: &mut Machine, s: &Symbol, args: &[u32]) -> Result<Action
             Ok(Action::ExitThread(args[0]))
         }
         "kernel32.dll" if s.name == "RaiseException" => Ok(Action::Raise),
+        "kernel32.dll" if s.name == "RtlUnwind" => Ok(Action::Unwind),
         "kernel32.dll" if s.name == "Sleep" && !m.sched.threads.is_empty() && args[0] > 0 => {
             Ok(Action::Block {
                 handles: vec![],

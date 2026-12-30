@@ -404,3 +404,52 @@ fn nonlocal_seh_exit_releases_only_abandoned_frames() {
         assert_eq!(m.heap.available(), before);
     }
 }
+
+#[test]
+fn targeted_unwind_calls_cleanups_in_order_and_preserves_target() {
+    let mut m = machine();
+    let p = call(&mut m, "VirtualAlloc", &[0, 4096, 0x3000, 0x40]);
+    // Handler returns ExceptionContinueSearch, caller checks each dispatch.
+    m.memory.write(p, &[0xb8, 1, 0, 0, 0, 0xc3]).unwrap();
+    let sp = m.cpu.regs[ESP] - 24;
+    m.cpu.regs[ESP] = sp;
+    let target = sp + 16;
+    let fs = m.cpu.fs_base;
+    m.memory.write_u32(fs, sp).unwrap();
+    for (i, v) in [sp + 8, p, target, p, u32::MAX, p].into_iter().enumerate() {
+        m.memory.write_u32(sp + i as u32 * 4, v).unwrap();
+    }
+    let thunk = m.imports.bind("kernel32.dll", "RtlUnwind").unwrap();
+    let before = m.heap.available();
+    for value in [123, 0, 0x401000, target, 0x401000] {
+        m.cpu.push(&mut m.memory, value).unwrap();
+    }
+    m.cpu.eip = thunk;
+    m.step().unwrap();
+    for frame in [sp, sp + 8] {
+        assert_eq!(m.cpu.eip, p);
+        assert_eq!(m.memory.read_u32(fs).unwrap(), frame);
+        let args = m.cpu.regs[ESP] + 4;
+        let record = m.memory.read_u32(args).unwrap();
+        assert_eq!(m.memory.read_u32(record).unwrap(), 0xc0000027);
+        assert_eq!(m.memory.read_u32(record + 4).unwrap(), 2);
+        assert_eq!(m.memory.read_u32(args + 4).unwrap(), frame);
+        m.run_slice(3).unwrap();
+    }
+    assert_eq!(m.memory.read_u32(fs).unwrap(), target);
+    assert_eq!(
+        (m.cpu.eip, m.cpu.regs[EAX], m.cpu.regs[ESP]),
+        (0x401000, 123, sp)
+    );
+    assert_eq!(m.heap.available(), before);
+    // The same slot can now be reused without linking to itself.
+    m.memory.write_u32(fs, sp).unwrap();
+    m.memory.write_u32(sp, sp).unwrap();
+    for value in [0, 0, 0, target, 0x401000] {
+        m.cpu.push(&mut m.memory, value).unwrap();
+    }
+    m.cpu.eip = thunk;
+    assert!(m.step().unwrap_err().contains("unwind chain"));
+    assert_eq!(m.memory.read_u32(fs).unwrap(), sp);
+    assert_eq!(m.heap.available(), before);
+}

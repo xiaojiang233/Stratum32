@@ -768,7 +768,7 @@ pub(crate) fn invoke(m: &mut Machine, n: &str, a: &[u32]) -> Result<u32> {
             }
             Ok(1)
         }
-        "IsDBCSLeadByte" | "UnhandledExceptionFilter" | "RtlUnwind" | "WinExec" => Ok(0),
+        "IsDBCSLeadByte" | "UnhandledExceptionFilter" | "WinExec" => Ok(0),
         "OpenFile" => {
             let raw = ansi(m, a[0])?;
             let path = m.vfs.resolve(&raw);

@@ -193,3 +193,108 @@ impl Exception {
         Ok(())
     }
 }
+
+// RtlUnwind runs cleanup handlers below the target before the CRT installs
+// its catch frame. Keep the walk resumable across host calls and preemption.
+pub(super) struct Unwind {
+    call: Call,
+    record: u32,
+    scratch: u32,
+    frames: Vec<(u32, u32, u32)>, // registration, handler, next
+}
+
+pub(super) fn unwind(m: &mut Machine, call: Call) -> Result<()> {
+    let target = call.args[0];
+    let end = if target == 0 { u32::MAX } else { target };
+    let mut reg = m.memory.read_u32(m.cpu.fs_base)?;
+    let (lo, hi) = m.current_stack_bounds()?;
+    let mut frames = Vec::new();
+    // Validate the path before changing the chain. In particular the target
+    // may not be on this thread's stack, or an old registration may loop.
+    while reg != end {
+        if frames.len() >= 256 || !reg.is_multiple_of(4) || reg < lo || reg > hi.saturating_sub(8) {
+            return Err(format!("invalid unwind chain at {reg:#x}"));
+        }
+        let next = m.memory.read_u32(reg)?;
+        if next <= reg {
+            return Err(format!("nonascending unwind chain at {reg:#x}"));
+        }
+        frames.push((reg, m.memory.read_u32(reg + 4)?, next));
+        reg = next;
+    }
+    if end != u32::MAX && (!end.is_multiple_of(4) || end < lo || end > hi.saturating_sub(8)) {
+        return Err(format!("invalid unwind target {target:#x}"));
+    }
+    let supplied = call.args[2];
+    let mut flags = 2; // EXCEPTION_UNWINDING
+    if target == 0 {
+        flags |= 4;
+    }
+    if supplied != 0 {
+        m.memory.bytes(supplied, 80)?;
+        flags |= m.memory.read_u32(supplied + 4)?;
+        m.memory.check_write(supplied + 4, 4)?;
+    }
+    let scratch = m.heap.alloc(&mut m.memory, 80 + 716 + 4, true)?;
+    if scratch == 0 {
+        return Err("no space for unwind context".into());
+    }
+    let record = if supplied != 0 {
+        supplied
+    } else {
+        m.memory.write_u32(scratch, 0xc0000027)?; // STATUS_UNWIND
+        m.memory.write_u32(scratch + 12, call.ret)?;
+        scratch
+    };
+    m.memory.write_u32(record + 4, flags)?;
+    let ctx = scratch + 80;
+    m.memory.write_u32(ctx, 0x10003)?;
+    for (r, offset) in REGISTERS {
+        m.memory.write_u32(ctx + offset, m.cpu.regs[r])?;
+    }
+    m.memory.write_u32(ctx + 176, call.args[3])?;
+    m.memory.write_u32(ctx + 184, call.ret)?;
+    m.memory.write_u32(ctx + 192, m.cpu.eflags)?;
+    m.memory.write_u32(ctx + 196, call.next_sp)?;
+    frames.reverse();
+    Unwind {
+        call,
+        record,
+        scratch,
+        frames,
+    }
+    .dispatch(m)
+}
+
+impl Unwind {
+    fn dispatch(self, m: &mut Machine) -> Result<()> {
+        let Some(&(registration, handler, _)) = self.frames.last() else {
+            m.heap.free(self.scratch);
+            let result = self.call.args[3];
+            // On i386 the caller resumes after the RtlUnwind call.
+            m.complete_call(self.call, result);
+            return Ok(());
+        };
+        let ctx = self.scratch + 80;
+        if let Err(e) = m.call_guest(
+            handler,
+            &[self.record, registration, ctx, ctx + 716],
+            Abi::Cdecl,
+        ) {
+            m.heap.free(self.scratch);
+            return Err(e);
+        }
+        m.frames.last_mut().unwrap().resume = Some(Resume::Unwind(self));
+        Ok(())
+    }
+
+    pub(super) fn resume(mut self, m: &mut Machine, disposition: u32) -> Result<()> {
+        if disposition != 1 {
+            m.heap.free(self.scratch);
+            return Err(format!("unsupported unwind disposition {disposition}"));
+        }
+        let (_, _, next) = self.frames.pop().unwrap();
+        m.memory.write_u32(m.cpu.fs_base, next)?;
+        self.dispatch(m)
+    }
+}
