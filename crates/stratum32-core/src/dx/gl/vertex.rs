@@ -140,7 +140,7 @@ pub(super) fn format(n: &str) -> Option<Format> {
     })
 }
 impl Context {
-    fn attribute(&mut self, attr: usize, v: [f32; 4]) -> GlResult<()> {
+    pub(super) fn attribute(&mut self, attr: usize, v: [f32; 4]) -> GlResult<()> {
         match attr {
             0 => {
                 if self.primitive.is_none() {
@@ -159,6 +159,10 @@ impl Context {
         Ok(())
     }
     pub(super) fn immediate(&mut self, mem: &Memory, fmt: Format, args: &[u32]) -> GlResult<()> {
+        let (attr, v) = Self::decode(mem, fmt, args)?;
+        self.attribute(attr, v)
+    }
+    pub(super) fn decode(mem: &Memory, fmt: Format, args: &[u32]) -> GlResult<(usize, [f32; 4])> {
         let mut v = [0., 0., 0., 1.];
         let attr = if fmt.multi {
             let i = args[0].wrapping_sub(0x84c0) as usize;
@@ -179,7 +183,7 @@ impl Context {
                 number(a[i], fmt.ty, attr == 1 || attr == 2)?
             };
         }
-        self.attribute(attr, v)
+        Ok((attr, v))
     }
     fn element(&mut self, mem: &Memory, index: u32) -> GlResult<()> {
         // Vertex comes last because it snapshots all other attributes.
@@ -303,6 +307,69 @@ impl Context {
         ]);
         r.commands.extend(self.scissor);
         r.commands.extend(self.fog.map(f32::to_bits));
+    }
+    // Display lists hold the values of enabled arrays at compile time.
+    // Unspecified attributes still come from the caller at replay time.
+    pub(super) fn capture_arrays(
+        &mut self,
+        mem: &Memory,
+        n: &str,
+        a: &[u32],
+    ) -> GlResult<(Vec<Vertex>, [bool; 5])> {
+        let saved = (self.current, self.primitive);
+        let mut vertices = std::mem::take(&mut self.vertices);
+        let element = n == "glArrayElement";
+        self.primitive = element.then_some(0);
+        let res = self.geometry(mem, &mut Render::default(), n, a);
+        if element && self.vertices.is_empty() {
+            self.vertices.push(self.current);
+        }
+        self.current = saved.0;
+        self.primitive = saved.1;
+        std::mem::swap(&mut vertices, &mut self.vertices);
+        res?;
+        Ok((vertices, self.arrays.map(|a| a.enabled)))
+    }
+    pub(super) fn replay_arrays(
+        &mut self,
+        r: &mut Render,
+        mode: Option<u32>,
+        values: &[Vertex],
+        enabled: [bool; 5],
+    ) -> GlResult<()> {
+        if mode.is_some() && self.primitive.is_some() {
+            return Err(OP);
+        }
+        let saved = self.current;
+        if mode.is_some() {
+            self.vertices.clear();
+        }
+        for v in values {
+            if enabled[1] {
+                self.current.color = v.color;
+            }
+            if enabled[2] {
+                self.current.normal = v.normal;
+            }
+            for i in 0..2 {
+                if enabled[3 + i] {
+                    self.current.uv[i] = v.uv[i];
+                }
+            }
+            if enabled[0] {
+                if mode.is_some() {
+                    self.current.pos = v.pos;
+                    self.vertices.push(self.current);
+                } else {
+                    self.attribute(0, v.pos)?;
+                }
+            }
+        }
+        if let Some(kind) = mode {
+            self.current = saved;
+            self.draw(r, kind);
+        }
+        Ok(())
     }
     fn draw(&self, r: &mut Render, mode: u32) {
         let n = self.vertices.len();

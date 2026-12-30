@@ -1,5 +1,6 @@
 //! Desktop OpenGL compatibility path. WGL handles belong to this VM. No guest
 //! pointer, GL name, extension string or shader source is a host handle.
+mod lists;
 mod matrix;
 mod texture;
 mod vertex;
@@ -33,6 +34,7 @@ pub(super) struct Wgl {
 }
 
 struct Context {
+    lists: lists::Lists,
     error: u32,
     size: [u32; 2],
     viewport: [u32; 4],
@@ -73,6 +75,7 @@ struct Context {
 impl Context {
     fn new([w, h]: [u32; 2]) -> Self {
         Self {
+            lists: Default::default(),
             error: 0,
             size: [w, h],
             viewport: [0, 0, w, h],
@@ -141,6 +144,10 @@ pub(crate) fn argc(dll: &str, n: &str) -> Option<u32> {
             "wglMakeCurrent" | "wglSwapLayerBuffers" => 2,
             "glEnd" | "glFinish" | "glFlush" | "glGetError" | "glLoadIdentity" | "glPushMatrix"
             | "glPopMatrix" => 0,
+            "glEndList" => 0,
+            "glGenLists" | "glIsList" | "glCallList" | "glListBase" => 1,
+            "glDeleteLists" | "glNewList" => 2,
+            "glCallLists" => 3,
             "glBegin"
             | "glClear"
             | "glEnable"
@@ -378,7 +385,7 @@ pub(crate) fn invoke(m: &mut Machine, n: &str, a: &[u32]) -> Result<u32> {
         _ => {}
     }
     let ctx = m.dx.gl.contexts.get_mut(&rc).unwrap();
-    let res = ctx.call(&mut m.memory, &mut m.dx.render, &mut m.dx.gl.serial, n, a);
+    let res = ctx.dispatch(&mut m.memory, &mut m.dx.render, &mut m.dx.gl.serial, n, a);
     match res {
         Ok(v) => Ok(v),
         Err(err) => {
@@ -411,6 +418,10 @@ impl Context {
             key => {
                 let value = match key {
                     0xd33 => 4096,
+                    0xb30 => self.lists.mode(),
+                    0xb31 => 32,
+                    0xb32 => self.lists.base,
+                    0xb33 => self.lists.index(),
                     0x84e2 => 2,
                     0x84e0 => 0x84c0 + self.active as u32,
                     0x84e1 => 0x84c0 + self.client as u32,
@@ -642,7 +653,7 @@ impl Context {
             | "glTexParameterfv"
             | "glTexEnvi"
             | "glTexEnvf"
-            | "glTexEnvfv" => return self.texture(mem, r, seq, n, a),
+            | "glTexEnvfv" => return self.texture(mem, r, seq, n, a, None),
             _ => self.matrix(mem, n, a)?,
         }
         Ok(0)

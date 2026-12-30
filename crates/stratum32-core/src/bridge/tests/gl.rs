@@ -140,3 +140,56 @@ fn gl_readback_checks_bounds_pack_and_forwarding() {
     gl(&mut m, "glReadPixels", &[0, 0, 2, 2, 0x1908, 0x1401, p]); // short host reply
     assert_eq!(gl(&mut m, "glGetError", &[]), 0x502);
 }
+
+#[test]
+fn lists_snapshot_client_data_use_live_transforms_and_bound_recursion() {
+    let mut m = machine();
+    let p = 0x16000;
+    setup(&mut m, p);
+    m.take_gpu();
+    let id = gl(&mut m, "glGenLists", &[3]);
+    assert_ne!(id, 0);
+    assert_eq!(gl(&mut m, "glIsList", &[id]), 0);
+    gl(&mut m, "glNewList", &[id, 0x1300]);
+    m.memory.write(p, &[7, 11, 16, 255]).unwrap();
+    gl(
+        &mut m,
+        "glTexImage2D",
+        &[0xde1, 0, 4, 1, 1, 0, 0x1908, 0x1401, p],
+    );
+    gl(&mut m, "glColor4ubv", &[p]);
+    gl(&mut m, "glEnableClientState", &[0x8074]);
+    gl(&mut m, "glVertexPointer", &[2, 0x1406, 0, p + 32]);
+    for (i, x) in [0.25f32, 0., 0., 0.25, 0., 0.].iter().enumerate() {
+        m.memory
+            .write_u32(p + 32 + i as u32 * 4, x.to_bits())
+            .unwrap();
+    }
+    gl(&mut m, "glDrawArrays", &[4, 0, 3]);
+    gl(&mut m, "glEndList", &[]);
+    assert_eq!(gl(&mut m, "glGetError", &[]), 0);
+    assert_eq!(gl(&mut m, "glIsList", &[id]), 1);
+    m.memory.bytes_mut(p, 64).unwrap().fill(0);
+    gl(&mut m, "glDisableClientState", &[0x8074]);
+    gl(&mut m, "glTranslatef", &[0.5f32.to_bits(), 0, 0]);
+    assert!(m.take_gpu().is_empty());
+    gl(&mut m, "glNewList", &[id + 1, 0x1301]);
+    gl(&mut m, "glListBase", &[id]);
+    gl(&mut m, "glCallLists", &[1, 0x1401, p]);
+    gl(&mut m, "glEndList", &[]);
+    let cmd = m.take_gpu();
+    assert_eq!(cmd[0], 16);
+    assert_eq!(cmd[6], 0xff100b07);
+    assert_eq!(cmd[7 + 55], 0.75f32.to_bits());
+    assert_eq!(cmd[7 + 59], 0xff070b10);
+    m.memory.write_u8(p, 1).unwrap();
+    gl(&mut m, "glCallList", &[id + 1]);
+    assert_eq!(m.take_gpu(), cmd);
+    gl(&mut m, "glNewList", &[id + 2, 0x1300]);
+    gl(&mut m, "glCallList", &[id + 2]);
+    gl(&mut m, "glEndList", &[]);
+    gl(&mut m, "glCallList", &[id + 2]);
+    assert_eq!(gl(&mut m, "glGetError", &[]), 0x503);
+    gl(&mut m, "glDeleteLists", &[id, 3]);
+    assert_eq!(gl(&mut m, "glIsList", &[id + 1]), 0);
+}

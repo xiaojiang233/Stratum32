@@ -21,7 +21,7 @@ impl Texture {
     }
 }
 
-fn pixels(
+pub(super) fn pixels(
     mem: &Memory,
     dim: [u32; 2],
     fmt: u32,
@@ -146,6 +146,7 @@ impl Context {
         seq: &mut u32,
         n: &str,
         a: &[u32],
+        snapshot: Option<&[u32]>,
     ) -> GlResult<u32> {
         let id = self.bound[self.active];
         match n {
@@ -244,7 +245,9 @@ impl Context {
                 if r.commands.len().saturating_add((w * h) as usize) > 32 << 20 {
                     return Err(OOM);
                 }
-                let rgba = if copy {
+                let rgba = if let Some(values) = snapshot {
+                    values.to_vec()
+                } else if copy {
                     r.read_pixels(0, [a[start - 2], a[start - 1], w, h])
                         .ok_or(OP)?
                         .as_chunks::<4>()

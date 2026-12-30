@@ -15,7 +15,7 @@ function glQuad() {
     kernel32: ['Sleep','ExitProcess'], user32:['GetDC'],
     gdi32: ['ChoosePixelFormat','SetPixelFormat','SwapBuffers'],
     opengl32:['wglCreateContext','wglMakeCurrent','glEnable','glTexImage2D',
-      'glBegin','glTexCoord2f','glVertex2f','glEnd','glGetError','glReadPixels'],
+      'glBegin','glTexCoord2f','glVertex2f','glEnd','glGetError','glReadPixels','glNewList','glEndList','glCallList'],
   }, ({call,buf,emit})=>{
     const dc=data+48, pixel=data+64;
     buf.set([40,0,1,0,37,0,0,0,0,24]);
@@ -26,6 +26,7 @@ function glQuad() {
     call('SetPixelFormat',mem(dc),[0x50],data);
     call('wglCreateContext',mem(dc));
     call('wglMakeCurrent',mem(dc),[0x50]);
+    call('glNewList', 1, 0x1300);
     call('glEnable',0xde1);
     call('glTexImage2D',0xde1,0,3,1,2,0,0x1907,0x1401,pixel);
     call('glBegin',7);
@@ -35,6 +36,9 @@ function glQuad() {
       call('glVertex2f',u?one:neg,v?one:neg);
     }
     call('glEnd');
+    call('glEndList');
+    emit(0xc7, 0x05, ...bytes(pixel), ...bytes(0)); // overwrite original green texel
+    call('glCallList', 1);
     call('glReadPixels', 2, 2, 1, 1, 0x1908, 0x1401, data+96);
     call('SwapBuffers',mem(dc));
     call('Sleep',900);
@@ -478,7 +482,7 @@ try {
   });
   assert.ok(quad[0][0]>245 && quad[0][1]<10 && quad[1][0]<10 && quad[1][1]>245,JSON.stringify(quad));
   await wait('Exited (0)');
-  console.log('WGL, textured OpenGL quad and synchronous glReadPixels before swap passed.');
+  console.log('WGL, display list with a textured OpenGL quad and synchronous glReadPixels before swap passed.');
   await load('triangle.exe', triangle());
   await page.click('#run');
   await wait('Sleeping');
