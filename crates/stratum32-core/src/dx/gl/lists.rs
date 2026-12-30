@@ -13,6 +13,7 @@ enum Command {
     Matrix(bool, Mat),
     Image(bool, [u32; 9], Vec<u32>),
     Fog([f32; 4]),
+    Light(lighting::Setting),
     Call(u32),
     Calls(Vec<u32>),
     Base(u32),
@@ -107,6 +108,9 @@ impl Context {
             let (attr, v) = Self::decode(mem, fmt, a)?;
             return Ok(Command::Attr(attr, v));
         }
+        if lighting::handles(n) {
+            return Ok(Command::Light(lighting::decode(mem, n, a)?));
+        }
         let state = |name: &str, args: &[u32]| Command::State(name.into(), args.into());
         Ok(match n {
             "glCallList" => Command::Call(a[0]),
@@ -160,6 +164,11 @@ impl Context {
             // Only scalar calls may be replayed with unmodified parameters.
             "glBegin"
             | "glEnd"
+            | "glClearStencil"
+            | "glStencilOp"
+            | "glStencilMask"
+            | "glStencilFunc"
+            | "glPolygonOffset"
             | "glClear"
             | "glEnable"
             | "glDisable"
@@ -244,6 +253,7 @@ impl Context {
                 Command::State(n, a) => {
                     self.call(mem, r, seq, n, a)?;
                 }
+                Command::Light(s) => self.set_light(*s)?,
                 Command::Attr(attr, v) => self.attribute(*attr, *v)?,
                 Command::Arrays(mode, v, enabled) => self.replay_arrays(r, *mode, v, *enabled)?,
                 _ if self.primitive.is_some() => return Err(OP),
@@ -386,6 +396,7 @@ impl Context {
                 "glBegin" | "glEnd" => return Err(OP),
                 _ if b.inside
                     && !matches!(n, "glCallList" | "glCallLists" | "glArrayElement")
+                    && !n.starts_with("glMaterial")
                     && vertex::format(n).is_none() =>
                 {
                     return Err(OP)

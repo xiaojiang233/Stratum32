@@ -140,6 +140,13 @@ pub(super) fn format(n: &str) -> Option<Format> {
     })
 }
 impl Context {
+    fn append_vertex(&mut self) {
+        let mut v = self.current;
+        if self.is_enabled(0xb50) {
+            v.color = self.shade(v.pos, v.normal, v.color);
+        }
+        self.vertices.push(v);
+    }
     pub(super) fn attribute(&mut self, attr: usize, v: [f32; 4]) -> GlResult<()> {
         match attr {
             0 => {
@@ -150,7 +157,7 @@ impl Context {
                     return Err(OOM);
                 }
                 self.current.pos = v;
-                self.vertices.push(self.current);
+                self.append_vertex();
             }
             1 => self.current.color = v,
             2 => self.current.normal.copy_from_slice(&v[..3]),
@@ -307,6 +314,10 @@ impl Context {
         ]);
         r.commands.extend(self.scissor);
         r.commands.extend(self.fog.map(f32::to_bits));
+        r.commands.push(self.is_enabled(0xb90) as u32);
+        r.commands.extend(self.stencil);
+        r.commands.push(self.is_enabled(0x8037) as u32);
+        r.commands.extend(self.offset);
     }
     // Display lists hold the values of enabled arrays at compile time.
     // Unspecified attributes still come from the caller at replay time.
@@ -320,7 +331,11 @@ impl Context {
         let mut vertices = std::mem::take(&mut self.vertices);
         let element = n == "glArrayElement";
         self.primitive = element.then_some(0);
+        let lit = self.enabled.remove(&0xb50);
         let res = self.geometry(mem, &mut Render::default(), n, a);
+        if lit {
+            self.enabled.insert(0xb50);
+        }
         if element && self.vertices.is_empty() {
             self.vertices.push(self.current);
         }
@@ -359,7 +374,7 @@ impl Context {
             if enabled[0] {
                 if mode.is_some() {
                     self.current.pos = v.pos;
-                    self.vertices.push(self.current);
+                    self.append_vertex();
                 } else {
                     self.attribute(0, v.pos)?;
                 }
@@ -376,7 +391,12 @@ impl Context {
         if n == 0 || !r.enabled {
             return;
         }
+        // Expand strips and fans when flat shading needs one provoking
+        // color per primitive. Adjacent faces no longer share colors.
+        let flat = self.flat;
         let kind = match mode {
+            2 | 3 if flat => 2,
+            5 | 6 | 9 if flat => 4,
             0 => 1,
             1 => 2,
             2 | 3 => 3,
@@ -385,6 +405,11 @@ impl Context {
             _ => 6,
         };
         let count = match mode {
+            1 if flat => n / 2 * 2,
+            2 if flat => n * 2,
+            3 if flat => n.saturating_sub(1) * 2,
+            4 if flat => n / 3 * 3,
+            5 | 6 | 9 if flat => n.saturating_sub(2) * 3,
             2 => n + 1,
             7 => n / 4 * 6,
             8 => (n / 2).saturating_sub(1) * 6,
@@ -457,6 +482,16 @@ impl Context {
         let mvp = multiply(&self.mat[1], &self.mat[0]);
         for i in 0..count {
             let j = match mode {
+                2 | 3 if flat => (i / 2 + i % 2) % n,
+                5 if flat && i / 3 % 2 != 0 => i / 3 + [1, 0, 2][i % 3],
+                5 if flat => i / 3 + i % 3,
+                6 | 9 if flat => {
+                    if i.is_multiple_of(3) {
+                        0
+                    } else {
+                        i / 3 + i % 3
+                    }
+                }
                 2 => i % n,
                 7 => i / 6 * 4 + [0, 1, 2, 0, 2, 3][i % 6],
                 8 => i / 6 * 2 + [0, 1, 3, 0, 3, 2][i % 6],
@@ -467,7 +502,22 @@ impl Context {
             // The shared vertex stage maps D3D [0,w] back into GL [-w,w].
             p[2] = 0.5 * (p[2] + p[3]);
             out.extend(p.map(f32::to_bits));
-            out.push(pack(v.color));
+            let color = if flat {
+                let last = match mode {
+                    1 => i / 2 * 2 + 1,
+                    2 | 3 => (i / 2 + 1) % n,
+                    4 => i / 3 * 3 + 2,
+                    5 | 6 => i / 3 + 2,
+                    7 => i / 6 * 4 + 3,
+                    8 => i / 6 * 2 + 3,
+                    9 => 0,
+                    _ => j,
+                };
+                self.vertices[last].color
+            } else {
+                v.color
+            };
+            out.push(pack(color));
             for unit in 0..2 {
                 let uv = transform(&self.mat[unit + 2], v.uv[unit]);
                 out.extend([uv[0].to_bits(), uv[1].to_bits()]);

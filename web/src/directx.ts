@@ -168,6 +168,7 @@ export class DirectX {
   constructor() {
     const gl = this.surface.getContext('webgl2', {
       alpha: false,
+      stencil: true,
       antialias: false,
       preserveDrawingBuffer: true,
     });
@@ -526,6 +527,9 @@ export class DirectX {
         this.raster = undefined;
         gl.disable(gl.SCISSOR_TEST);
         gl.disable(gl.CULL_FACE);
+        gl.disable(gl.STENCIL_TEST);
+        gl.disable(gl.POLYGON_OFFSET_FILL);
+        gl.stencilMask(255);
         gl.frontFace(gl.CCW);
         gl.colorMask(true, true, true, true);
         gl.bindFramebuffer(gl.FRAMEBUFFER, null);
@@ -543,7 +547,8 @@ export class DirectX {
         gl.clearColor(...color(bg));
         gl.clearDepth(z);
         gl.depthMask(true);
-        gl.clear((mask & 1 ? gl.COLOR_BUFFER_BIT : 0) | (mask & 2 ? gl.DEPTH_BUFFER_BIT : 0));
+        gl.clear((mask & 1 ? gl.COLOR_BUFFER_BIT : 0) | (mask & 2 ? gl.DEPTH_BUFFER_BIT : 0) |
+          (mask & 4 ? gl.STENCIL_BUFFER_BIT : 0));
         gl.disable(gl.SCISSOR_TEST);
       } else if (op === 3) {
         this.resolveMirror();
@@ -559,9 +564,22 @@ export class DirectX {
         onPresent(this.surface);
       } else if (op === 14) {
         // Do not hold a view of guest memory across a WASM call or memory.grow.
-        this.raster = data.slice(i, i + 13);
+        this.raster = data.slice(i, i + 25);
         const [mask, face, winding] = this.raster;
-        i += 13;
+        const st = this.raster;
+        i += 25;
+        gl.stencilMask(st[17]);
+        gl.clearStencil(st[21]);
+        if (st[13]) {
+          gl.enable(gl.STENCIL_TEST);
+          gl.stencilFunc(st[14], st[15], st[16]);
+          gl.stencilOp(st[18], st[19], st[20]);
+        } else gl.disable(gl.STENCIL_TEST);
+        if (st[22]) {
+          const bias = new Float32Array(st.buffer, 23*4, 2);
+          gl.enable(gl.POLYGON_OFFSET_FILL);
+          gl.polygonOffset(bias[0], bias[1]);
+        } else gl.disable(gl.POLYGON_OFFSET_FILL);
         gl.colorMask(!!(mask & 1), !!(mask & 2), !!(mask & 4), !!(mask & 8));
         gl.frontFace(winding);
         if (face) {

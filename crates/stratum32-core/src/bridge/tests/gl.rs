@@ -81,10 +81,10 @@ fn checked_indexed_arrays_do_not_emit_partial_draws() {
     gl(&mut m, "glColorPointer", &[4, 0x1401, 12, p + 8]);
     gl(&mut m, "glDrawElements", &[4, 3, 0x1403, p + 64]);
     let cmd = m.take_gpu();
-    assert_eq!(&cmd[14..17], &[7, 4, 3]);
-    assert_eq!(cmd[55], 2f32.to_bits());
-    assert_eq!(cmd[57], 0.5f32.to_bits());
-    assert_eq!(cmd[59], 0xffff0000);
+    assert_eq!(&cmd[26..29], &[7, 4, 3]);
+    assert_eq!(cmd[67], 2f32.to_bits());
+    assert_eq!(cmd[69], 0.5f32.to_bits());
+    assert_eq!(cmd[71], 0xffff0000);
     m.memory.write_u32(p + 64, 0).unwrap();
     m.memory.write_u32(p + 68, u32::MAX).unwrap();
     gl(&mut m, "glDrawElements", &[4, 2, 0x1405, p + 64]);
@@ -180,8 +180,8 @@ fn lists_snapshot_client_data_use_live_transforms_and_bound_recursion() {
     let cmd = m.take_gpu();
     assert_eq!(cmd[0], 16);
     assert_eq!(cmd[6], 0xff100b07);
-    assert_eq!(cmd[7 + 55], 0.75f32.to_bits());
-    assert_eq!(cmd[7 + 59], 0xff070b10);
+    assert_eq!(cmd[7 + 67], 0.75f32.to_bits());
+    assert_eq!(cmd[7 + 71], 0xff070b10);
     m.memory.write_u8(p, 1).unwrap();
     gl(&mut m, "glCallList", &[id + 1]);
     assert_eq!(m.take_gpu(), cmd);
@@ -192,4 +192,39 @@ fn lists_snapshot_client_data_use_live_transforms_and_bound_recursion() {
     assert_eq!(gl(&mut m, "glGetError", &[]), 0x503);
     gl(&mut m, "glDeleteLists", &[id, 3]);
     assert_eq!(gl(&mut m, "glIsList", &[id + 1]), 0);
+}
+
+#[test]
+fn lighting_uses_normal_matrix_and_flat_strip_provoking_colors() {
+    let mut m = machine();
+    let p = 0x16000;
+    setup(&mut m, p);
+    m.take_gpu();
+    let one = 1f32.to_bits();
+    gl(&mut m, "glEnable", &[0xb50]);
+    gl(&mut m, "glEnable", &[0x4000]);
+    gl(&mut m, "glScalef", &[one, one, 2f32.to_bits()]);
+    gl(&mut m, "glBegin", &[0]);
+    gl(&mut m, "glVertex2f", &[0, 0]);
+    gl(&mut m, "glNormal3f", &[0, 0, (-1f32).to_bits()]);
+    gl(&mut m, "glVertex2f", &[0, 0]);
+    gl(&mut m, "glEnd", &[]);
+    let cmd = m.take_gpu();
+    // Ambient 0.04 plus diffuse 0.8 scaled by the inverse transpose.
+    assert_eq!(cmd[71], 0xff707070);
+    assert_eq!(cmd[80], 0xff0a0a0a);
+    gl(&mut m, "glDisable", &[0xb50]);
+    gl(&mut m, "glShadeModel", &[0x1d00]);
+    gl(&mut m, "glBegin", &[5]);
+    for i in 1..=4 {
+        gl(&mut m, "glColor3ub", &[i, 0, 0]);
+        gl(&mut m, "glVertex2f", &[0, 0]);
+    }
+    gl(&mut m, "glEnd", &[]);
+    let cmd = m.take_gpu();
+    assert_eq!(&cmd[26..29], &[7, 4, 6]);
+    for i in 0..6 {
+        assert_eq!(cmd[71 + i * 9], if i < 3 { 0xff030000 } else { 0xff040000 });
+    }
+    assert_eq!(gl(&mut m, "glGetError", &[]), 0);
 }

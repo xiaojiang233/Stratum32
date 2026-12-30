@@ -49,6 +49,44 @@ function glQuad() {
   });
 }
 
+function litStencil() {
+  return program({
+    kernel32:['Sleep','ExitProcess'],user32:['GetDC'],
+    gdi32:['SetPixelFormat','SwapBuffers'],
+    opengl32:['wglCreateContext','wglMakeCurrent','glEnable','glClear','glLightfv',
+      'glStencilFunc','glStencilOp','glBegin','glVertex2f','glEnd','glGetError'],
+  },({call,buf,emit})=>{
+    const dc=data+48, one=0x3f800000, neg=0xbf800000;
+    buf.set([40,0,1,0,37,0,0,0,0,24]);
+    buf.writeUInt32LE(one,68);
+    buf.writeUInt32LE(one,76);
+    call('GetDC',0);
+    emit(...store(dc));
+    call('SetPixelFormat',mem(dc),1,data);
+    call('wglCreateContext',mem(dc));
+    call('wglMakeCurrent',mem(dc),[0x50]);
+    call('glClear',0x4400);
+    call('glEnable',0xb90);
+    call('glStencilFunc',0x207,1,255);
+    call('glStencilOp',0x1e00,0x1e00,0x1e01);
+    const rect=right=>{
+      call('glBegin',7);
+      for (const [x,y] of [[neg,neg],[right,neg],[right,one],[neg,one]]) call('glVertex2f',x,y);
+      call('glEnd');
+    };
+    rect(0);
+    call('glStencilFunc',0x202,1,255);
+    call('glLightfv',0x4000,0x1201,data+64);
+    call('glEnable',0x4000);
+    call('glEnable',0xb50);
+    rect(one);
+    call('SwapBuffers',mem(dc));
+    call('Sleep',900);
+    call('glGetError');
+    call('ExitProcess',[0x50]);
+  });
+}
+
 function triangle(ex = false, declared = false) {
   const create = ex ? 'Direct3DCreate9Ex' : 'Direct3DCreate9';
   return program({ kernel32: ['Sleep', 'ExitProcess'], d3d9: [create] },
@@ -501,6 +539,15 @@ try {
   assert.ok(quad[0][0]>245 && quad[0][1]<10 && quad[1][0]<10 && quad[1][1]>245,JSON.stringify(quad));
   await wait('Exited (0)');
   console.log('WGL, display list with a textured OpenGL quad and synchronous glReadPixels before swap passed.');
+  await load('light.exe', litStencil());
+  await page.click('#run');
+  await wait('Sleeping');
+  assert.deepEqual(await page.locator('canvas').evaluate(c=>{
+    const pixel = x => [...c.getContext('2d').getImageData(x,c.height/2,1,1).data];
+    return [pixel(c.width/4),pixel(3*c.width/4)];
+  }), [[10,214,10,255],[0,0,0,255]]);
+  await wait('Exited (0)');
+  console.log('OpenGL directional lighting clipped to guest stencil passed.');
   await load('triangle.exe', triangle());
   await page.click('#run');
   await wait('Sleeping');

@@ -1,5 +1,6 @@
 //! Desktop OpenGL compatibility path. WGL handles belong to this VM. No guest
 //! pointer, GL name, extension string or shader source is a host handle.
+mod lighting;
 mod lists;
 mod matrix;
 mod texture;
@@ -35,6 +36,10 @@ pub(super) struct Wgl {
 
 struct Context {
     lists: lists::Lists,
+    lighting: lighting::Lighting,
+    stencil: [u32; 8],
+    offset: [u32; 2],
+    flat: bool,
     error: u32,
     size: [u32; 2],
     viewport: [u32; 4],
@@ -76,6 +81,10 @@ impl Context {
     fn new([w, h]: [u32; 2]) -> Self {
         Self {
             lists: Default::default(),
+            lighting: Default::default(),
+            stencil: [0x207, 0, 255, 255, 0x1e00, 0x1e00, 0x1e00, 0],
+            offset: [0; 2],
+            flat: false,
             error: 0,
             size: [w, h],
             viewport: [0, 0, w, h],
@@ -145,6 +154,11 @@ pub(crate) fn argc(dll: &str, n: &str) -> Option<u32> {
             "glEnd" | "glFinish" | "glFlush" | "glGetError" | "glLoadIdentity" | "glPushMatrix"
             | "glPopMatrix" => 0,
             "glEndList" => 0,
+            "glClearStencil" | "glStencilMask" => 1,
+            "glPolygonOffset" | "glColorMaterial" | "glLightModelf" | "glLightModelfv"
+            | "glLightModeli" | "glLightModeliv" => 2,
+            "glStencilFunc" | "glStencilOp" | "glLightf" | "glLightfv" | "glLighti"
+            | "glLightiv" | "glMaterialf" | "glMaterialfv" | "glMateriali" | "glMaterialiv" => 3,
             "glGenLists" | "glIsList" | "glCallList" | "glListBase" => 1,
             "glDeleteLists" | "glNewList" => 2,
             "glCallLists" => 3,
@@ -241,6 +255,7 @@ fn pixel_format(m: &mut Machine, n: &str, a: &[u32]) -> Result<u32> {
             // PFD_DOUBLEBUFFER | PFD_DRAW_TO_WINDOW | PFD_SUPPORT_OPENGL
             d[..16].copy_from_slice(&[40, 0, 1, 0, 37, 0, 0, 0, 0, 24, 8, 16, 8, 8, 8, 0]);
             d[23] = 24;
+            d[24] = 8;
             Ok(1)
         }
         "SetPixelFormat" => {
@@ -435,12 +450,31 @@ impl Context {
                     0xcf2 => self.row_length,
                     0xd52..=0xd54 => 8,
                     0xd56 => 24,
-                    0xd55 | 0xd57 => 0,
+                    0xd55 => 0,
+                    0xd57 | 0xd31 => 8,
+                    0xb54 => {
+                        if self.flat {
+                            0x1d00
+                        } else {
+                            0x1d01
+                        }
+                    }
+                    0xb91..=0xb98 => self.stencil[[7, 0, 2, 4, 5, 6, 1, 3][(key - 0xb91) as usize]],
                     0xc32 | 0xc31 => 1,
                     0xd36 | 0xd38 | 0xd39 => 32,
-                    0xb71 | 0xbe2 | 0xbc0 | 0xc11 | 0xb44 | TEX | 0xb60 => {
-                        self.is_enabled(key) as u32
-                    }
+                    0xb71
+                    | 0xbe2
+                    | 0xbc0
+                    | 0xc11
+                    | 0xb44
+                    | TEX
+                    | 0xb60
+                    | 0xb90
+                    | 0x8037
+                    | 0xb50
+                    | 0xb57
+                    | 0xba1
+                    | 0x4000..=0x4007 => self.is_enabled(key) as u32,
                     _ => return Err(ENUM),
                 };
                 if n == "glGetIntegerv" {
@@ -477,7 +511,10 @@ impl Context {
             self.immediate(mem, fmt, a)?;
             return Ok(0);
         }
-        if self.primitive.is_some() && !matches!(n, "glArrayElement" | "glEnd") {
+        if self.primitive.is_some()
+            && !matches!(n, "glArrayElement" | "glEnd")
+            && !n.starts_with("glMaterial")
+        {
             return Err(OP);
         }
         match n {
@@ -489,7 +526,19 @@ impl Context {
                 let on = n == "glEnable";
                 match a[0] {
                     TEX => self.tex_on[self.active] = on,
-                    0xb71 | 0xbe2 | 0xbc0 | 0xc11 | 0xb44 | 0xb60 | 0xbd0 => {
+                    0xb71
+                    | 0xbe2
+                    | 0xbc0
+                    | 0xc11
+                    | 0xb44
+                    | 0xb60
+                    | 0xbd0
+                    | 0xb90
+                    | 0x8037
+                    | 0xb50
+                    | 0xb57
+                    | 0xba1
+                    | 0x4000..=0x4007 => {
                         if on {
                             self.enabled.insert(a[0]);
                         } else {
@@ -528,8 +577,9 @@ impl Context {
                 }
                 if r.enabled {
                     self.raster(r);
-                    let bits =
-                        ((a[0] >> 14) & 1) | if self.depth_write { (a[0] >> 7) & 2 } else { 0 };
+                    let bits = ((a[0] >> 14) & 1)
+                        | ((a[0] >> 8) & 4)
+                        | if self.depth_write { (a[0] >> 7) & 2 } else { 0 };
                     let [x, y, w, h] = if self.is_enabled(0xc11) {
                         self.scissor
                     } else {
@@ -632,7 +682,29 @@ impl Context {
                 }
             }
             "glFlush" | "glFinish" | "glHint" => {} // Commands are ordered at every slice boundary.
-            "glShadeModel" if a[0] == 0x1d01 => {}
+            "glShadeModel" if matches!(a[0], 0x1d00 | 0x1d01) => self.flat = a[0] == 0x1d00,
+            "glPolygonOffset" => self.offset = [a[0], a[1]],
+            "glClearStencil" => self.stencil[7] = a[0] & 255,
+            "glStencilMask" => self.stencil[3] = a[0] & 255,
+            "glStencilFunc" => {
+                if !(0x200..=0x207).contains(&a[0]) {
+                    return Err(ENUM);
+                }
+                self.stencil[..3].copy_from_slice(&[
+                    a[0],
+                    (a[1] as i32).clamp(0, 255) as u32,
+                    a[2] & 255,
+                ]);
+            }
+            "glStencilOp" => {
+                if a.iter()
+                    .any(|x| !matches!(*x, 0 | 0x150a | 0x1e00..=0x1e03 | 0x8507 | 0x8508))
+                {
+                    return Err(ENUM);
+                }
+                self.stencil[4..7].copy_from_slice(&a[..3]);
+            }
+            _ if lighting::handles(n) => self.set_light(lighting::decode(mem, n, a)?)?,
             "glDrawBuffer" | "glReadBuffer" if matches!(a[0], 0x404 | 0x405) => {}
             "glPolygonMode" if a[1] == 0x1b02 => {}
             "glShadeModel" | "glPolygonMode" | "glDrawBuffer" | "glReadBuffer" => return Err(ENUM),
