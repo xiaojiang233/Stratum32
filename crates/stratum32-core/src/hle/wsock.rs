@@ -1,7 +1,8 @@
-//! Clean-room offline ws2_32.dll / wsock32.dll subset.
-//! Reports honest WinSock offline errors (WSAENETUNREACH / WSAHOST_NOT_FOUND)
-//! with zero host network access.
+//! Winsock is offline by default. Only native hosts can grant outbound peers.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod native;
 use crate::{Machine, Result};
+use std::net::{Ipv4Addr, SocketAddrV4};
 
 const INVALID_SOCKET: u32 = u32::MAX;
 const SOCKET_ERROR: u32 = u32::MAX;
@@ -106,39 +107,138 @@ pub(super) fn argc(n: &str) -> Option<u32> {
     })
 }
 
-fn set_err(m: &mut Machine, err: u32) -> u32 {
-    m.win.wsa_error = err;
-    err
+fn set_err(m: &mut Machine, err: u32) -> Result<()> {
+    m.memory.write_u32(m.cpu.fs_base + 0x34, err)
+}
+
+fn sockaddr(peer: SocketAddrV4) -> [u8; 16] {
+    let mut s = [0; 16];
+    s[0] = 2;
+    s[2..4].copy_from_slice(&peer.port().to_be_bytes());
+    s[4..8].copy_from_slice(&peer.ip().octets());
+    s
+}
+
+fn convert(m: &mut Machine, op: &str, a: &[u32]) -> Result<u32> {
+    let error = |m: &mut Machine, code| crate::win::fail(m, code, SOCKET_ERROR);
+    if m.win.wsa_started == 0 {
+        return error(m, WSANOTINITIALISED);
+    }
+    if a[2] != 0 {
+        return error(m, 10045);
+    }
+    if a[0] == 0 || a[4] == 0 {
+        return error(m, 10014);
+    }
+    let Ok(cap) = m.memory.read_u32(a[4]) else {
+        return error(m, 10014);
+    };
+    let wide = op.ends_with('W');
+    let (bytes, needed) = if op.starts_with("WSAString") {
+        if a[1] != 2 {
+            return error(m, 10047);
+        }
+        let Ok(s) = m.memory.string(a[0], wide) else {
+            return error(m, 10014);
+        };
+        let peer = if let Ok(addr) = s.parse::<Ipv4Addr>() {
+            SocketAddrV4::new(addr, 0)
+        } else if let Ok(peer) = s.parse::<SocketAddrV4>() {
+            peer
+        } else {
+            return error(m, 10022);
+        };
+        (sockaddr(peer).to_vec(), 16)
+    } else {
+        if a[1] < 16 {
+            return error(m, 10014);
+        }
+        let Ok(s) = m.memory.bytes(a[0], 16) else {
+            return error(m, 10014);
+        };
+        if s[..2] != [2, 0] {
+            return error(m, 10047);
+        }
+        let ip = Ipv4Addr::new(s[4], s[5], s[6], s[7]);
+        let port = u16::from_be_bytes([s[2], s[3]]);
+        let mut value = if port == 0 {
+            ip.to_string()
+        } else {
+            SocketAddrV4::new(ip, port).to_string()
+        };
+        value.push('\0');
+        // The text length is in characters (including the terminator), even for W.
+        let needed = value.len() as u32;
+        let bytes = if wide {
+            value.encode_utf16().flat_map(u16::to_le_bytes).collect()
+        } else {
+            value.into_bytes()
+        };
+        (bytes, needed)
+    };
+    if m.memory.write_u32(a[4], needed).is_err()
+        || cap < needed
+        || a[3] == 0
+        || m.memory.write(a[3], &bytes).is_err()
+    {
+        return error(m, 10014);
+    }
+    Ok(0)
 }
 
 pub(super) fn invoke(m: &mut Machine, n: &str, a: &[u32]) -> Result<u32> {
     let op = canonical(n);
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(value) = native::invoke(m, op, a) {
+        return value;
+    }
     match op {
         "WSAStartup" => {
-            let ver = a[0] & 0xffff;
-            let out = a[1];
-            if out == 0 {
-                return Ok(10014); // WSAEFAULT
+            let low = a[0] & 255;
+            let high = (a[0] >> 8) & 255;
+            let ver = match low {
+                0 => return Ok(10092),
+                1 => 1 | high.min(1) << 8,
+                2 => 2 | high.min(2) << 8,
+                _ => 0x0202,
+            };
+            if a[1] == 0 {
+                return Ok(10014);
             }
-            m.memory.bytes_mut(out, 400)?.fill(0);
-            m.memory.write_u16(out, ver as u16)?; // wVersion
-            m.memory.write_u16(out + 2, 0x0202)?; // wHighVersion (2.2)
-            let desc = b"Stratum32 Offline WinSock\0";
-            m.memory.write(out + 4, desc)?;
-            let status = b"Offline\0";
-            m.memory.write(out + 261, status)?;
-            m.win.wsa_started = true;
-            set_err(m, 0);
+            let Ok(out) = m.memory.bytes_mut(a[1], 400) else {
+                return Ok(10014);
+            };
+            out.fill(0);
+            out[..2].copy_from_slice(&(ver as u16).to_le_bytes());
+            out[2..4].copy_from_slice(&0x0202u16.to_le_bytes());
+            #[cfg(not(target_arch = "wasm32"))]
+            let online = m.win.sockets.enabled();
+            #[cfg(target_arch = "wasm32")]
+            let online = false;
+            let description = b"Stratum32 WinSock";
+            out[4..4 + description.len()].copy_from_slice(description);
+            let status: &[u8] = if online { b"Ready" } else { b"Offline" };
+            out[261..261 + status.len()].copy_from_slice(status);
+            m.win.wsa_started = m.win.wsa_started.saturating_add(1);
+            set_err(m, 0)?;
             Ok(0)
         }
         "WSACleanup" => {
-            m.win.wsa_started = false;
-            set_err(m, 0);
+            if m.win.wsa_started == 0 {
+                set_err(m, WSANOTINITIALISED)?;
+                return Ok(SOCKET_ERROR);
+            }
+            m.win.wsa_started -= 1;
+            #[cfg(not(target_arch = "wasm32"))]
+            if m.win.wsa_started == 0 {
+                m.win.sockets.clear();
+            }
+            set_err(m, 0)?;
             Ok(0)
         }
-        "WSAGetLastError" => Ok(m.win.wsa_error),
+        "WSAGetLastError" => m.memory.read_u32(m.cpu.fs_base + 0x34),
         "WSASetLastError" => {
-            set_err(m, a[0]);
+            set_err(m, a[0])?;
             Ok(0)
         }
         "htonl" | "ntohl" => Ok(a[0].swap_bytes()),
@@ -168,91 +268,88 @@ pub(super) fn invoke(m: &mut Machine, n: &str, a: &[u32]) -> Result<u32> {
             Ok(p)
         }
         "gethostname" => {
-            if !m.win.wsa_started {
-                set_err(m, WSANOTINITIALISED);
+            if m.win.wsa_started == 0 {
+                set_err(m, WSANOTINITIALISED)?;
                 return Ok(SOCKET_ERROR);
             }
             let name = b"STRATUM32\0";
             if (a[1] as usize) < name.len() {
-                set_err(m, 10014);
+                set_err(m, 10014)?;
                 return Ok(SOCKET_ERROR);
             }
             m.memory.write(a[0], name)?;
-            set_err(m, 0);
+            set_err(m, 0)?;
             Ok(0)
         }
         "gethostbyname" | "gethostbyaddr" | "getprotobyname" | "getprotobynumber"
         | "getservbyname" | "getservbyport" => {
             set_err(
                 m,
-                if m.win.wsa_started {
+                if m.win.wsa_started != 0 {
                     WSAHOST_NOT_FOUND
                 } else {
                     WSANOTINITIALISED
                 },
-            );
+            )?;
             Ok(0)
         }
         "socket" | "WSASocketA" | "WSASocketW" => {
             set_err(
                 m,
-                if m.win.wsa_started {
+                if m.win.wsa_started != 0 {
                     WSAENETUNREACH
                 } else {
                     WSANOTINITIALISED
                 },
-            );
+            )?;
             Ok(INVALID_SOCKET)
         }
         "closesocket" | "shutdown" => {
-            set_err(m, WSAENOTSOCK);
+            set_err(m, WSAENOTSOCK)?;
             Ok(SOCKET_ERROR)
         }
         "bind" | "connect" | "listen" | "accept" | "send" | "sendto" | "recv" | "recvfrom"
         | "getsockopt" | "setsockopt" | "ioctlsocket" | "getsockname" | "getpeername" => {
             set_err(
                 m,
-                if m.win.wsa_started {
+                if m.win.wsa_started != 0 {
                     WSAENETUNREACH
                 } else {
                     WSANOTINITIALISED
                 },
-            );
+            )?;
             Ok(SOCKET_ERROR)
         }
         "select" => {
-            set_err(m, 0);
+            set_err(m, 0)?;
             Ok(0)
         }
         "WSAAsyncSelect" | "WSACancelAsyncRequest" => {
-            set_err(m, WSAEWOULDBLOCK);
+            set_err(m, WSAEWOULDBLOCK)?;
             Ok(SOCKET_ERROR)
         }
         "WSAEnumProtocolsA" | "EnumProtocolsA" | "EnumProtocolsW" => {
             if a[2] != 0 {
                 m.memory.write_u32(a[2], 0)?;
             }
-            set_err(m, 0);
+            set_err(m, 0)?;
             Ok(0)
         }
         "WSAAddressToStringA"
         | "WSAAddressToStringW"
         | "WSAStringToAddressA"
-        | "WSAStringToAddressW" => {
-            set_err(m, WSAENETUNREACH);
-            Ok(SOCKET_ERROR)
-        }
+        | "WSAStringToAddressW" => convert(m, op, a),
         "WSACreateEvent" => Ok(0),
         "WSACloseEvent" | "WSAResetEvent" | "WSASetEvent" => {
-            set_err(m, WSAENETUNREACH);
+            set_err(m, WSAENETUNREACH)?;
             Ok(0)
         }
         "WSAEventSelect" | "WSAEnumNetworkEvents" | "WSAIoctl" | "WSAGetOverlappedResult" => {
-            set_err(m, WSAENOTSOCK);
+            set_err(m, WSAENOTSOCK)?;
             Ok(SOCKET_ERROR)
         }
         "WSAWaitForMultipleEvents" => {
-            set_err(m, 0);
+            set_err(m, 0)?;
             Ok(258) // WSA_WAIT_TIMEOUT
         }
         _ => Err(format!("unimplemented WinSock API {n}")),

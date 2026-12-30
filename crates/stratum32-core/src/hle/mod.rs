@@ -15,7 +15,7 @@ pub(crate) mod win2k;
 mod win2k_user;
 pub(crate) mod wininet;
 pub(crate) mod winmm;
-mod wsock;
+pub(crate) mod wsock;
 use crate::{
     bridge::{Abi, Action, Symbol},
     Machine, Result,

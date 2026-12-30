@@ -9,6 +9,7 @@
     "build": "npm run wasm && tsc --noEmit && vite build",
     "test": "node scripts/smoke.mjs",
     "test:apis": "node scripts/apis.mjs",
+    "test:winsock": "node scripts/winsock.mjs",
     "test:apis:live": "node scripts/apis.mjs --live",
     "test:jit": "node scripts/jit.mjs",
     "bench:jit": "node scripts/jit.mjs --bench",

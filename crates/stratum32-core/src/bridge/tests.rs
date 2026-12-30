@@ -7,6 +7,8 @@ mod m2;
 mod ntdll;
 mod stage34;
 mod win2k;
+#[cfg(not(target_arch = "wasm32"))]
+mod winsock;
 
 #[test]
 fn software_exception_searches_chain_and_applies_guest_context() {

@@ -84,8 +84,9 @@ pub(crate) struct Process {
     pub atoms: std::collections::BTreeMap<u16, String>,
     pub item_data: std::collections::BTreeMap<(u32, usize), u32>,
     pub priority_class: u32,
-    pub wsa_started: bool,
-    pub wsa_error: u32,
+    pub wsa_started: u32,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub sockets: crate::hle::wsock::native::Sockets,
     pub pending_spawn: Option<(String, String, u32, bool)>,
     pub com_stack: Vec<ComActivation>,
     pub class_objects: std::collections::BTreeMap<u32, (String, u32)>,
@@ -123,8 +124,9 @@ impl Default for Process {
             atoms: Default::default(),
             item_data: Default::default(),
             priority_class: 0,
-            wsa_started: false,
-            wsa_error: 0,
+            wsa_started: 0,
+            #[cfg(not(target_arch = "wasm32"))]
+            sockets: Default::default(),
             pending_spawn: None,
             com_stack: Default::default(),
             class_objects: Default::default(),
