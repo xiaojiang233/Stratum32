@@ -8,6 +8,8 @@ use crate::{
     State, Yield,
 };
 
+const DDSCL_FULLSCREEN: u32 = 0x1;
+const DDSCL_EXCLUSIVE: u32 = 0x10;
 const DD_OK: u32 = 0;
 const DDERR_INVALIDPARAMS: u32 = 0x8007_0057;
 const DDERR_SURFACEBUSY: u32 = 0x8876_01ae;
@@ -51,7 +53,9 @@ pub(super) struct DDrawState {
     pub surfaces: BTreeMap<u32, DdSurface>,
     pub palettes: BTreeMap<u32, Vec<u32>>,
     pub clippers: BTreeMap<u32, u32>,
-    pub coop_hwnd: u32,
+    coop_hwnd: u32,
+    // Window placement before an exclusive fullscreen mode switch.
+    saved_popup: Option<Rect>,
     enumerations: BTreeMap<u32, Enumeration>,
     exclusive: bool,
     presented: u32,
@@ -66,6 +70,7 @@ impl Default for DDrawState {
             palettes: BTreeMap::new(),
             clippers: BTreeMap::new(),
             coop_hwnd: 0,
+            saved_popup: None,
             enumerations: BTreeMap::new(),
             exclusive: false,
             presented: 0,
@@ -262,6 +267,44 @@ impl Machine {
         self.dx.ddraw.exclusive && self.dx.ddraw.presented != 0 && self.classic.dialog.is_none()
     }
 
+    // A borderless cooperative window is often created at the *old* desktop
+    // size. Keep its client area in sync with the actual primary surface, even
+    // before the first Lock/Unlock. Leave decorated and unrelated windows alone.
+    fn place_ddraw_popup(&mut self, outer: Rect) {
+        let hwnd = self.dx.ddraw.coop_hwnd;
+        let primary = self.gui.is_primary(hwnd);
+        let Ok(window) = self.gui.window_mut(hwnd) else {
+            return;
+        };
+        let bounds = Rect::xywh(0, 0, outer.w(), outer.h());
+        if primary {
+            self.classic.outer = outer;
+        }
+        self.classic.dirty = true;
+        let resized = window.bounds != bounds;
+        window.outer = outer;
+        window.bounds = bounds;
+        if resized {
+            window.invalid = Some(bounds);
+            let size = bounds.w() as u32 | (bounds.h() as u32) << 16;
+            self.gui
+                .post([hwnd, 0x0005, 0, size], (self.clock_us / 1000) as u32); // WM_SIZE
+        }
+    }
+
+    pub(crate) fn sync_ddraw_popup(&mut self) {
+        if self.dx.ddraw.saved_popup.is_some() {
+            let (w, h) = self.desktop_size();
+            self.place_ddraw_popup(Rect::xywh(0, 0, w, h));
+        }
+    }
+
+    fn restore_ddraw_popup(&mut self) {
+        if let Some(outer) = self.dx.ddraw.saved_popup.take() {
+            self.place_ddraw_popup(outer);
+        }
+    }
+
     pub(crate) fn resize_ddraw(&mut self, mode: Mode) -> Result<()> {
         let surfaces = &mut self.dx.ddraw.surfaces;
         let mut targets: Vec<_> = surfaces
@@ -302,6 +345,12 @@ impl Machine {
     }
 
     pub(super) fn drop_ddraw(&mut self, h: u32) {
+        if self.dx.ddraw.ddraw_obj == h {
+            self.restore_ddraw_popup();
+            self.dx.ddraw.exclusive = false;
+            self.dx.ddraw.ddraw_obj = 0;
+            self.dx.ddraw.coop_hwnd = 0;
+        }
         if self.dx.ddraw.presented == h {
             self.dx.ddraw.presented = 0;
             self.classic.dirty = true;
@@ -526,9 +575,27 @@ pub(super) fn invoke(m: &mut Machine, kind: Interface, n: &str, a: &[u32]) -> Re
             | "WaitForVerticalBlank",
         ) => {}
         (Draw1 | Draw, "SetCooperativeLevel") => {
+            let flags = DDSCL_EXCLUSIVE | DDSCL_FULLSCREEN;
+            let fullscreen = a[2] & flags == flags;
+            if !fullscreen || m.dx.ddraw.coop_hwnd != a[1] {
+                m.restore_ddraw_popup();
+            }
             m.dx.ddraw.coop_hwnd = a[1];
-            m.dx.ddraw.exclusive = a[2] & 0x10 != 0; // DDSCL_EXCLUSIVE
+            m.dx.ddraw.exclusive = a[2] & DDSCL_EXCLUSIVE != 0;
             m.dx.ddraw.ddraw_obj = h;
+            if fullscreen && m.dx.ddraw.saved_popup.is_none() && a[1] != 0 {
+                m.dx.ddraw.saved_popup = m
+                    .gui
+                    .window(a[1])
+                    .ok()
+                    .filter(|w| {
+                        w.style & 0x8000_0000 != 0
+                            && w.bounds.w() == w.outer.w()
+                            && w.bounds.h() == w.outer.h()
+                    })
+                    .map(|w| w.outer);
+                m.sync_ddraw_popup();
+            }
         }
         (Draw1 | Draw, "GetFourCCCodes") => {
             if a[1] != 0 {
@@ -582,8 +649,15 @@ pub(super) fn invoke(m: &mut Machine, kind: Interface, n: &str, a: &[u32]) -> Re
             }
         }
         (Draw1 | Draw, "RestoreDisplayMode") => {
+            // Avoid an intermediate fullscreen WM_SIZE when restoring a
+            // window whose original placement differed from the desktop.
+            let popup = m.dx.ddraw.saved_popup.take();
             if m.change_mode(m.display.saved).is_err() {
+                m.dx.ddraw.saved_popup = popup;
                 return Ok(DDERR_SURFACEBUSY);
+            }
+            if let Some(outer) = popup {
+                m.place_ddraw_popup(outer);
             }
             m.dx.ddraw.exclusive = false;
         }

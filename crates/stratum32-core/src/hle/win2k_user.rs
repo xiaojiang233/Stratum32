@@ -1035,6 +1035,8 @@ pub(super) fn invoke(m: &mut Machine, name: &str, a: &[u32]) -> Result<Action> {
                     dropped: false,
                     selection_height: 15,
                     item_height: 14,
+                    top_index: 0,
+                    row_heights: Vec::new(),
                     proc: 0,
                     class_atom: None,
                     destroying: false,

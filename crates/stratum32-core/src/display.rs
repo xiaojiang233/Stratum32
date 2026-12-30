@@ -90,6 +90,7 @@ impl Machine {
         self.resize_ddraw(mode)?;
         self.resize_fullscreen_device(mode)?;
         self.display.current = mode;
+        self.sync_ddraw_popup();
         let size = mode.w | (mode.h << 16);
         let now = (self.clock_us / 1000) as u32;
         let windows: Vec<_> = self

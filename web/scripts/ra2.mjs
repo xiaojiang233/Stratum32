@@ -20,6 +20,9 @@ try {
   await page.goto(server.resolvedUrls.local[0] + '?demo=hello&jit=' + Number(jit));
   await page.waitForFunction(() => document.querySelector('#status').textContent === 'Ready');
   assert.equal(await page.isChecked('#jit'), jit);
+  // Force a desktop that differs from the game's 1024x768 exclusive mode.
+  const desktop = process.env.STRATUM32_RESOLUTION || '1920x1080';
+  await page.selectOption('#resolution', desktop);
   await page.setInputFiles('#folder-picker', resolve(process.env.GAME_DIR));
   const row = page.locator('.exp-row').filter({ has: page.getByText(/^ra2\.exe$/i) });
   const start = performance.now();
@@ -46,15 +49,26 @@ try {
             if (matches(pixels[i], pixels[i+1], pixels[i+2])) n++;
           return n;
         }
+        // The 800x600 splash should be centered at (112,84). A stale
+        // 1920x1080 client rect makes the guest draw it at (560,240),
+        // wrapping the right edge into the left margin of the next row.
+        const painted = (x,y) => count(x, y, 32, 32, (r,g,b) => Math.max(r,g,b)>55);
+        const splash = painted(122,100)>750 && painted(500,100)>500
+          && painted(870,120)>300 && painted(16,385)<20 && painted(938,400)<20;
         const label = y => count(780, y-10, 100, 20, (r,g,b) => r>180 && g>150 && b<100) > 80;
         const color = (r,g,b) => Math.max(r,b)>110 && Math.abs(r-b)>46;
         const main = label(305) && label(390) && label(431);
         const single = label(305) && label(390) && !label(431);
+        const saves = label(305) && !label(346) && !label(390) && label(640)
+          && count(227, 221, 400, 5, (r,g,b) => r>95 && g<40 && b<40) > 250;
+        const maps = label(305) && label(346) && !label(390) && label(640)
+          && count(440, 270, 170, 255, (r,g,b) => r>180 && g>150 && b<100) > 600;
+        const secondMap = maps && count(450, 291, 166, 13, (r,g,b) => r>180 && g<40 && b<40) > 900;
         const skirmish = !label(305) && label(346) && label(390)
           && count(245, 214, 110, 84, (r,g,b) => r>180 && g>150 && b<100) > 80;
         const battle = count(870, 60, 134, 160, color) > 2000
           && count(14, 743, 430, 23, color) > 200;
-        return { status, steps, main, single, skirmish, battle };
+        return { status, steps, splash, main, single, saves, skirmish, maps, secondMap, battle };
       });
       if (/Fault|Exited|Read failed|Stopped/.test(info.status)) {
         throw Error(info.status + ' ' + (await page.locator('#log').innerText()).slice(-500));
@@ -76,13 +90,30 @@ try {
     await page.waitForTimeout(150);
     await page.mouse.up();
   }
+  await waitFor('splash');
   await waitFor('main');
   if (!process.argv.includes('--menu-only')) {
     await page.waitForTimeout(1000);
     await click(831, 305);
     await waitFor('single');
     await page.waitForTimeout(1000);
+    // Both dialogs query LB_GETITEMHEIGHT through a subclass before adding rows.
+    await click(831, 346);
+    await waitFor('saves');
+    await page.waitForTimeout(1000);
+    await click(831, 640);
+    await waitFor('single');
+    await page.waitForTimeout(1000);
     await click(831, 390);
+    await waitFor('skirmish');
+    await page.waitForTimeout(1000);
+    await click(831, 390);
+    await waitFor('maps');
+    await page.waitForTimeout(1000);
+    await click(493, 298);
+    await waitFor('secondMap');
+    await page.waitForTimeout(1000);
+    await click(831, 640); // cancel so the battle still uses the default map
     await waitFor('skirmish');
     await page.waitForTimeout(1000);
     await click(382, 197);

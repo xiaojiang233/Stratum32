@@ -771,17 +771,123 @@ fn destroying_a_window_retires_child_input_and_timers() {
     assert_eq!(m.gui.queue[0].fields, [main, WM_TIMER, 7, 0]);
 }
 
+fn method(m: &mut Machine, object: u32, slot: u32, args: &[u32]) {
+    let table = m.memory.read_u32(object).unwrap();
+    let addr = m.memory.read_u32(table + slot * 4).unwrap();
+    let mut params = vec![object];
+    params.extend_from_slice(args);
+    m.call_guest(addr, &params, Abi::Stdcall).unwrap();
+    assert_eq!(m.run_slice(128).unwrap(), State::CallbackReturned(0));
+}
+
+#[test]
+fn directdraw_exclusive_popup_tracks_the_primary_before_first_lock() {
+    let (mut m, main, child, _) = setup_two_windows();
+    user(&mut m, "DestroyWindow", &[child]);
+    user(&mut m, "DestroyWindow", &[main]);
+    m.set_resolution(1920, 1080).unwrap();
+    let popup = user(
+        &mut m,
+        "CreateWindowExA",
+        &[0, TITLE, TEXT, 0x82000000, 0, 0, 1920, 1080, 0, 0, 0, 0],
+    );
+    assert!(m.gui.is_primary(popup));
+    assert_eq!(
+        api(&mut m, "ddraw.dll", "DirectDrawCreate", &[0, DATA, 0]),
+        0
+    );
+    let dd = m.memory.read_u32(DATA).unwrap();
+    let check = |m: &mut Machine, w, h| {
+        for name in ["GetClientRect", "GetWindowRect"] {
+            assert_eq!(user(m, name, &[popup, DATA]), 1);
+            assert_eq!(Rect::read(&m.memory, DATA).unwrap(), Rect::xywh(0, 0, w, h));
+        }
+        assert_eq!(user(m, "ClientToScreen", &[popup, DATA]), 1);
+        assert_eq!(m.memory.read_u32(DATA).unwrap(), 0);
+        assert_eq!(m.memory.read_u32(DATA + 4).unwrap(), 0);
+    };
+    check(&mut m, 1920, 1080);
+    method(&mut m, dd, 20, &[popup, 0x11]);
+    method(&mut m, dd, 21, &[1024, 768, 16]);
+    check(&mut m, 1024, 768);
+    method(&mut m, dd, 21, &[800, 600, 16]);
+    check(&mut m, 800, 600);
+    method(&mut m, dd, 19, &[]);
+    check(&mut m, 1920, 1080);
+    // Switching out of exclusive mode also restores a smaller original window.
+    user(&mut m, "MoveWindow", &[popup, 0, 0, 720, 480, 0]);
+    method(&mut m, dd, 20, &[popup, 0x11]);
+    method(&mut m, dd, 21, &[1024, 768, 16]);
+    check(&mut m, 1024, 768);
+    method(&mut m, dd, 20, &[popup, 8]);
+    check(&mut m, 720, 480);
+    // Normal cooperative mode must leave the popup alone.
+    method(&mut m, dd, 21, &[640, 480, 16]);
+    check(&mut m, 720, 480);
+}
+
+#[test]
+fn listbox_original_proc_handles_empty_lists_and_scrolled_rows() {
+    let (mut m, main, _, _) = setup_two_windows();
+    let list = user(
+        &mut m,
+        "CreateWindowExA",
+        &[0, 0x83, 0, 0x50000151, 10, 10, 120, 38, main, 42, 0, 0],
+    );
+    let old = user(&mut m, "GetWindowLongA", &[list, (-4i32) as u32]);
+    let msg = |m: &mut Machine, id, wp, lp| user(m, "CallWindowProcA", &[old, list, id, wp, lp]);
+    // RA2 measures an empty fixed-height list and changes the height for all rows.
+    assert_eq!(msg(&mut m, 0x1a1, 0, 0), 14);
+    assert_eq!(msg(&mut m, 0x1a0, u32::MAX, 19), 0);
+    assert_eq!(msg(&mut m, 0x1a0, 0, 256), u32::MAX);
+    assert_eq!(msg(&mut m, 0x1a1, 0, 0), 19);
+    assert_eq!(msg(&mut m, 0x198, 0, DATA), u32::MAX);
+    for i in 0..4 {
+        assert_eq!(msg(&mut m, 0x180, 0, TEXT), i);
+    }
+    assert_eq!(msg(&mut m, 0x197, 3, 0), 0);
+    assert_eq!(msg(&mut m, 0x18e, 0, 0), 2);
+    assert_eq!(msg(&mut m, 0x198, 1, DATA), 0);
+    assert_eq!(
+        Rect::read(&m.memory, DATA).unwrap(),
+        Rect::xywh(0, -19, 120, 19)
+    );
+    msg(&mut m, WM_LBUTTONDOWN, 1, (24 << 16) | 5);
+    assert_eq!(msg(&mut m, 0x188, 0, 0), 3);
+    msg(&mut m, 0x184, 0, 0);
+    assert_eq!(msg(&mut m, 0x18e, 0, 0), 0);
+    assert_eq!(msg(&mut m, 0x1a1, 0, 0), 19);
+}
+
+#[test]
+fn listbox_variable_heights_follow_their_items() {
+    let (mut m, main, _, _) = setup_two_windows();
+    let list = user(
+        &mut m,
+        "CreateWindowExA",
+        &[0, 0x83, 0, 0x50000061, 10, 10, 120, 60, main, 42, 0, 0],
+    );
+    let msg = |m: &mut Machine, id, wp, lp| user(m, "SendMessageA", &[list, id, wp, lp]);
+    assert_eq!(msg(&mut m, 0x1a1, 0, 0), u32::MAX);
+    msg(&mut m, 0x180, 0, TEXT);
+    assert_eq!(msg(&mut m, 0x1a0, 0, 30), 0);
+    assert_eq!(msg(&mut m, 0x1a0, 1, 30), u32::MAX);
+    msg(&mut m, 0x181, 0, TITLE);
+    assert_eq!(msg(&mut m, 0x1a1, 1, 0), 30);
+    assert_eq!(msg(&mut m, 0x198, 1, DATA), 0);
+    assert_eq!(
+        Rect::read(&m.memory, DATA).unwrap(),
+        Rect::xywh(0, 14, 120, 30)
+    );
+    msg(&mut m, 0x182, 0, 0);
+    assert_eq!(msg(&mut m, 0x1a1, 0, 0), 30);
+    assert_eq!(msg(&mut m, 0x1a1, 1, 0), u32::MAX);
+}
+
 #[test]
 fn directdraw_dialog_dispatches_to_subclass_and_preserves_screen_coordinates() {
     let (mut m, main, dlg, proc) = setup_two_windows();
-    let method = |m: &mut Machine, object, slot: u32, args: &[u32]| {
-        let table = m.memory.read_u32(object).unwrap();
-        let addr = m.memory.read_u32(table + slot * 4).unwrap();
-        let mut params = vec![object];
-        params.extend_from_slice(args);
-        m.call_guest(addr, &params, Abi::Stdcall).unwrap();
-        assert_eq!(m.run_slice(128).unwrap(), State::CallbackReturned(0));
-    };
+    let before = m.gui.window(main).unwrap().outer;
     assert_eq!(
         api(&mut m, "ddraw.dll", "DirectDrawCreateEx", &[0, DATA, 0, 0]),
         0
@@ -789,6 +895,7 @@ fn directdraw_dialog_dispatches_to_subclass_and_preserves_screen_coordinates() {
     let dd = m.memory.read_u32(DATA).unwrap();
     method(&mut m, dd, 20, &[main, 0x11]);
     method(&mut m, dd, 21, &[640, 480, 16, 60, 0]);
+    assert_eq!(m.gui.window(main).unwrap().outer, before);
     m.memory.bytes_mut(DATA, 124).unwrap().fill(0);
     m.memory.write_u32(DATA, 124).unwrap();
     m.memory.write_u32(DATA + 4, 1).unwrap();

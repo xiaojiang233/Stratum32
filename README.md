@@ -106,7 +106,9 @@ npm run dev
 2. 多个 EXE 时从 **Files** 选目标程序。确认容量，按需填写参数。例如测试原版 Half-Life 的 OpenGL 路径时，可选 `hl.exe` 并填写 `-game valve -gl -windowed`。点 **Reset** 应用。
 3. 需要联网时，在重置后选择授权，再点 **Run**。出现故障时先保留日志中的首个未实现 API、模块名和 EIP。可用 CLI 的 `--imports` 查看静态导入，运行时动态加载的库需要另外检查。
 
-《红色警戒 2》共和国之辉 1.0 可直接用 **Open folder** 选中含 `Ra2.exe`、`Game.exe` 和 `Ra2.mix` 的解压目录，在 **Files** 中启动 `Ra2.exe`，让它创建游戏进程。单机遭遇战不需要联网。启动时游戏会扫描自定义地图。如果停留在“载入中”但指令数还在增长，可以先等它完成。网页的 `redraws/s` 表示画布更新次数，`s since redraw` 表示距上次更新的秒数。在含 `war of world.mpr` 的版本中，如果不玩这张自定义地图，可以临时把它移到挂载目录之外再打开目录。游戏和模拟器都不需要改动。若持续显示 `Waiting for input`，检查是否弹出了错误对话框。命令行排查大目录时请显式增大 `--limit`，默认 20 亿步可能在主菜单出现前用完。
+《红色警戒 2》共和国之辉 1.0 可直接用 **Open folder** 选中含 `Ra2.exe`、`Game.exe` 和 `Ra2.mix` 的解压目录，在 **Files** 中启动 `Ra2.exe`，让它创建游戏进程。单机遭遇战不需要联网。网页上的分辨率控制初始桌面，游戏进入 DirectDraw 独占模式后以游戏设置为准。例如从 1920×1080 桌面切换到 1024×768 时，800×600 的启动图应居中显示。
+
+启动时游戏会扫描自定义地图。如果停留在“载入中”但指令数还在增长，可以先等它完成。如果状态已变为 `Fault`，请保留 Console 中第一条错误，等待无法恢复执行。网页的 `redraws/s` 表示画布更新次数，`s since redraw` 表示距上次更新的秒数。在含 `war of world.mpr` 的版本中，如果不玩这张自定义地图，可以临时把它移到挂载目录之外再打开目录。游戏和模拟器都不需要改动。若持续显示 `Waiting for input`，检查是否弹出了错误对话框。命令行排查大目录时请显式增大 `--limit`，默认 20 亿步可能在主菜单出现前用完。
 
 图形兼容性测试需要启用 WebGL2。当前使用独立 PE32 程序验证了下表中的部分绘制路径，尚未在 Half-Life 系列游戏中验证启动、关卡渲染或帧率。网页端仍不提供原生 WinSock 联机。
 
@@ -124,7 +126,8 @@ cargo check --locked --workspace --target wasm32-unknown-unknown
 cd web
 npm run build
 npm run test:jit
-# 可选，繁体中文版 RA2 1.0、1024×768，使用本地游戏目录检查菜单、遭遇战和战场
+# 可选，繁体中文版 RA2 1.0，游戏设置 1024×768，桌面默认 1920×1080
+# 检查启动图、存档列表、选图、遭遇战和战场，可用 STRATUM32_RESOLUTION 指定初始桌面
 GAME_DIR="/path/to/ra2" npm run test:ra2
 GAME_DIR="/path/to/ra2" STRATUM32_JIT=1 npm run test:ra2
 # 只验证主菜单，便于比较不同地图目录的启动时间与指令数

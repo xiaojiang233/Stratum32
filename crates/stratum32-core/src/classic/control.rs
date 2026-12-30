@@ -43,6 +43,8 @@ pub(crate) struct Control {
     pub dropped: bool,
     pub selection_height: i32,
     pub item_height: i32,
+    pub top_index: usize,
+    pub row_heights: Vec<u8>,
     pub proc: u32,
     pub class_atom: Option<u32>,
     pub destroying: bool,
@@ -63,6 +65,65 @@ impl Control {
         } else {
             self.rect
         }
+    }
+    pub fn variable_rows(&self) -> bool {
+        self.kind == ListBox && self.style & 0x20 != 0 // LBS_OWNERDRAWVARIABLE
+    }
+    pub fn row_height(&self, i: usize) -> i32 {
+        match self.row_heights.get(i).copied().unwrap_or(0) {
+            0 => self.item_height,
+            h => i32::from(h),
+        }
+    }
+    pub fn row_offset(&self, index: usize) -> i32 {
+        let (first, end) = (index.min(self.top_index), index.max(self.top_index));
+        let pixels = if self.row_heights.is_empty() {
+            ((end - first) as i32).saturating_mul(self.item_height)
+        } else {
+            (first..end).fold(0i32, |y, i| y.saturating_add(self.row_height(i)))
+        };
+        if index < self.top_index {
+            -pixels
+        } else {
+            pixels
+        }
+    }
+    // Keep a full last page visible when the requested top row is too far down.
+    pub fn set_top_index(&mut self, requested: usize) {
+        if self.row_heights.is_empty() {
+            let rows = (self.rect.h() / self.item_height).max(1) as usize;
+            self.top_index = requested.min(self.items.len().saturating_sub(rows));
+            return;
+        }
+        let mut remaining = self.rect.h();
+        let mut last_page = self.items.len();
+        while requested != 0 && last_page > 0 {
+            let height = self.row_height(last_page - 1);
+            if remaining < height {
+                break;
+            }
+            remaining -= height;
+            last_page -= 1;
+        }
+        self.top_index = requested
+            .min(last_page)
+            .min(self.items.len().saturating_sub(1));
+    }
+    pub fn row_at(&self, mut y: i32) -> Option<usize> {
+        if y < 0 {
+            return None;
+        }
+        if self.row_heights.is_empty() {
+            let index = self.top_index + (y / self.item_height) as usize;
+            return (index < self.items.len()).then_some(index);
+        }
+        for i in self.top_index..self.items.len() {
+            y -= self.row_height(i);
+            if y < 0 {
+                return Some(i);
+            }
+        }
+        None
     }
     pub fn drop_height(&self) -> i32 {
         (self.items.len().min(116) as i32 * self.item_height + 4).min(116)
@@ -320,15 +381,15 @@ impl Control {
                 p.draw_edge(r, Sunken);
                 let inner = r.inset(2);
                 p.clipped(inner, |p| {
-                    for (idx, item) in self.items.iter().enumerate() {
-                        let ry = inner.top + idx as i32 * self.item_height;
+                    let mut ry = inner.top;
+                    for (idx, item) in self.items.iter().enumerate().skip(self.top_index) {
                         if ry >= inner.bottom {
                             break;
                         }
                         let sel = self.selected == idx as i32;
                         if sel {
                             p.fill(
-                                Rect::xywh(inner.left, ry, inner.w(), self.item_height),
+                                Rect::xywh(inner.left, ry, inner.w(), self.row_height(idx)),
                                 ACTIVE,
                             );
                         }
@@ -345,6 +406,7 @@ impl Control {
                             },
                             false,
                         );
+                        ry += self.row_height(idx);
                     }
                 });
             }

@@ -96,6 +96,8 @@ pub(super) fn create(m: &mut Machine, a: &[u32], wide: bool) -> Result<u32> {
         dropped: false,
         selection_height: 15,
         item_height: 14,
+        top_index: 0,
+        row_heights: Vec::new(),
         proc,
         class_atom,
         destroying: false,
@@ -408,10 +410,51 @@ pub(super) fn invoke(m: &mut Machine, name: &str, a: &[u32]) -> Result<u32> {
                     m.classic.controls[i].replace(&s);
                     0
                 }
+                // LB_GETITEMHEIGHT / LB_SETITEMHEIGHT. Fixed-height lists
+                // report a usable height even before the first item is added.
+                0x1a1 | 0x1a0 if c.kind == Kind::ListBox => {
+                    let index = a[2] as usize;
+                    if c.variable_rows() && index >= c.items.len() {
+                        return Ok(u32::MAX);
+                    }
+                    if a[1] == 0x1a1 {
+                        return Ok(c.row_height(index) as u32);
+                    }
+                    if !(1..=255).contains(&a[3]) {
+                        return Ok(u32::MAX);
+                    }
+                    if c.variable_rows() {
+                        c.row_heights.resize(c.items.len(), 0);
+                        c.row_heights[index] = a[3] as u8;
+                    } else {
+                        c.item_height = a[3] as i32;
+                    }
+                    c.set_top_index(c.top_index);
+                    0
+                }
+                0x18e if c.kind == Kind::ListBox => c.top_index as u32, // LB_GETTOPINDEX
+                0x197 if c.kind == Kind::ListBox => {
+                    // LB_SETTOPINDEX
+                    c.set_top_index(a[2] as usize);
+                    0
+                }
+                0x198 if c.kind == Kind::ListBox => {
+                    // LB_GETITEMRECT
+                    let index = a[2] as usize;
+                    if index >= c.items.len() {
+                        return Ok(u32::MAX);
+                    }
+                    let y = c.row_offset(index);
+                    Rect::xywh(0, y, c.rect.w(), c.row_height(index)).write(&mut m.memory, a[3])?;
+                    0
+                }
                 // ListBox messages
                 0x180 | 0x143 => {
                     let s = msg_str.unwrap_or_default();
                     let pos = c.items.len() as u32;
+                    if !c.row_heights.is_empty() {
+                        c.row_heights.push(0);
+                    }
                     c.items.push(s);
                     pos
                 }
@@ -422,6 +465,9 @@ pub(super) fn invoke(m: &mut Machine, name: &str, a: &[u32]) -> Result<u32> {
                     } else {
                         (a[2] as usize).min(c.items.len())
                     };
+                    if !c.row_heights.is_empty() {
+                        c.row_heights.insert(idx_ins, 0);
+                    }
                     c.items.insert(idx_ins, s);
                     idx_ins as u32
                 }
@@ -429,6 +475,10 @@ pub(super) fn invoke(m: &mut Machine, name: &str, a: &[u32]) -> Result<u32> {
                     let k = a[2] as usize;
                     if k < c.items.len() {
                         c.items.remove(k);
+                        if !c.row_heights.is_empty() {
+                            c.row_heights.remove(k);
+                        }
+                        c.set_top_index(c.top_index);
                         if c.selected == k as i32 {
                             c.selected = -1;
                         } else if c.selected > k as i32 {
@@ -441,6 +491,8 @@ pub(super) fn invoke(m: &mut Machine, name: &str, a: &[u32]) -> Result<u32> {
                 }
                 0x184 | 0x14b => {
                     c.items.clear();
+                    c.row_heights.clear();
+                    c.top_index = 0;
                     c.selected = -1;
                     0
                 }

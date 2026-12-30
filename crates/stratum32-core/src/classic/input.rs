@@ -517,9 +517,8 @@ impl Machine {
                     } else if c.kind == Kind::Scroll && part != 5 {
                         self.scroll_control(i, part, 0);
                     } else if c.kind == Kind::ListBox {
-                        let item_idx = (ly - c.rect.top - 2) / c.item_height;
-                        if item_idx >= 0 && (item_idx as usize) < c.items.len() {
-                            c.selected = item_idx;
+                        if let Some(item_idx) = c.row_at(ly - c.rect.top - 2) {
+                            c.selected = item_idx as i32;
                             self.notify_control(i, 1);
                         }
                     } else if c.kind == Kind::ComboBox {
@@ -554,14 +553,25 @@ impl Machine {
         Ok(true)
     }
 
-    // Called when a guest button subclass chains to the original window procedure.
+    // Called when a guest subclass chains to the original window procedure.
     pub(crate) fn control_pointer(&mut self, i: usize, id: u32, lp: u32) {
         let c = &self.classic.controls[i];
-        if !c.interactive() || c.kind != Kind::Button {
+        if !c.interactive() {
             return;
         }
         let (x, y) = (lp as i16 as i32, lp as i32 >> 16);
         let inside = (0..c.rect.w()).contains(&x) && (0..c.rect.h()).contains(&y);
+        if c.kind == Kind::ListBox && inside && id == WM_LBUTTONDOWN {
+            if let Some(row) = c.row_at(y) {
+                self.classic.controls[i].selected = row as i32;
+                self.classic.focus_on(Some(i), self.clock_us / 1000);
+                self.notify_control(i, 1); // LBN_SELCHANGE
+            }
+            return;
+        }
+        if c.kind != Kind::Button {
+            return;
+        }
         let hit = Hit::Child(i, 0);
         self.classic.over = if inside { hit } else { Hit::None };
         if id == WM_LBUTTONDOWN {
@@ -728,9 +738,8 @@ impl Machine {
                         return Ok(true);
                     } else if c.kind == Kind::ListBox {
                         let rel_y = y - area.top - c.rect.top - 2;
-                        let item_idx = rel_y / c.item_height;
-                        if item_idx >= 0 && (item_idx as usize) < c.items.len() {
-                            c.selected = item_idx;
+                        if let Some(item_idx) = c.row_at(rel_y) {
+                            c.selected = item_idx as i32;
                             self.notify_control(i, 1); // LBN_SELCHANGE
                         }
                         return Ok(true);
