@@ -25,7 +25,7 @@ pub(super) enum Interface {
     Sound,
     Buffer,
     Notify,
-    Keyboard,
+    InputDevice,
     Input,
     Draw1,
     Draw,
@@ -60,7 +60,7 @@ impl Interface {
             Sound => "IDirectSound8",
             Buffer => "IDirectSoundBuffer8",
             Notify => "IDirectSoundNotify",
-            Keyboard => "IDirectInputDevice8A",
+            InputDevice => "IDirectInputDevice8A",
             Input => "IDirectInput8A",
             Draw1 => "IDirectDraw",
             Draw => "IDirectDraw7",
@@ -580,7 +580,7 @@ impl Interface {
                 ("Release", 1),
                 ("SetNotificationPositions", 3),
             ],
-            Keyboard => &[
+            InputDevice => &[
                 ("QueryInterface", 3),
                 ("AddRef", 1),
                 ("Release", 1),
@@ -759,7 +759,7 @@ impl Interface {
     }
     pub fn dll(self) -> &'static str {
         match self {
-            Input | Keyboard => "dinput8.dll",
+            Input | InputDevice => "dinput8.dll",
             Sound | Buffer | Notify => "dsound.dll",
             Draw1 | Draw | DdSurface | DdPalette | DdClipper => "ddraw.dll",
             Declaration9 | VertexShader9 | PixelShader9 | D3d9Ex | Device9Ex | D3d9 | Device9
@@ -793,7 +793,7 @@ impl Interface {
             "IDirectSound8" => Sound,
             "IDirectSoundBuffer8" => Buffer,
             "IDirectSoundNotify" => Notify,
-            "IDirectInputDevice8A" => Keyboard,
+            "IDirectInputDevice8A" => InputDevice,
             "IDirectInput8A" => Input,
             "IDirectDraw" => Draw1,
             "IDirectDraw7" => Draw,

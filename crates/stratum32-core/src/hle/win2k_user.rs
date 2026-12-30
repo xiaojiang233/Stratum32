@@ -283,7 +283,19 @@ fn format_w(m: &Machine, fmt_ptr: u32, va_base: u32, wide: bool) -> Result<Strin
 pub(super) fn invoke(m: &mut Machine, name: &str, a: &[u32]) -> Result<Action> {
     let wide = name.ends_with('W');
     let val = match name {
-        "GetMessagePos" => (m.gui.point[0] & 0xffff) | ((m.gui.point[1] & 0xffff) << 16),
+        "GetMessagePos" => {
+            (m.gui.message_point[0] & 0xffff) | ((m.gui.message_point[1] & 0xffff) << 16)
+        }
+        "SetCursorPos" => {
+            let (w, h) = m.desktop_size();
+            let point = [
+                (a[0] as i32).clamp(0, w - 1) as u32,
+                (a[1] as i32).clamp(0, h - 1) as u32,
+            ];
+            m.gui.point = point;
+            m.gui.cursor_warp = Some(point);
+            1
+        }
         "GetMessageTime" => (m.clock_us / 1000) as u32,
         "GetCapture" => m.gui.capture,
         "GetKeyboardLayout" => 0x0409_0409,
@@ -497,8 +509,7 @@ pub(super) fn invoke(m: &mut Machine, name: &str, a: &[u32]) -> Result<Action> {
             }
         }
         "MessageBeep" | "FlashWindow" | "WinHelpA" | "WinHelpW" | "DestroyIcon"
-        | "UnregisterClassA" | "UnregisterClassW" | "SetCursorPos" | "DrawMenuBar"
-        | "RedrawWindow" => 1,
+        | "UnregisterClassA" | "UnregisterClassW" | "DrawMenuBar" | "RedrawWindow" => 1,
         "EnumDisplaySettingsA"
         | "EnumDisplaySettingsW"
         | "EnumDisplaySettingsExA"
@@ -990,6 +1001,7 @@ pub(super) fn invoke(m: &mut Machine, name: &str, a: &[u32]) -> Result<Action> {
             m.gui.secondary.insert(
                 hdlg,
                 Window {
+                    class_style: 0x0008, // CS_DBLCLKS
                     hwnd: hdlg,
                     owner,
                     title: tpl.title,

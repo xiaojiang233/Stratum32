@@ -151,6 +151,13 @@ impl Control {
     pub fn radio(&self) -> bool {
         self.kind == Button && matches!(self.style & 15, 4 | 9)
     }
+    // STATIC defaults to HTTRANSPARENT. A subclass used for owner drawing
+    // does not by itself turn a decorative frame into a mouse target.
+    pub fn mouse_transparent(&self) -> bool {
+        self.kind == Static && self.class_atom.is_none() && self.style & 0x100 == 0
+        // SS_NOTIFY
+    }
+
     pub fn interactive(&self) -> bool {
         self.visible()
             && !self.disabled()

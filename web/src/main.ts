@@ -14,6 +14,8 @@ import {
   RotateCcw,
   Monitor,
   Maximize,
+  Mouse,
+  MousePointer2,
   Terminal,
   Trash2,
   Cpu,
@@ -27,6 +29,7 @@ import {
   gpuHost,
   present,
   connectInput,
+  unlockMouse,
   focusWindow,
   currentResolution,
   applyResolution,
@@ -59,6 +62,8 @@ createIcons({
     RotateCcw,
     Monitor,
     Maximize,
+    Mouse,
+    MousePointer2,
     Terminal,
     Trash2,
     Cpu,
@@ -293,6 +298,7 @@ function drain() {
 }
 
 function pause() {
+  unlockMouse();
   running = false;
   mixer.suspend();
   cancelAnimationFrame(timer);
@@ -344,6 +350,7 @@ connectInput(
       schedule();
     }
   },
+  (dx, dy) => { if (vm && !finished) vm.mouse_motion(dx, dy); },
 );
 
 async function fetchGuest(target: Emulator, url: string) {
@@ -463,6 +470,7 @@ function advance(single: boolean) {
     if (code !== undefined) {
       running = false;
       finished = true;
+      unlockMouse();
       mixer.reset();
       lastAudio = 0;
       message('exit', 'Process exited with code ' + code);
@@ -487,6 +495,7 @@ function advance(single: boolean) {
   } catch (error) {
     running = false;
     finished = true;
+    unlockMouse();
     try {
       drain();
     } catch {

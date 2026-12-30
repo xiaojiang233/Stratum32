@@ -85,6 +85,7 @@ fn register(m: &mut Machine, p: u32, ex: bool, wide: bool) -> Result<u32> {
     m.gui.classes.insert(
         atom,
         Class {
+            style: m.memory.read_u32(base)?,
             name,
             proc,
             background,
@@ -164,11 +165,12 @@ fn create(m: &mut Machine, a: &[u32], wide: bool) -> Result<Action> {
     let Some(class) = class else {
         return Ok(Action::Return(0));
     };
-    let (proc, background, class_inst, class_menu) = (
+    let (proc, background, class_inst, class_menu, class_style) = (
         class.proc,
         class.background,
         class.instance,
         class.menu_res.clone(),
+        class.style,
     );
     let menu = if a[9] != 0 {
         a[9]
@@ -295,6 +297,7 @@ fn create(m: &mut Machine, a: &[u32], wide: bool) -> Result<Action> {
     m.gui.sequence += 1;
     let hwnd = 0x10000 + m.gui.sequence;
     let win = Window {
+        class_style,
         hwnd,
         owner: a[8],
         title,
@@ -510,6 +513,7 @@ fn receive(m: &mut Machine, a: &[u32], peek: bool) -> Result<Action> {
         slot.copy_from_slice(&v.to_le_bytes());
     }
     if !peek || a[4] & 1 != 0 {
+        m.gui.message_point = msg.point;
         m.gui.queue.remove(i);
     }
     Ok(Action::Return((peek || id != WM_QUIT) as u32))
@@ -774,15 +778,8 @@ pub(super) fn invoke(m: &mut Machine, name: &str, a: &[u32]) -> Result<Action> {
             1
         }
         "GetCursorPos" => {
-            let top = m.gui.top_visible().map_or(0, |w| w.hwnd);
-            let (ox, oy) = if top != 0 && !m.direct_primary() {
-                client_origin_for(m, top)?
-            } else {
-                (0, 0)
-            };
-            m.memory.write_u32(h, (m.gui.point[0] as i32 + ox) as u32)?;
-            m.memory
-                .write_u32(h + 4, (m.gui.point[1] as i32 + oy) as u32)?;
+            m.memory.write_u32(h, m.gui.point[0])?;
+            m.memory.write_u32(h + 4, m.gui.point[1])?;
             1
         }
         "PostMessageA" | "PostMessageW" => {
@@ -1143,14 +1140,14 @@ pub(super) fn invoke(m: &mut Machine, name: &str, a: &[u32]) -> Result<Action> {
                 m.gui
                     .classes
                     .get(&a[1])
-                    .map(|c| (c.proc, c.background, c.instance))
+                    .map(|c| (c.proc, c.background, c.instance, c.style))
             } else {
                 let cname = m.memory.string(a[1], wide)?;
                 m.gui
                     .classes
                     .values()
                     .find(|c| c.name.eq_ignore_ascii_case(&cname))
-                    .map(|c| (c.proc, c.background, c.instance))
+                    .map(|c| (c.proc, c.background, c.instance, c.style))
                     .or_else(|| {
                         matches!(
                             cname.to_ascii_uppercase().as_str(),
@@ -1168,10 +1165,10 @@ pub(super) fn invoke(m: &mut Machine, name: &str, a: &[u32]) -> Result<Action> {
                                 | "MSCTLS_PROGRESS32"
                                 | "MSCTLS_TRACKBAR32"
                         )
-                        .then_some((0, 0, 0))
+                        .then_some((0, 0, 0, 0))
                     })
             };
-            let Some((proc, bg, inst)) = found else {
+            let Some((proc, bg, inst, style)) = found else {
                 return crate::win::fail(m, 1411, 0).map(Action::Return); // ERROR_CLASS_DOES_NOT_EXIST
             };
             let sz = if ex { 48 } else { 40 };
@@ -1180,6 +1177,7 @@ pub(super) fn invoke(m: &mut Machine, name: &str, a: &[u32]) -> Result<Action> {
                 m.memory.write_u32(out, 48)?;
             }
             let base = out + if ex { 4 } else { 0 };
+            m.memory.write_u32(base, style)?;
             m.memory.write_u32(base + 4, proc)?;
             m.memory.write_u32(base + 16, inst)?;
             m.memory.write_u32(base + 28, bg)?;

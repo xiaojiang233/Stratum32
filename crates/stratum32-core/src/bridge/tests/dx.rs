@@ -1153,3 +1153,55 @@ fn shader9_streams_validate_offsets_and_intersect_vertex_bounds() {
     assert_eq!(method(&mut m, colors, 2, &[]), 0);
     assert_eq!(method(&mut m, pos, 2, &[]), 0);
 }
+
+#[test]
+fn directinput_mouse_accumulates_motion_and_reads_buttons_independently() {
+    let mut m = machine();
+    let p = page(&mut m);
+    m.memory
+        .write(p, &0x308079bf3a48a24daa995d64ed369700u128.to_be_bytes())
+        .unwrap();
+    assert_eq!(
+        factory(
+            &mut m,
+            "dinput8.dll",
+            "DirectInput8Create",
+            &[0, 0x800, p, p + 16, 0]
+        ),
+        0
+    );
+    let input = m.memory.read_u32(p + 16).unwrap();
+    m.memory
+        .write(p, &0x601b1d6fa0d5cf11bfc7444553540000u128.to_be_bytes())
+        .unwrap();
+    assert_eq!(method(&mut m, input, 3, &[p, p + 20, 0]), 0);
+    let mouse = m.memory.read_u32(p + 20).unwrap();
+    assert_eq!(method(&mut m, input, 3, &[p, p + 24, 0]), 0);
+    let second = m.memory.read_u32(p + 24).unwrap();
+    let out = p + 64;
+    for (device, size) in [(mouse, 16), (second, 20)] {
+        m.memory.write_u32(p + 12, size).unwrap();
+        assert_eq!(method(&mut m, device, 11, &[p]), 0);
+        assert_eq!(method(&mut m, device, 7, &[]), 0);
+    }
+    m.mouse_motion(34, -21);
+    m.mouse_delta([-2, 4, -120]);
+    m.win.keys[0] = (1 << 2) | (1 << 6);
+    assert_ne!(method(&mut m, mouse, 9, &[20, out]), 0);
+    for (device, size) in [(mouse, 16), (second, 20)] {
+        assert_eq!(method(&mut m, device, 9, &[size, out]), 0);
+        assert_eq!(m.memory.read_u32(out).unwrap(), 32);
+        assert_eq!(m.memory.read_u32(out + 4).unwrap() as i32, -17);
+        assert_eq!(m.memory.read_u32(out + 8).unwrap() as i32, -120);
+        assert_eq!(m.memory.read_u32(out + 12).unwrap(), 0x8000);
+        if size == 20 {
+            assert_eq!(m.memory.read_u32(out + 16).unwrap(), 0x80);
+        }
+        assert_eq!(method(&mut m, device, 9, &[size, out]), 0);
+        assert_eq!(m.memory.bytes(out, 12).unwrap(), [0; 12]);
+        assert_eq!(m.memory.read_u32(out + 12).unwrap(), 0x8000);
+        assert_eq!(method(&mut m, device, 8, &[]), 0);
+        assert_ne!(method(&mut m, device, 9, &[size, out]), 0);
+        assert_eq!(method(&mut m, device, 2, &[]), 0);
+    }
+}

@@ -82,6 +82,10 @@
             <span class="mono" id="perf"></span>
             <span class="spacer"></span><span class="mono" id="display-size">640 × 320</span>
             <select id="resolution" aria-label="Display resolution" title="Virtual desktop resolution"></select>
+            <button id="mouse-lock" class="icon" disabled aria-pressed="false"
+              aria-label="Lock mouse" title="Lock mouse (Esc to release)">
+              <i data-lucide="mouse"></i>
+            </button>
             <button id="expand" class="icon" aria-label="Toggle fullscreen" title="Toggle fullscreen">
               <i data-lucide="maximize"></i>
             </button>
@@ -97,6 +101,7 @@
           </div>
           <div class="stage" id="display-stage">
             <canvas width="640" height="320" aria-label="Windows 2000 standby desktop"></canvas>
+            <span id="locked-cursor" hidden aria-hidden="true"><i data-lucide="mouse-pointer-2"></i></span>
           </div>
         </section>
         <section class="console">

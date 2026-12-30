@@ -322,7 +322,23 @@ canvas:focus-visible {
   color: #bacaff;
   background: #273455;
 }
+#mouse-lock[aria-pressed='true'] {
+  color: #fff;
+  background: #3953bc;
+}
+#locked-cursor {
+  position: absolute;
+  pointer-events: none;
+  color: white;
+  filter: drop-shadow(0 1px 1px #000);
+}
+#locked-cursor svg {
+  fill: #111;
+  width: 20px;
+  height: 20px;
+}
 .stage {
+  position: relative;
   background: #3a6ea5;
   display: flex;
   align-items: center;

@@ -19,7 +19,21 @@ pub const WM_MOUSEMOVE: u32 = 0x200;
 pub const WM_LBUTTONDOWN: u32 = 0x201;
 pub const WM_LBUTTONUP: u32 = 0x202;
 
+pub const WM_LBUTTONDBLCLK: u32 = 0x203;
+pub const WM_RBUTTONDOWN: u32 = 0x204;
+pub const WM_RBUTTONUP: u32 = 0x205;
+pub const WM_RBUTTONDBLCLK: u32 = 0x206;
+pub const WM_MBUTTONDOWN: u32 = 0x207;
+pub const WM_MBUTTONUP: u32 = 0x208;
+pub const WM_MBUTTONDBLCLK: u32 = 0x209;
+pub const WM_MOUSEWHEEL: u32 = 0x20a;
+pub const WM_XBUTTONDOWN: u32 = 0x20b;
+pub const WM_XBUTTONUP: u32 = 0x20c;
+pub const WM_XBUTTONDBLCLK: u32 = 0x20d;
+pub const WM_MOUSEHWHEEL: u32 = 0x20e;
+
 pub(crate) struct Class {
+    pub style: u32,
     pub name: String,
     pub proc: u32,
     pub background: u32,
@@ -28,6 +42,7 @@ pub(crate) struct Class {
 }
 
 pub(crate) struct Window {
+    pub class_style: u32,
     pub hwnd: u32,
     pub owner: u32,
     pub title: String,
@@ -66,6 +81,9 @@ pub(crate) struct Gui {
     pub secondary: BTreeMap<u32, Window>,
     pub z_order: Vec<u32>, // secondary top-level HWNDs back-to-front
     pub capture: u32,
+    pub last_press: Option<u32>,
+    pub message_point: [u32; 2],
+    pub cursor_warp: Option<[u32; 2]>,
     pub sequence: u32,
     pub queue: VecDeque<Message>,
     pub pending_activate: Vec<(u32, u32, [u32; 4])>,
@@ -194,6 +212,13 @@ impl Gui {
 }
 
 impl Machine {
+    /// A guest warp moves the virtual cursor without generating physical
+    /// DirectInput motion. The browser can apply it while pointer-locked.
+    pub fn take_cursor_warp(&mut self) -> Option<u32> {
+        let [x, y] = self.gui.cursor_warp.take()?;
+        Some(x | (y << 16))
+    }
+
     pub fn has_timers(&self) -> bool {
         !self.gui.timers.is_empty()
     }
@@ -223,14 +248,15 @@ impl Machine {
         let Some(hwnd) = self.gui.top_visible().map(|w| w.hwnd) else {
             return false;
         };
+        if (WM_MOUSEMOVE..=WM_MOUSEHWHEEL).contains(&id) {
+            self.gui.point = [lp as i16 as i32 as u32, (lp as i32 >> 16) as u32];
+        }
         self.post_input_to(hwnd, id, wp, lp)
     }
 
     pub(crate) fn post_input_to(&mut self, hwnd: u32, id: u32, wp: u32, lp: u32) -> bool {
         match id {
-            WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONUP => {
-                self.gui.point = [lp as i16 as i32 as u32, (lp as i32 >> 16) as u32];
-            }
+            WM_MOUSEMOVE..=WM_MOUSEHWHEEL => {}
             WM_KEYDOWN | WM_KEYUP | WM_CLOSE | WM_TIMER => {}
             _ => return false,
         }
@@ -241,6 +267,30 @@ impl Machine {
         if self.gui.queue.len() >= 4096 && id != WM_CLOSE {
             return false;
         }
+        // Host timing only identifies a candidate. A double click must hit
+        // the same window twice and its class must opt in with CS_DBLCLKS.
+        let id = match id {
+            WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN => {
+                self.gui.last_press = Some(hwnd);
+                id
+            }
+            WM_LBUTTONDBLCLK | WM_RBUTTONDBLCLK | WM_MBUTTONDBLCLK | WM_XBUTTONDBLCLK => {
+                let enabled = if let Some(i) = self.classic.child(hwnd) {
+                    self.classic.controls[i]
+                        .class_atom
+                        .and_then(|atom| self.gui.classes.get(&atom))
+                        .is_none_or(|c| c.style & 8 != 0)
+                } else {
+                    self.gui.window(hwnd).is_ok_and(|w| w.class_style & 8 != 0)
+                };
+                if self.gui.last_press.take() == Some(hwnd) && enabled {
+                    id
+                } else {
+                    id - 2
+                }
+            }
+            _ => id,
+        };
         self.gui
             .post([hwnd, id, wp, lp], (self.clock_us / 1000) as u32);
         true

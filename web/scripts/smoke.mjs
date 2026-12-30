@@ -199,6 +199,21 @@ try {
   await waitPixel(active, 24, 24);
   const box = await canvas.boundingBox();
   assert.deepEqual([box.width, box.height], [592, 382]);
+  // Headless Chromium must actually acquire Pointer Lock. Movement is relative
+  // to the last guest position, even while clientX/clientY stay fixed.
+  await page.mouse.move(box.x + 243, box.y + 146);
+  await page.click('#mouse-lock');
+  await page.waitForFunction(() => document.pointerLockElement === document.querySelector('canvas'));
+  const cursor = page.locator('#locked-cursor');
+  await cursor.waitFor({ state: 'visible' });
+  const start = await cursor.boundingBox();
+  await canvas.dispatchEvent('mousemove', { movementX: 26, movementY: -14 });
+  const moved = await cursor.boundingBox();
+  assert.deepEqual([moved.x - start.x, moved.y - start.y], [26, -14]);
+  await page.keyboard.press('Escape');
+  await page.waitForFunction(() => !document.pointerLockElement);
+  await cursor.waitFor({ state: 'hidden' });
+  assert.equal(await page.getAttribute('#mouse-lock', 'aria-pressed'), 'false');
   const tick = () =>
     page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
   const click = async (x, y) => {

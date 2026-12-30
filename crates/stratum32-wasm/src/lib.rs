@@ -499,8 +499,16 @@ impl Emulator {
         self.procs[self.fg].set_window_active(active);
     }
 
+    pub fn take_cursor_warp(&mut self) -> Option<u32> {
+        self.procs[self.fg].take_cursor_warp()
+    }
+
+    pub fn mouse_motion(&mut self, dx: i32, dy: i32) {
+        self.procs[self.fg].mouse_motion(dx, dy);
+    }
+
     pub fn post_input(&mut self, id: u32, wp: u32, lp: u32) -> Result<bool, String> {
-        if (0x200..=0x202).contains(&id) {
+        if (stratum32_core::gui::WM_MOUSEMOVE..=stratum32_core::gui::WM_MOUSEHWHEEL).contains(&id) {
             self.procs[self.fg].post_pointer(id, wp, lp as i16 as i32, lp as i32 >> 16)
         } else {
             Ok(self.procs[self.fg].post_input(id, wp, lp))

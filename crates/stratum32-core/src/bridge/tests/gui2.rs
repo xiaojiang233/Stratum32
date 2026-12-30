@@ -1015,3 +1015,115 @@ fn registered_child_receives_creation_parameter_paint_input_and_destroy() {
         assert_eq!(m.memory.read_u32(DATA).unwrap(), WM_DESTROY);
     }
 }
+
+#[test]
+fn decorative_static_passes_clicks_to_the_dialog_but_notify_static_is_clickable() {
+    let (mut m, _, dlg, hook) = setup_two_windows();
+    let frame = user(
+        &mut m,
+        "CreateWindowExA",
+        &[0, 0x82, 0, 0x50000007, 10, 10, 100, 64, dlg, 17, 0, 0],
+    );
+    let old = user(&mut m, "SetWindowLongA", &[frame, (-4i32) as u32, hook]);
+    let area = crate::classic::secondary_rects(m.gui.window(dlg).unwrap()).2;
+    m.gui.queue.clear();
+    for id in [WM_MOUSEMOVE, WM_LBUTTONDOWN, WM_LBUTTONUP] {
+        assert!(m
+            .post_pointer(id, 0, area.left + 25, area.top + 30)
+            .unwrap());
+        assert_eq!(
+            m.gui.queue.pop_front().unwrap().fields,
+            [dlg, id, 0, (30 << 16) | 25]
+        );
+    }
+    user(&mut m, "SetWindowLongA", &[frame, (-4i32) as u32, old]);
+    user(
+        &mut m,
+        "SetWindowLongA",
+        &[frame, (-16i32) as u32, 0x50000107],
+    );
+    m.gui.queue.clear();
+    for (id, code) in [(WM_LBUTTONDOWN, 0), (WM_LBUTTONDBLCLK, 1)] {
+        assert!(m
+            .post_pointer(id, 1, area.left + 25, area.top + 30)
+            .unwrap());
+        assert_eq!(user(&mut m, "GetMessageA", &[MSG, frame, id, id]), 1);
+        assert_eq!(m.memory.read_u32(MSG + 12).unwrap(), (20 << 16) | 15);
+        user(&mut m, "DispatchMessageA", &[MSG]);
+        assert_eq!(
+            m.gui.queue.pop_front().unwrap().fields,
+            [dlg, 0x111, (code << 16) | 17, frame]
+        );
+    }
+}
+
+#[test]
+fn mouse_buttons_capture_double_click_wheel_and_focus_loss() {
+    let (mut m, primary, dlg, _) = setup_two_windows();
+    let area = crate::classic::secondary_rects(m.gui.window(dlg).unwrap()).2;
+    let (x, y) = (area.left + 3, area.top + 7);
+    m.gui.queue.clear();
+    for (down, up, vk, wp) in [
+        (WM_RBUTTONDOWN, WM_RBUTTONUP, 2, 2),
+        (WM_MBUTTONDOWN, WM_MBUTTONUP, 4, 16),
+        (WM_XBUTTONDOWN, WM_XBUTTONUP, 5, 0x10020),
+        (WM_XBUTTONDOWN, WM_XBUTTONUP, 6, 0x20040),
+    ] {
+        assert!(m.post_pointer(down, wp, x, y).unwrap());
+        assert_eq!(user(&mut m, "GetAsyncKeyState", &[vk]), 0xffff8000);
+        assert_eq!(
+            m.gui.queue.pop_front().unwrap().fields,
+            [dlg, down, wp, (7 << 16) | 3]
+        );
+        user(&mut m, "SetCapture", &[dlg]);
+        assert!(m
+            .post_pointer(up, wp & 0xffff0000, area.left - 12, y)
+            .unwrap());
+        assert_eq!(
+            m.gui.queue.pop_front().unwrap().fields,
+            [dlg, up, wp & 0xffff0000, (7 << 16) | 0xfff4]
+        );
+        assert_eq!(user(&mut m, "GetKeyState", &[vk]), 0);
+        user(&mut m, "ReleaseCapture", &[]);
+    }
+    for (style, expected) in [(0, WM_RBUTTONDOWN), (8, WM_RBUTTONDBLCLK)] {
+        m.gui.window_mut(dlg).unwrap().class_style = style;
+        for id in [WM_RBUTTONDOWN, WM_RBUTTONUP, WM_RBUTTONDBLCLK] {
+            assert!(m.post_pointer(id, 0, x, y).unwrap());
+            let msg = m.gui.queue.pop_front().unwrap();
+            assert_eq!(
+                msg.fields[1],
+                if id == WM_RBUTTONDBLCLK { expected } else { id }
+            );
+        }
+        m.set_window_active(false);
+        assert_eq!(user(&mut m, "GetAsyncKeyState", &[2]), 0);
+        m.set_window_active(true);
+    }
+    let screen = x as u32 | ((y as u32) << 16);
+    assert_eq!(user(&mut m, "SetCursorPos", &[x as u32, y as u32]), 1);
+    assert_eq!(m.take_cursor_warp(), Some(screen));
+    assert_eq!(m.take_cursor_warp(), None);
+    user(&mut m, "GetCursorPos", &[DATA]);
+    assert_eq!(m.memory.read_u32(DATA).unwrap(), x as u32);
+    assert_eq!(m.memory.read_u32(DATA + 4).unwrap(), y as u32);
+    for id in [WM_MOUSEWHEEL, WM_MOUSEHWHEEL] {
+        let wp = 0xff88000c;
+        assert!(m.post_pointer(id, wp, x, y).unwrap());
+        assert_eq!(m.gui.queue.front().unwrap().fields, [dlg, id, wp, screen]);
+        assert!(m.post_pointer(WM_MOUSEMOVE, 0, x + 5, y).unwrap());
+        assert_eq!(user(&mut m, "GetMessageA", &[MSG, dlg, id, id]), 1);
+        assert_eq!(user(&mut m, "GetMessagePos", &[]), screen);
+        user(&mut m, "GetCursorPos", &[DATA]);
+        assert_eq!(m.memory.read_u32(DATA).unwrap(), (x + 5) as u32);
+        m.gui.queue.clear();
+    }
+    let client = m.classic.client();
+    assert!(m
+        .post_pointer(WM_MBUTTONDOWN, 16, client.left + 2, client.top + 4)
+        .unwrap());
+    assert_eq!(
+        m.gui.queue.pop_front().unwrap().fields,
+        [primary, WM_MBUTTONDOWN, 16, (4 << 16) | 2]
+    );
+}

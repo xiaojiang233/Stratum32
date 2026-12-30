@@ -13,6 +13,7 @@ use abi::Interface::{self, *};
 use std::collections::BTreeMap;
 const NO_INTERFACE: u32 = 0x80004002;
 const INVALID: u32 = 0x8876086c;
+const SYS_MOUSE: [u8; 16] = 0x601b1d6fa0d5cf11bfc7444553540000u128.to_be_bytes();
 const SYS_KEYBOARD: [u8; 16] = 0x612b1d6fa0d5cf11bfc7444553540000u128.to_be_bytes();
 pub(super) const IID_NOTIFY: [u8; 16] = 0x830721b0cd89d011af0800a0c925cd16u128.to_be_bytes();
 impl Interface {
@@ -66,7 +67,7 @@ impl Interface {
                     || id == 0x85fa9a278149ce11a5210020af0be560u128.to_be_bytes()
             }
             Notify => id == IID_NOTIFY,
-            Keyboard => id == 0x8010d45415dc3348a41b748f73a38179u128.to_be_bytes(),
+            InputDevice => id == 0x8010d45415dc3348a41b748f73a38179u128.to_be_bytes(),
             Input => id == 0x308079bf3a48a24daa995d64ed369700u128.to_be_bytes(),
             Draw1 => true,
             Draw => true,
@@ -80,11 +81,17 @@ struct Object {
     kind: Interface,
     refs: u32,
 }
+struct InputState {
+    acquired: bool,
+    size: u32,
+    // Relative axes belong to each mouse, consumed only by a valid read.
+    mouse: Option<[i32; 3]>,
+}
 pub(crate) struct DirectX {
     tables: BTreeMap<Interface, u32>,
     objects: BTreeMap<u32, Object>,
     pub keys: [u8; 256],
-    acquired: bool,
+    devices: BTreeMap<u32, InputState>,
     pub render: d3d::Render,
     gl: gl::Wgl,
     ddraw: ddraw::DDrawState,
@@ -96,7 +103,7 @@ impl Default for DirectX {
             tables: BTreeMap::new(),
             objects: BTreeMap::new(),
             keys: [0; 256],
-            acquired: false,
+            devices: BTreeMap::new(),
             render: Default::default(),
             gl: Default::default(),
             ddraw: Default::default(),
@@ -170,6 +177,7 @@ impl Machine {
             return Ok(o.refs);
         }
         self.dx.objects.remove(&h);
+        self.dx.devices.remove(&h);
         self.dx.render.shaders.remove(h);
         self.dx.render.declarations.remove(&h);
         self.drop_device(h)?;
@@ -178,6 +186,18 @@ impl Machine {
         self.drop_ddraw(h);
         self.heap.free(h);
         Ok(0)
+    }
+    pub fn mouse_motion(&mut self, dx: i32, dy: i32) {
+        self.mouse_delta([dx, dy, 0]);
+    }
+    pub(crate) fn mouse_delta(&mut self, delta: [i32; 3]) {
+        for d in self.dx.devices.values_mut().filter(|d| d.acquired) {
+            if let Some(axes) = &mut d.mouse {
+                for (v, add) in axes.iter_mut().zip(delta) {
+                    *v = v.saturating_add(add);
+                }
+            }
+        }
     }
     pub fn set_key(&mut self, vk: u32, scan: u8, down: bool) {
         self.dx.keys[scan as usize] = if down { 128 } else { 0 };
@@ -296,13 +316,23 @@ fn invoke(m: &mut Machine, name: &str, a: &[u32]) -> Result<u32> {
         _ => {}
     }
     match kind {
-        Input | Keyboard => match method {
+        Input | InputDevice => match method {
             "CreateDevice" => {
-                if m.memory.bytes(a[1], 16)? != SYS_KEYBOARD {
+                let guid = m.memory.bytes(a[1], 16)?;
+                let mouse = guid == SYS_MOUSE;
+                if !mouse && guid != SYS_KEYBOARD {
                     m.memory.write_u32(a[2], 0)?;
                     return Ok(0x80070037);
                 }
-                m.give(Keyboard, a[2])?;
+                let device = m.give(InputDevice, a[2])?;
+                m.dx.devices.insert(
+                    device,
+                    InputState {
+                        acquired: false,
+                        size: if mouse { 16 } else { 256 },
+                        mouse: mouse.then_some([0; 3]),
+                    },
+                );
             }
             "EnumDevices" => {
                 if !matches!(a[1], 4 | 0x14) {
@@ -310,25 +340,52 @@ fn invoke(m: &mut Machine, name: &str, a: &[u32]) -> Result<u32> {
                 }
             } // no joysticks
             "SetDataFormat" => {
-                if m.memory.read_u32(a[1] + 12)? != 256 {
+                let d = m.dx.devices.get_mut(&h).ok_or("unknown input device")?;
+                let size = m
+                    .memory
+                    .read_u32(a[1].checked_add(12).ok_or("bad input format")?)?;
+                if !matches!((d.mouse.is_some(), size), (true, 16 | 20) | (false, 256)) {
                     return Ok(0x80070057);
                 }
+                d.size = size;
             }
             "SetCooperativeLevel" => {
                 if a[2] & 15 == 0 {
                     return Ok(0x80070057);
                 }
             }
-            "Acquire" => m.dx.acquired = true,
-            "Unacquire" => m.dx.acquired = false,
+            "Acquire" | "Unacquire" => {
+                let d = m.dx.devices.get_mut(&h).ok_or("unknown input device")?;
+                d.acquired = method == "Acquire";
+                if !d.acquired {
+                    if let Some(axes) = &mut d.mouse {
+                        *axes = [0; 3];
+                    }
+                }
+            }
             "GetDeviceState" => {
-                if !m.dx.acquired {
+                let d = m.dx.devices.get_mut(&h).ok_or("unknown input device")?;
+                if !d.acquired {
                     return Ok(0x8007000c);
                 }
-                if a[1] != 256 {
+                if a[1] != d.size {
                     return Ok(0x80070057);
                 }
-                m.memory.write(a[2], &m.dx.keys)?;
+                if let Some(axes) = &mut d.mouse {
+                    let data = m.memory.bytes_mut(a[2], d.size as usize)?;
+                    for (out, axis) in data[..12].as_chunks_mut::<4>().0.iter_mut().zip(*axes) {
+                        out.copy_from_slice(&axis.to_le_bytes());
+                    }
+                    data[12..].fill(0);
+                    for (out, vk) in data[12..].iter_mut().zip([1, 2, 4, 5, 6]) {
+                        if m.win.keys[0] & (1 << vk) != 0 {
+                            *out = 0x80;
+                        }
+                    }
+                    *axes = [0; 3];
+                } else {
+                    m.memory.write(a[2], &m.dx.keys)?;
+                }
             }
             "Poll" => return Ok(1),
             "GetDeviceStatus" => return Ok(0x8007000c),

@@ -356,9 +356,7 @@ pub(super) fn invoke(m: &mut Machine, name: &str, a: &[u32]) -> Result<u32> {
             let c = &mut ui.controls[i];
             ui.dirty = true;
             match a[1] {
-                crate::gui::WM_MOUSEMOVE
-                | crate::gui::WM_LBUTTONDOWN
-                | crate::gui::WM_LBUTTONUP => {
+                crate::gui::WM_MOUSEMOVE..=crate::gui::WM_MOUSEHWHEEL => {
                     m.control_pointer(i, a[1], a[3]);
                     0
                 }

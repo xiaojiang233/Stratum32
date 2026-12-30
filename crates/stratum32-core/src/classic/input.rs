@@ -79,7 +79,8 @@ impl Classic {
             }
         }
         for (i, c) in self.children().rev() {
-            if c.visible() && !c.group() && c.window_rect().contains(x, y) {
+            if c.visible() && !c.group() && !c.mouse_transparent() && c.window_rect().contains(x, y)
+            {
                 if !c.interactive() {
                     return Hit::None;
                 }
@@ -135,7 +136,8 @@ impl Machine {
             self.classic.ctrl = false;
             self.classic.shift = false;
             self.gui.capture = 0;
-            self.win.keys[0] &= !2;
+            self.gui.last_press = None;
+            self.win.keys[0] &= !0x76; // VK_LBUTTON, VK_RBUTTON, VK_MBUTTON, VK_XBUTTON1/2
             self.classic.reset_capture();
         }
     }
@@ -486,6 +488,7 @@ impl Machine {
                     if c.visible()
                         && c.parent == hwnd
                         && !c.group()
+                        && !c.mouse_transparent()
                         && c.window_rect().contains(lx, ly)
                     {
                         if !c.interactive() {
@@ -507,7 +510,7 @@ impl Machine {
             }
             if let Some((i, part)) = hit_child {
                 self.classic.over = Hit::Child(i, part);
-                if id == WM_LBUTTONDOWN {
+                if matches!(id, WM_LBUTTONDOWN | WM_LBUTTONDBLCLK) {
                     self.classic.down = Hit::Child(i, part);
                     self.classic.focus_on(Some(i), self.clock_us / 1000);
                     let c = &mut self.classic.controls[i];
@@ -543,12 +546,8 @@ impl Machine {
             if id == WM_LBUTTONDOWN {
                 self.classic.focus_on(None, self.clock_us / 1000);
             }
-            if !self.direct_primary() {
-                self.gui.point = [lx as u32, ly as u32];
-            }
             let lp = (lx as u16 as u32) | ((ly as u32) << 16);
-            self.gui
-                .post([hwnd, id, wp, lp], (self.clock_us / 1000) as u32);
+            self.queue_input(hwnd, id, wp, lp);
         }
         Ok(true)
     }
@@ -556,9 +555,22 @@ impl Machine {
     // Called when a guest subclass chains to the original window procedure.
     pub(crate) fn control_pointer(&mut self, i: usize, id: u32, lp: u32) {
         let c = &self.classic.controls[i];
+        if c.kind == Kind::Static && c.visible() && !c.disabled() && c.style & 0x100 != 0 {
+            match id {
+                WM_LBUTTONDOWN => self.notify_control(i, 0), // STN_CLICKED
+                WM_LBUTTONDBLCLK => self.notify_control(i, 1), // STN_DBLCLK
+                _ => {}
+            }
+            return;
+        }
         if !c.interactive() {
             return;
         }
+        let id = if id == WM_LBUTTONDBLCLK {
+            WM_LBUTTONDOWN
+        } else {
+            id
+        };
         let (x, y) = (lp as i16 as i32, lp as i32 >> 16);
         let inside = (0..c.rect.w()).contains(&x) && (0..c.rect.h()).contains(&y);
         if c.kind == Kind::ListBox && inside && id == WM_LBUTTONDOWN {
@@ -591,7 +603,7 @@ impl Machine {
 
     // A subclassed control owns the mouse messages, even if it is drawn
     // by the application rather than our desktop compositor.
-    fn direct_pointer_target(&self, x: i32, y: i32) -> Option<(u32, i32, i32)> {
+    fn guest_pointer_target(&self, x: i32, y: i32) -> Option<(u32, i32, i32)> {
         let capture = self.gui.capture;
         let parent = if capture != 0 {
             self.classic
@@ -607,7 +619,12 @@ impl Machine {
             })?
         };
         let (px, py) = if self.gui.is_primary(parent) {
-            (x, y)
+            if self.direct_primary() {
+                (x, y)
+            } else {
+                let area = self.classic.client();
+                (x - area.left, y - area.top)
+            }
         } else {
             let area = secondary_rects(self.gui.secondary.get(&parent)?).2;
             (x - area.left, y - area.top)
@@ -624,10 +641,11 @@ impl Machine {
                 && if capture != 0 {
                     c.handle == capture
                 } else {
-                    c.window_rect().contains(px, py)
+                    !c.mouse_transparent() && c.window_rect().contains(px, py)
                 }
         })?;
-        (child.proc != 0 && !(0x7e00_0000..=0x7eff_ffff).contains(&child.proc)).then_some((
+        let subclassed = child.proc != 0 && !(0x7e00_0000..=0x7eff_ffff).contains(&child.proc);
+        (subclassed || (child.kind == Kind::Static && child.style & 0x100 != 0)).then_some((
             child.handle,
             px - child.rect.left,
             py - child.rect.top,
@@ -636,25 +654,93 @@ impl Machine {
 
     /// Convert desktop hit testing to either a control operation or a client-coordinate message.
     pub fn post_pointer(&mut self, id: u32, wp: u32, x: i32, y: i32) -> Result<bool> {
-        if !matches!(id, WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONUP)
-            || self.window_title().is_none()
-        {
+        if !(WM_MOUSEMOVE..=WM_MOUSEHWHEEL).contains(&id) || self.window_title().is_none() {
             return Ok(false);
         }
         let (x, y) = (x.clamp(-65536, 65536), y.clamp(-65536, 65536));
-        if id == WM_LBUTTONDOWN {
-            self.win.keys[0] |= 2; // VK_LBUTTON
-        } else if id == WM_LBUTTONUP {
-            self.win.keys[0] &= !2;
+        let direct = self.direct_primary();
+        // The GPU canvas is the client backbuffer. Compute screen coordinates
+        // before routing wheel messages and sampling the cursor for MSG.pt.
+        let r = &self.dx.render;
+        let gpu_target = self
+            .gui
+            .window
+            .as_ref()
+            .filter(|w| {
+                w.visible
+                    && !direct
+                    && self.classic.dialog.is_none()
+                    && r.enabled
+                    && r.frames != 0
+                    && r.width > 0
+                    && r.height > 0
+            })
+            .map(|w| {
+                if r.fullscreen {
+                    (w.hwnd, x, y, [x as u32, y as u32])
+                } else {
+                    let cx = x * w.bounds.w() / r.width as i32;
+                    let cy = y * w.bounds.h() / r.height as i32;
+                    let area = self.classic.client();
+                    (
+                        w.hwnd,
+                        cx,
+                        cy,
+                        [(cx + area.left) as u32, (cy + area.top) as u32],
+                    )
+                }
+            });
+        self.gui.point = gpu_target.map_or([x as u32, y as u32], |(_, _, _, point)| point);
+        let mask = match id {
+            WM_LBUTTONDOWN..=WM_LBUTTONDBLCLK => 1 << 1,
+            WM_RBUTTONDOWN..=WM_RBUTTONDBLCLK => 1 << 2,
+            WM_MBUTTONDOWN..=WM_MBUTTONDBLCLK => 1 << 4,
+            WM_XBUTTONDOWN..=WM_XBUTTONDBLCLK => match wp >> 16 {
+                1 => 1 << 5,
+                2 => 1 << 6,
+                _ => return Ok(false),
+            },
+            _ => 0,
+        };
+        if matches!(
+            id,
+            WM_LBUTTONUP | WM_RBUTTONUP | WM_MBUTTONUP | WM_XBUTTONUP
+        ) {
+            self.win.keys[0] &= !mask;
+        } else {
+            self.win.keys[0] |= mask;
         }
-        if self.direct_primary() {
-            // Exclusive DirectDraw games can paint their own Win32 dialogs onto
-            // the primary surface. Their controls still own pointer hit testing.
-            self.gui.point = [x as u32, y as u32];
-            if let Some((hwnd, cx, cy)) = self.direct_pointer_target(x, y) {
+        if matches!(id, WM_MOUSEWHEEL | WM_MOUSEHWHEEL) {
+            if self.classic.dialog.is_some() {
+                return Ok(true);
+            }
+            if id == WM_MOUSEWHEEL {
+                self.mouse_delta([0, 0, wp as i32 >> 16]);
+            }
+            // Wheel lParam stays in screen coordinates, even for a child.
+            let Some(top) = self.gui.top_visible() else {
+                return Ok(false);
+            };
+            let target = self
+                .classic
+                .focus
+                .and_then(|i| self.classic.controls.get(i))
+                .filter(|c| c.parent == top.hwnd && c.visible() && !c.disabled() && c.proc != 0)
+                .map_or(top.hwnd, |c| c.handle);
+            let [sx, sy] = self.gui.point;
+            return Ok(self.queue_input(target, id, wp, (sx & 0xffff) | (sy << 16)));
+        }
+        if let Some((hwnd, cx, cy, _)) = gpu_target {
+            let lp = cx as u16 as u32 | ((cy as u32) << 16);
+            return Ok(self.queue_input(hwnd, id, wp, lp));
+        }
+        if self.classic.dialog.is_none() {
+            if let Some((hwnd, cx, cy)) = self.guest_pointer_target(x, y) {
                 let lp = cx as u16 as u32 | ((cy as u32) << 16);
                 return Ok(self.queue_input(hwnd, id, wp, lp));
             }
+        }
+        if direct {
             if self.handle_secondary_pointer(id, wp, x, y)? {
                 return Ok(true);
             }
@@ -669,33 +755,29 @@ impl Machine {
             }
             return Ok(false);
         }
-        // WebGL presents the device backbuffer directly, without a non-client frame.
-        let r = &self.dx.render;
-        if self.classic.dialog.is_none()
-            && r.enabled
-            && r.frames != 0
-            && r.width > 0
-            && r.height > 0
-        {
-            if let Some(w) = self.gui.window.as_ref().filter(|w| w.visible) {
-                let (cx, cy) = if r.fullscreen {
-                    (x, y)
-                } else {
-                    (
-                        x * w.bounds.w() / r.width as i32,
-                        y * w.bounds.h() / r.height as i32,
-                    )
-                };
-                let lp = cx as u16 as u32 | ((cy as u32) << 16);
-                return Ok(self.post_input_to(w.hwnd, id, wp, lp));
-            }
-        }
         if self.classic.dialog.is_none() && self.handle_secondary_pointer(id, wp, x, y)? {
             return Ok(true);
         }
         let ui = &mut self.classic;
         let hit = ui.hit(x, y);
         let area = ui.client();
+        if !matches!(id, WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONUP) {
+            if hit == Hit::Client && ui.popup.is_none() {
+                if let Some(w) = self.gui.window.as_ref().filter(|w| w.visible) {
+                    let lp = (x - area.left) as u16 as u32 | (((y - area.top) as u32) << 16);
+                    return Ok(self.queue_input(w.hwnd, id, wp, lp));
+                }
+            }
+            // A second press on host-drawn controls still acts as a press.
+            if id != WM_LBUTTONDBLCLK {
+                return Ok(true);
+            }
+        }
+        let id = if id == WM_LBUTTONDBLCLK {
+            WM_LBUTTONDOWN
+        } else {
+            id
+        };
         if ui.over != hit {
             ui.dirty = true;
             ui.over = hit;

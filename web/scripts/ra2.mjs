@@ -6,6 +6,7 @@ import { chromium } from 'playwright-core';
 import { preview } from 'vite';
 
 assert(process.env.GAME_DIR, 'Set GAME_DIR to the extracted folder containing Ra2.exe and Game.exe');
+const campaign = process.argv.find(arg => arg === '--allies' || arg === '--soviets');
 const jit = process.env.STRATUM32_JIT === '1';
 const server = await preview({ preview: { host: '127.0.0.1', port: 0 } });
 let browser;
@@ -68,9 +69,15 @@ try {
         const secondMap = maps && count(450, 291, 166, 13, (r,g,b) => r>180 && g<40 && b<40) > 900;
         const skirmish = !label(305) && label(346) && label(390)
           && count(245, 214, 110, 84, (r,g,b) => r>180 && g>150 && b<100) > 80;
-        const battle = count(870, 60, 134, 160, color) > 2000
-          && count(14, 743, 430, 23, color) > 200;
-        return { status, steps, retired, splash, main, single, saves, skirmish, maps, secondMap, battle };
+        const campaigns = label(640) && !label(305)
+          && count(270, 107, 310, 130, (r,g,b) => b>190 && g>115 && r<180) > 500
+          && count(329, 385, 200, 140, (r,g,b) => r>185 && g<75 && b<80) > 900;
+        // Include the frame. The Soviet radar switches to a mostly black map.
+        const battle = count(864, 0, 158, 225, color) > 2000
+          && count(14, 743, 430, 23, color) > 200
+          // The sidebar appears before the first reveal of the terrain.
+          && count(32, 30, 780, 660, (r,g,b) => Math.max(r,g,b) > 55) > 10000;
+        return { status, steps, retired, splash, main, single, saves, skirmish, maps, secondMap, campaigns, battle };
       });
       if (/Fault|Exited|Read failed|Stopped/.test(info.status)) {
         throw Error(info.status + ' ' + (await page.locator('#log').innerText()).slice(-500));
@@ -100,30 +107,38 @@ try {
     await click(831, 305);
     await waitFor('single');
     await page.waitForTimeout(1000);
-    // Both dialogs query LB_GETITEMHEIGHT through a subclass before adding rows.
-    await click(831, 346);
-    await waitFor('saves');
-    await page.waitForTimeout(1000);
-    await click(831, 640);
-    await waitFor('single');
-    await page.waitForTimeout(1000);
-    await click(831, 390);
-    await waitFor('skirmish');
-    await page.waitForTimeout(1000);
-    await click(831, 390);
-    await waitFor('maps');
-    await page.waitForTimeout(1000);
-    await click(493, 298);
-    await waitFor('secondMap');
-    await page.waitForTimeout(1000);
-    await click(831, 640); // cancel so the battle still uses the default map
-    await waitFor('skirmish');
-    await page.waitForTimeout(1000);
-    await click(382, 197);
-    await page.waitForTimeout(1000);
-    await click(333, 245);
-    await page.waitForTimeout(1000);
-    await click(831, 346);
+    if (campaign) {
+      await click(831, 305);
+      await waitFor('campaigns');
+      await page.waitForTimeout(800);
+      // Static frames on top of the emblems must pass clicks to the dialog.
+      await click(425, campaign === '--allies' ? 175 : 460);
+    } else {
+      // Both dialogs query LB_GETITEMHEIGHT through a subclass before adding rows.
+      await click(831, 346);
+      await waitFor('saves');
+      await page.waitForTimeout(1000);
+      await click(831, 640);
+      await waitFor('single');
+      await page.waitForTimeout(1000);
+      await click(831, 390);
+      await waitFor('skirmish');
+      await page.waitForTimeout(1000);
+      await click(831, 390);
+      await waitFor('maps');
+      await page.waitForTimeout(1000);
+      await click(493, 298);
+      await waitFor('secondMap');
+      await page.waitForTimeout(1000);
+      await click(831, 640); // cancel so the battle still uses the default map
+      await waitFor('skirmish');
+      await page.waitForTimeout(1000);
+      await click(382, 197);
+      await page.waitForTimeout(1000);
+      await click(333, 245);
+      await page.waitForTimeout(1000);
+      await click(831, 346);
+    }
     const first = await waitFor('battle');
     await page.waitForTimeout(2500);
     const last = await waitFor('battle');

@@ -1,3 +1,4 @@
+import { connectPointer } from './pointer';
 import type { Emulator } from './pkg/stratum32_wasm';
 import { drawStandby } from './standby';
 import { DirectX } from './directx';
@@ -10,6 +11,7 @@ const tag = document.querySelector('#display-tag')!;
 const size = document.querySelector('#display-size')!;
 const close = document.querySelector<HTMLButtonElement>('#window-close')!;
 let active = false;
+let pointer: ReturnType<typeof connectPointer> | undefined;
 let dx: DirectX | undefined;
 
 const PRESETS = {
@@ -80,6 +82,7 @@ export function standby() {
   dx?.destroy();
   dx = undefined;
   active = false;
+  pointer?.enable(false);
   const [width, height] = PRESETS[resolution];
   syncStage();
   canvas.width = width;
@@ -101,6 +104,7 @@ function presentGpu(source: HTMLCanvasElement, title: string) {
   }
   context.imageSmoothingEnabled = false;
   context.drawImage(source, 0, 0);
+  if (!active) pointer?.enable(true);
   active = true;
   canvas.tabIndex = 0;
   canvas.style.setProperty('--native-width', source.width + 'px');
@@ -122,6 +126,8 @@ export const gpuHost = {
 };
 
 export function present(vm: Emulator, memory: WebAssembly.Memory) {
+  const warp = vm.take_cursor_warp();
+  if (warp !== undefined) pointer?.warp(warp);
   const gpuView = vm.take_gpu_view();
   if (gpuView.length) {
     const title = vm.window_title || 'Direct3D';
@@ -149,6 +155,7 @@ export function present(vm: Emulator, memory: WebAssembly.Memory) {
     canvas.style.setProperty('--native-width', w + 'px');
     tag.textContent = 'Win32';
     size.textContent = w + ' × ' + h;
+    pointer?.enable(true);
     active = true;
     close.hidden = false;
   }
@@ -214,11 +221,19 @@ export function focusWindow() {
   if (active) canvas.focus({ preventScroll: true });
 }
 
-export function connectInput(send: Send, activate: (active: boolean) => void) {
+export function connectInput(
+  send: Send,
+  activate: (active: boolean) => void,
+  motion: (dx: number, dy: number) => void,
+) {
   close.onclick = () => send(0x10, 0, 0);
   const held = new Set<number>();
   function key(e: KeyboardEvent) {
     if (!active || ['F5', 'F6', 'F10'].includes(e.code)) return;
+    if (e.code === 'Escape' && (pointer?.locked() || (e.type === 'keyup' && !held.has(27)))) {
+      if (e.type === 'keydown') unlockMouse();
+      return;
+    }
     const code = keycode(e.code);
     if (!code) return;
     if ((!e.ctrlKey && !e.altKey && !e.metaKey) || (e.ctrlKey && code === 65)) e.preventDefault();
@@ -240,36 +255,9 @@ export function connectInput(send: Send, activate: (active: boolean) => void) {
     if (active) for (const code of held) send(0x101, code, 0xc0000001);
     held.clear();
   });
-  function pointer(e: PointerEvent) {
-    if (
-      !active ||
-      !e.isPrimary ||
-      (e.type !== 'pointermove' && e.button !== 0 && e.type !== 'pointercancel')
-    )
-      return;
-    // object-fit: contain can add letterboxing in fullscreen.
-    const r = canvas.getBoundingClientRect();
-    const scale = Math.min(r.width / canvas.width, r.height / canvas.height);
-    const x = Math.floor((e.clientX - r.left - r.width / 2) / scale + canvas.width / 2);
-    const y = Math.floor((e.clientY - r.top - r.height / 2) / scale + canvas.height / 2);
-    if (
-      !canvas.hasPointerCapture(e.pointerId) &&
-      (x < 0 || y < 0 || x >= canvas.width || y >= canvas.height)
-    )
-      return;
-    if (e.type === 'pointerdown') {
-      focusWindow();
-      canvas.setPointerCapture(e.pointerId);
-    }
-    const id = e.type === 'pointermove' ? 0x200 : e.type === 'pointerdown' ? 0x201 : 0x202;
-    const state = (e.buttons & 3) | (e.shiftKey ? 4 : 0) | (e.ctrlKey ? 8 : 0);
-    send(id, state, ((x & 65535) | ((y & 65535) << 16)) >>> 0);
-  }
-  canvas.addEventListener('pointerdown', pointer);
-  canvas.addEventListener('pointerup', pointer);
-  canvas.addEventListener('pointermove', pointer);
-  canvas.addEventListener('pointercancel', pointer);
-  canvas.addEventListener('pointerleave', (e) => {
-    if (active && !canvas.hasPointerCapture(e.pointerId)) send(0x200, 0, 0xffffffff);
-  });
+  pointer = connectPointer(canvas, () => active, send, motion);
+}
+
+export function unlockMouse() {
+  pointer?.unlock();
 }

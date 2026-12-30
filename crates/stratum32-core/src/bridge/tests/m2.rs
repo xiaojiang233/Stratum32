@@ -605,6 +605,7 @@ fn secondary_window_menu_renders_and_routes_wm_command() {
     m.gui.secondary.insert(
         hwnd,
         Window {
+            class_style: 0,
             hwnd,
             owner: 0,
             title: "Pinball".into(),
@@ -715,6 +716,7 @@ fn imagelist_and_common_controls_contracts() {
     m.classic.setup(0, 0x10cf_0000, 0, 400, 300).unwrap();
     let hmain = 0x10001;
     m.gui.window = Some(crate::gui::Window {
+        class_style: 0,
         hwnd: hmain,
         owner: 0,
         title: "Host".into(),
