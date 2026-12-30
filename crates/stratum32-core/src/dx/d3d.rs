@@ -11,6 +11,7 @@ pub(super) fn display_format(bits: u32) -> u32 {
 #[derive(Default)]
 pub(crate) struct Render {
     pub(super) resources: BTreeMap<u32, resources::Resource>,
+    pub(super) image_locks: BTreeMap<(u32, u32), u32>,
     pub(super) back: u32,
     pub(super) format: u32,
     pub frames: u64,
@@ -677,8 +678,26 @@ fn draw(m: &mut Machine, n: &str, a: &[u32]) -> Result<u32> {
     for k in [7, 14, 23, 27, 19, 20, 15, 24, 25, 60, 28, 34, 36, 37] {
         cmd.push(*r.states.get(&k).unwrap_or(&0));
     }
-    for k in [1, 2, 3, 4, 5, 6, 13, 14, 16, 17] {
+    for k in [1, 2, 3, 4, 5, 6] {
         cmd.push(*r.stages.get(&(0, k)).unwrap_or(&0));
+    }
+    // Preserve the 41-word header. For D3D9 each sampler occupies a
+    // half-word; the high byte of its min filter carries the mip filter.
+    for k in [13, 14, 16, 17] {
+        let state = |unit, key| r.stages.get(&(unit, key)).copied().unwrap_or(0);
+        let param = |unit| {
+            (state(unit, k) & 255)
+                | if k == 17 {
+                    (state(unit, 18) & 255) << 8
+                } else {
+                    0
+                }
+        };
+        cmd.push(if r.api9 {
+            param(0) | (param(1) << 16)
+        } else {
+            state(0, k)
+        });
     }
     cmd.push(tex1);
     for k in [1, 2, 3, 4, 5, 6] {

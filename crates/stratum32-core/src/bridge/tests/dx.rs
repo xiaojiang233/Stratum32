@@ -836,3 +836,64 @@ fn declaration9_roundtrip_binding_and_stride_validation() {
     assert_eq!(method(&mut m, decl, 2, &[]), 0);
     assert_eq!(method(&mut m, dev, 87, &[decl]), bad);
 }
+
+#[test]
+fn texture9_full_chain_npot_dxt_lock_ownership_and_copy() {
+    let mut m = machine();
+    let p = page(&mut m);
+    let d = factory(&mut m, "d3d9.dll", "Direct3DCreate9", &[32]);
+    let out = p + 64;
+    let bad = 0x8876086c;
+    assert_eq!(method(&mut m, d, 16, &[0, 1, 0, 32, p, out]), 0);
+    let dev = m.memory.read_u32(out).unwrap();
+    assert_eq!(method(&mut m, dev, 23, &[9, 5, 5, 0, 21, 1, out, 0]), bad);
+    for fmt in [21, 0x31545844, 0x35545844] {
+        assert_eq!(method(&mut m, dev, 23, &[9, 5, 0, 0, fmt, 2, out, 0]), 0);
+        let tex = m.memory.read_u32(out).unwrap();
+        assert_eq!(method(&mut m, tex, 13, &[]), 4);
+        assert_eq!(method(&mut m, tex, 17, &[4, out]), bad);
+        assert_eq!(method(&mut m, tex, 19, &[4, out, 0, 0]), bad);
+        let mut next = None;
+        for (level, (w, h)) in [(9, 5), (4, 2), (2, 1), (1, 1)].into_iter().enumerate() {
+            let l = level as u32;
+            assert_eq!(method(&mut m, tex, 17, &[l, out]), 0);
+            assert_eq!(m.memory.read_u32(out + 24).unwrap(), w);
+            assert_eq!(m.memory.read_u32(out + 28).unwrap(), h);
+            assert_eq!(method(&mut m, tex, 19, &[l, out, 0, 0]), 0);
+            let base = m.memory.read_u32(out + 4).unwrap();
+            if let Some(expected) = next {
+                assert_eq!(base, expected);
+            }
+            let (pitch, rows) = if fmt == 21 {
+                (4 * w, h)
+            } else {
+                (
+                    w.div_ceil(4) * if fmt == 0x31545844 { 8 } else { 16 },
+                    h.div_ceil(4),
+                )
+            };
+            assert_eq!(m.memory.read_u32(out).unwrap(), pitch);
+            next = Some(base + pitch * rows);
+            m.memory.write_u32(base, 0x12340000 + l).unwrap();
+        }
+        assert_eq!(method(&mut m, tex, 18, &[2, out]), 0);
+        let view = m.memory.read_u32(out).unwrap();
+        assert_eq!(method(&mut m, view, 13, &[out, 0, 0]), bad);
+        for level in 0..4 {
+            assert_eq!(method(&mut m, tex, 20, &[level]), 0);
+        }
+        assert_eq!(method(&mut m, view, 13, &[out, 0, 0]), 0);
+        assert_eq!(method(&mut m, tex, 19, &[2, out, 0, 0]), bad);
+        assert_eq!(method(&mut m, view, 14, &[]), 0);
+        assert_eq!(method(&mut m, dev, 23, &[9, 5, 4, 0, fmt, 0, out, 0]), 0);
+        let dst = m.memory.read_u32(out).unwrap();
+        assert_eq!(method(&mut m, dev, 31, &[tex, dst]), 0);
+        assert_eq!(method(&mut m, dst, 19, &[3, out, 0, 0]), 0);
+        let data = m.memory.read_u32(out + 4).unwrap();
+        assert_eq!(m.memory.read_u32(data).unwrap(), 0x12340003);
+        assert_eq!(method(&mut m, dst, 20, &[3]), 0);
+        assert_eq!(method(&mut m, dst, 2, &[]), 0);
+        assert_eq!(method(&mut m, tex, 2, &[]), 1);
+        assert_eq!(method(&mut m, view, 2, &[]), 0);
+    }
+}

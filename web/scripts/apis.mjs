@@ -43,6 +43,35 @@ function triangle(ex = false, declared = false) {
     });
 }
 
+// Level zero is black. Large UV gradients must sample the green 1x1 level.
+function mipTexture() {
+  return program({kernel32:['Sleep','ExitProcess'],d3d9:['Direct3DCreate9']},({call,method,buf,emit})=>{
+    const root=data+64,dev=data+68,tex=data+72,lock=data+76;
+    [320,240,0,1,0,0,1,0,1].forEach((v,i)=>buf.writeUInt32LE(v,i*4));
+    [[20,20,0,0],[280,20,1024,0],[20,210,0,1024]].forEach(([x,y,u,v],i)=>{
+      const off=96+24*i;
+      [x,y,0,1,u,v].forEach((f,k)=>buf.writeFloatLE(f,off+4*k));
+    });
+    call('Direct3DCreate9',32);
+    emit(...store(root));
+    method(root,16,0,1,0,32,data,dev);
+    method(dev,23,2,2,0,0,21,1,tex,0);
+    method(tex,19,1,lock,0,0);
+    emit(0xa1,...bytes(lock+4),0xc7,0,...bytes(0xff00ff00));
+    method(tex,20,1);
+    method(dev,65,0,mem(tex));
+    method(dev,69,0,7,1);
+    method(dev,43,0,0,1,0xff000000,0,0);
+    method(dev,41);
+    method(dev,89,0x104);
+    method(dev,83,4,1,data+96,24);
+    method(dev,42);
+    method(dev,17,0,0,0,0);
+    call('Sleep',1000);
+    call('ExitProcess',0);
+  });
+}
+
 // VS 2.0 adds a clip-space offset to FVF positions. PS 2.0 writes a
 // guest constant through a swizzle, independently of the red vertex color.
 function shaders() {
@@ -219,6 +248,13 @@ try {
   assert.ok(edges > 100 && edges < 2000, 'unexpected MSAA edge count ' + edges);
   await wait('Exited (0)');
   console.log('D3D9Ex 4x MSAA triangle resolved with', edges, 'partially covered pixels.');
+  await load('mip.exe',mipTexture());
+  await page.click('#run');
+  await wait('Sleeping');
+  assert.deepEqual(await page.locator('canvas').evaluate(c =>
+    [...c.getContext('2d').getImageData(50,50,1,1).data]),[0,255,0,255]);
+  await wait('Exited (0)');
+  console.log('D3D9 minified texture selected the guest-written green mip in WebGL2.');
   await load('shader.exe', shaders());
   await page.click('#run');
   await wait('Sleeping');

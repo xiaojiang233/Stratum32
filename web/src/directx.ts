@@ -93,6 +93,7 @@ export class DirectX {
   private gl: WebGL2RenderingContext;
   private textures = new Map<number, WebGLTexture>();
   private fbo: WebGLFramebuffer;
+  private samplers: WebGLSampler[];
   private msaa?: { target: WebGLFramebuffer; buffers: WebGLRenderbuffer[] };
   private targetSize: [number, number] | null = null;
   private uniforms = new Map<string, WebGLUniformLocation>();
@@ -111,6 +112,8 @@ export class DirectX {
     });
     if (!gl) throw Error('WebGL2 is required for Direct3D.');
     this.gl = gl;
+    this.samplers = [gl.createSampler()!, gl.createSampler()!];
+    this.samplers.forEach((sampler, unit) => gl.bindSampler(unit, sampler));
     this.selectProgram();
     this.fbo = gl.createFramebuffer()!;
     gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
@@ -290,13 +293,22 @@ export class DirectX {
     if (handle && !tex) throw Error('Missing Direct3D texture ' + handle.toString(16));
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, tex ?? this.fallback);
-    const param = (key: number, value: number) => gl.texParameteri(gl.TEXTURE_2D, key, value);
+    // Per-unit sampler state also works when two stages use one texture.
     const wrap = (mode: number) =>
       mode === 3 ? gl.CLAMP_TO_EDGE : mode === 2 ? gl.MIRRORED_REPEAT : gl.REPEAT;
-    param(gl.TEXTURE_WRAP_S, wrap(d[30]));
-    param(gl.TEXTURE_WRAP_T, wrap(d[31]));
-    param(gl.TEXTURE_MAG_FILTER, d[32] === 2 ? gl.LINEAR : gl.NEAREST);
-    param(gl.TEXTURE_MIN_FILTER, d[33] === 2 ? gl.LINEAR : gl.NEAREST);
+    for (let unit = 0; unit < 2; unit++) {
+      const sampler = this.samplers[unit];
+      const state = (index: number) => (d[index] >>> (unit * 16)) & 0xffff;
+      const min = (state(33) & 255) === 2;
+      const mip = state(33) >>> 8;
+      let filter: number = min ? gl.LINEAR : gl.NEAREST;
+      if (mip === 1) filter = min ? gl.LINEAR_MIPMAP_NEAREST : gl.NEAREST_MIPMAP_NEAREST;
+      if (mip === 2) filter = min ? gl.LINEAR_MIPMAP_LINEAR : gl.NEAREST_MIPMAP_LINEAR;
+      gl.samplerParameteri(sampler, gl.TEXTURE_WRAP_S, wrap(state(30)));
+      gl.samplerParameteri(sampler, gl.TEXTURE_WRAP_T, wrap(state(31)));
+      gl.samplerParameteri(sampler, gl.TEXTURE_MAG_FILTER, state(32) === 2 ? gl.LINEAR : gl.NEAREST);
+      gl.samplerParameteri(sampler, gl.TEXTURE_MIN_FILTER, filter);
+    }
     gl.activeTexture(gl.TEXTURE1);
     gl.bindTexture(gl.TEXTURE_2D, (handle1 && this.textures.get(handle1)) || this.fallback);
     gl.activeTexture(gl.TEXTURE0);
@@ -342,16 +354,20 @@ export class DirectX {
         const err = gl.getError();
         if (err) throw Error('WebGL error ' + err);
         onPresent(this.surface);
-      } else if (op === 4) {
+      } else if (op === 4 || op === 13) {
         const id = data[i++],
+          level = op === 13 ? data[i++] : 0,
           w = data[i++],
           h = data[i++];
         const t = this.textures.get(id) ?? gl.createTexture()!;
         this.textures.set(id, t);
         gl.bindTexture(gl.TEXTURE_2D, t);
+        // Upload commands are ordered from level zero up. Partial chains
+        // stay sampleable by limiting the highest accessible mip.
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAX_LEVEL, level);
         gl.texImage2D(
           gl.TEXTURE_2D,
-          0,
+          level,
           gl.RGBA,
           w,
           h,
@@ -403,6 +419,7 @@ export class DirectX {
             t = gl.createTexture()!;
             this.textures.set(id, t);
             gl.bindTexture(gl.TEXTURE_2D, t);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAX_LEVEL, 0);
             gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
           }
           gl.bindFramebuffer(gl.FRAMEBUFFER, this.fbo);

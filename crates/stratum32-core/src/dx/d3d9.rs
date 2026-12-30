@@ -157,7 +157,7 @@ pub(super) fn invoke(m: &mut Machine, kind: Interface, n: &str, a: &[u32]) -> Re
             let supported = match n {
                 "CreateIndexBuffer" => a[1] != 0 && matches!(a[3], 101 | 102),
                 "CreateVertexBuffer" => a[1] != 0,
-                "CreateTexture" => a[3] <= 1 && color(a[5]),
+                "CreateTexture" => color(a[5]) && a[4] & 0x400 == 0,
                 "CreateOffscreenPlainSurface" => color(a[3]),
                 "CreateDepthStencilSurface" => a[3] == 80 && a[4] == 0 && a[5] == 0,
                 _ => matches!(a[3], 21..=26) && a[4] == 0 && a[5] == 0,
@@ -255,7 +255,11 @@ pub(super) fn invoke(m: &mut Machine, kind: Interface, n: &str, a: &[u32]) -> Re
             return d3d::invoke(m, kind, n, &[h, a[2]]);
         }
         (Device9, "SetRenderTarget") => {
-            if a[1] != 0 || !valid(m, a[2], Surface9) || m.resource(a[2])?.usage & 1 == 0 {
+            if a[1] != 0
+                || !valid(m, a[2], Surface9)
+                || m.resource(a[2])?.usage & 1 == 0
+                || m.resource(a[2])?.level != 0
+            {
                 return Ok(INVALID);
             }
             bind(m, r.render_target, a[2])?;
@@ -295,7 +299,6 @@ pub(super) fn invoke(m: &mut Machine, kind: Interface, n: &str, a: &[u32]) -> Re
             return Ok(code);
         }
         (Device9, "Clear") if a[1] != 0 => return Ok(UNAVAILABLE),
-        (Texture9, "GetLevelDesc" | "UnlockRect") if a[1] != 0 => return Ok(INVALID),
         (D3d9, "GetAdapterCount" | "GetAdapterDisplayMode" | "CreateDevice")
         | (
             Device9,

@@ -1,4 +1,4 @@
-//! D3D8/9 level-zero images and buffers. Texture surface views retain their owner.
+//! D3D8/9 images, D3D9 mip chains and buffers. Texture surface views retain their owner.
 use super::*;
 use crate::gdi::Rect;
 #[derive(Clone, Copy, Default)]
@@ -16,6 +16,10 @@ pub(super) struct Resource {
     pub locked: bool,
     pub dirty: bool,
     pub samples: u32,
+    // Base textures own one contiguous allocation. Views reference just
+    // the corresponding subresource, never the adjacent levels.
+    levels: u32,
+    pub level: u32,
 }
 pub(super) const DXT1: u32 = 0x3154_5844;
 pub(super) const DXT3: u32 = 0x3354_5844;
@@ -183,6 +187,31 @@ impl Resource {
             ..Self::default()
         })
     }
+    fn levels(self) -> u32 {
+        self.levels.max(1)
+    }
+
+    fn mip(self, level: u32) -> Option<Self> {
+        if level >= self.levels() {
+            return None;
+        }
+        let mut v = self;
+        for i in 1..=level {
+            let next = v.data.checked_add(v.size)?;
+            v = Self::image((v.w / 2).max(1), (v.h / 2).max(1), v.fmt, v.usage, v.pool).ok()?;
+            v.data = next;
+            v.level = i;
+        }
+        Some(v)
+    }
+
+    fn allocation_size(self) -> Result<u32> {
+        let last = self.mip(self.levels() - 1).ok_or("invalid mip chain")?;
+        (last.data - self.data)
+            .checked_add(last.size)
+            .ok_or_else(|| "texture allocation overflow".into())
+    }
+
     fn pitch(self) -> u32 {
         if is_dxt(self.fmt) {
             self.w.div_ceil(4) * if self.fmt == DXT1 { 8 } else { 16 }
@@ -205,6 +234,7 @@ impl Resource {
 impl Machine {
     pub(super) fn drop_resource(&mut self, h: u32) -> Result<()> {
         if let Some(v) = self.dx.render.resources.remove(&h) {
+            self.dx.render.image_locks.retain(|_, who| *who != h);
             if v.owner != 0 {
                 self.release(v.owner)?;
             } else {
@@ -226,7 +256,7 @@ impl Machine {
     }
     fn new_res(&mut self, k: Interface, mut v: Resource) -> Result<u32> {
         if v.owner == 0 {
-            v.data = self.allocate(v.size)?;
+            v.data = self.allocate(v.allocation_size()?)?;
         } else {
             self.retain(v.owner)?;
         }
@@ -264,9 +294,22 @@ impl Machine {
         if !v.dirty {
             return Ok(());
         }
+        for level in 0..v.levels() {
+            let image = v.mip(level).ok_or("invalid texture level")?;
+            self.upload_level(h, image)?;
+        }
+        self.dx.render.resources.get_mut(&h).unwrap().dirty = false;
+        Ok(())
+    }
+
+    fn upload_level(&mut self, h: u32, v: Resource) -> Result<()> {
         let src = self.memory.bytes(v.data, v.size as usize)?;
         let cmd = &mut self.dx.render.commands;
-        cmd.extend([4, h, v.w, v.h]);
+        if v.level == 0 {
+            cmd.extend([4, h, v.w, v.h]);
+        } else {
+            cmd.extend([13, h, v.level, v.w, v.h]);
+        }
         cmd.reserve((v.w * v.h) as usize);
         if is_dxt(v.fmt) {
             cmd.extend(decode_dxt(v.fmt, v.w, v.h, src));
@@ -301,7 +344,6 @@ impl Machine {
                 cmd.push(u32::from_le_bytes(rgba));
             }
         }
-        self.dx.render.resources.get_mut(&h).unwrap().dirty = false;
         Ok(())
     }
     pub(super) fn back_buffer(&mut self) -> Result<u32> {
@@ -382,22 +424,47 @@ pub(super) fn invoke(m: &mut Machine, kind: Interface, n: &str, a: &[u32]) -> Re
                     0,
                 ),
             };
-            let v = Resource::image(a[1], a[2], fmt, usage, pool)?;
+            let mut v = Resource::image(a[1], a[2], fmt, usage, pool)?;
+            if k == Texture && m.dx.render.api9 {
+                let maximum = v.w.max(v.h).ilog2() + 1;
+                if a[3] > maximum {
+                    return Ok(INVALID);
+                }
+                v.levels = if a[3] == 0 { maximum } else { a[3] };
+            }
             let id = m.new_res(k, v)?;
             m.memory.write_u32(*a.last().unwrap(), id)?;
         }
         "GetSurfaceLevel" => {
-            if a[1] != 0 {
+            if a[2] == 0 {
                 return Ok(INVALID);
             }
-            let v = m.resource(h)?;
-            let id = m.new_res(Surface, Resource { owner: h, ..v })?;
+            m.memory.write_u32(a[2], 0)?;
+            let Some(v) = m.resource(h)?.mip(a[1]) else {
+                return Ok(INVALID);
+            };
+            let id = m.new_res(
+                Surface,
+                Resource {
+                    owner: h,
+                    levels: 1,
+                    ..v
+                },
+            )?;
             m.memory.write_u32(a[2], id)?;
         }
-        "GetLevelCount" => return Ok(1),
+        "GetLevelCount" => return Ok(m.resource(h)?.levels()),
         "GetLevelDesc" | "GetDesc" => {
-            let v = m.resource(h)?;
+            let Some(v) = m
+                .resource(h)?
+                .mip(if n == "GetLevelDesc" { a[1] } else { 0 })
+            else {
+                return Ok(INVALID);
+            };
             let p = *a.last().unwrap();
+            if p == 0 {
+                return Ok(INVALID);
+            }
             if v.w != 0 {
                 let size = if m.dx.objects[&h].kind.dll() == "d3d9.dll" {
                     v.samples
@@ -419,24 +486,45 @@ pub(super) fn invoke(m: &mut Machine, kind: Interface, n: &str, a: &[u32]) -> Re
                 d3d::words(m, p, &desc)?;
             }
         }
-        "LockRect" => {
-            let v = m.resource(h)?;
-            let j = if kind == Texture { 2 } else { 1 };
-            if v.samples != 0 || v.locked || (j == 2 && a[1] != 0) {
+        "LockRect" | "UnlockRect" => {
+            let texture = kind == Texture;
+            let j = if texture { 2 } else { 1 };
+            let Some(v) = m.resource(h)?.mip(if texture { a[1] } else { 0 }) else {
                 return Ok(INVALID);
-            }
-            let r = if a[j + 1] != 0 {
-                Rect::read(&m.memory, a[j + 1])?
-            } else {
-                v.rect()
             };
-            if r.empty() || r.intersection(v.rect()) != r {
-                return Ok(INVALID);
+            let key = (if v.owner == 0 { h } else { v.owner }, v.level);
+            let locks = &mut m.dx.render.image_locks;
+            if n == "UnlockRect" {
+                if locks.get(&key) != Some(&h) {
+                    return Ok(INVALID);
+                }
+                locks.remove(&key);
+                m.modified(h)?;
+            } else {
+                if a[j] == 0 || v.samples != 0 || locks.contains_key(&key) {
+                    return Ok(INVALID);
+                }
+                let r = if a[j + 1] != 0 {
+                    Rect::read(&m.memory, a[j + 1])?
+                } else {
+                    v.rect()
+                };
+                if r.empty() || r.intersection(v.rect()) != r {
+                    return Ok(INVALID);
+                }
+                if is_dxt(v.fmt)
+                    && (r.left % 4 != 0
+                        || r.top % 4 != 0
+                        || (r.right != v.w as i32 && r.right % 4 != 0)
+                        || (r.bottom != v.h as i32 && r.bottom % 4 != 0))
+                {
+                    return Ok(INVALID);
+                }
+                d3d::words(m, a[j], &[v.pitch(), v.offset(r.left, r.top)])?;
+                m.dx.render.image_locks.insert(key, h);
             }
-            d3d::words(m, a[j], &[v.pitch(), v.offset(r.left, r.top)])?;
-            m.dx.render.resources.get_mut(&h).unwrap().locked = true;
         }
-        "UnlockRect" | "Unlock" => {
+        "Unlock" => {
             if !m.resource(h)?.locked {
                 return Ok(INVALID);
             }
@@ -510,6 +598,34 @@ pub(super) fn invoke(m: &mut Machine, kind: Interface, n: &str, a: &[u32]) -> Re
             }
         }
         "CopyRects" => m.copy_rects(a[1], a[2], a[3], a[4], a[5])?,
+        "UpdateTexture" if m.dx.render.api9 => {
+            if ![a[1], a[2]]
+                .iter()
+                .all(|h| m.dx.objects.get(h).is_some_and(|o| o.kind == Texture9))
+            {
+                return Ok(INVALID);
+            }
+            let (src, dst) = (m.resource(a[1])?, m.resource(a[2])?);
+            if src.levels() < dst.levels() || src.fmt != dst.fmt || a[1] == a[2] {
+                return Ok(INVALID);
+            }
+            let Some(first) = src.mip(src.levels() - dst.levels()) else {
+                return Ok(INVALID);
+            };
+            if (first.w, first.h) != (dst.w, dst.h)
+                || m.dx
+                    .render
+                    .image_locks
+                    .keys()
+                    .any(|(h, _)| *h == a[1] || *h == a[2])
+            {
+                return Ok(INVALID);
+            }
+            let count = dst.allocation_size()? as usize;
+            let data = m.memory.bytes(first.data, count)?.to_vec();
+            m.memory.write(dst.data, &data)?;
+            m.modified(a[2])?;
+        }
         "UpdateTexture" => m.copy_rects(a[1], 0, 0, a[2], 0)?,
         "GetType" => {
             return Ok(match kind {
