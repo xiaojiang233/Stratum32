@@ -46,6 +46,7 @@ fn access(op: &Op) -> bool {
             | MovMR
             | MovMI
             | Lods
+            | Xlat
             | Stos
             | MovsxRM
             | MovzxRM
@@ -80,6 +81,8 @@ pub(super) fn prefix(block: &Block) -> &[Op] {
                 op.k,
                 Nop | JmpRel
                     | JccRel
+                    | CountBranch
+                    | Carry
                     | Lea
                     | MovRR
                     | MovRI
@@ -87,6 +90,7 @@ pub(super) fn prefix(block: &Block) -> &[Op] {
                     | MovMR
                     | MovMI
                     | Lods
+                    | Xlat
                     | Stos
                     | MovzxRM
                     | MovsxRM
@@ -274,7 +278,15 @@ fn instruction(f: &mut Function, op: &Op, previous: Option<&Op>, ip: u32, retire
         }
     }
     match op.k {
-        Nop | JmpRel | JccRel => {}
+        Nop | JmpRel | JccRel | CountBranch => {}
+        Carry => {
+            i.local_get(FLAGS)
+                .i32_const(!CF as i32)
+                .i32_and()
+                .i32_const(op.imm as i32)
+                .i32_or()
+                .local_set(FLAGS);
+        }
         MovRR | MovRI => {
             if matches!(op.k, MovRR) {
                 i.local_get(GPR + u32::from(op.b));
@@ -313,9 +325,17 @@ fn instruction(f: &mut Function, op: &Op, previous: Option<&Op>, ip: u32, retire
                 .i32_add()
                 .local_set(ptr);
         }
-        MovRM | MovzxRM | MovsxRM => {
+        Xlat | MovRM | MovzxRM | MovsxRM => {
             memory::load(&mut i, op.w(), matches!(op.k, MovsxRM));
-            write_reg(&mut i, reg, if matches!(op.k, MovRM) { op.w() } else { 4 });
+            write_reg(
+                &mut i,
+                reg,
+                if matches!(op.k, MovRM | Xlat) {
+                    op.w()
+                } else {
+                    4
+                },
+            );
         }
         MovMR | MovMI | PushR | PushI => {
             i.local_get(ADDR);

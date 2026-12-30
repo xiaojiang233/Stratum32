@@ -22,7 +22,7 @@ impl Node<'_> {
         let end = self.block.ips[self.ops.len()];
         match last.k {
             Kind::JmpRel => (last.disp, None),
-            Kind::JccRel => (last.disp, Some(end)),
+            Kind::JccRel | Kind::CountBranch => (last.disp, Some(end)),
             _ => (end, None),
         }
     }
@@ -156,7 +156,27 @@ pub(super) fn emit(f: &mut Function, decoder: &BlockInterpreter, root: usize) ->
             .local_set(RAN);
         let (primary, fall) = node.targets();
         if let Some(fall) = fall {
-            condition(&mut i, node.ops.last().unwrap().r);
+            let last = node.ops.last().unwrap();
+            if matches!(last.k, Kind::CountBranch) {
+                let ecx = GPR + crate::cpu::ECX as u32;
+                i.local_get(ecx);
+                if last.r == 3 {
+                    i.i32_eqz();
+                } else {
+                    // LOOPcc decrements ECX without affecting arithmetic flags.
+                    i.i32_const(1).i32_sub().local_tee(ecx);
+                    if last.r != 0 {
+                        i.i32_eqz().i32_eqz();
+                        i.local_get(FLAGS).i32_const(ZF as i32).i32_and().i32_eqz();
+                        if last.r == 1 {
+                            i.i32_eqz();
+                        }
+                        i.i32_and();
+                    }
+                }
+            } else {
+                condition(&mut i, last.r);
+            }
             i.if_(Empty);
             edge(&mut i, &nodes, k, primary, 1);
             i.end();

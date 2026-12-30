@@ -35,6 +35,14 @@ pub(super) fn guard(i: &mut InstructionSink, op: &Op, ip: u32, retired: u32, exi
         _ => false,
     };
     let width = match op.k {
+        Xlat => {
+            i.local_get(GPR + crate::cpu::EBX as u32)
+                .local_get(GPR)
+                .i32_const(255)
+                .i32_and()
+                .i32_add();
+            1
+        }
         PushR | PushI => {
             i.local_get(SP).i32_const(4).i32_sub();
             4

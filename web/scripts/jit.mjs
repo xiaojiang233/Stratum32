@@ -457,7 +457,60 @@ function scanRegression() {
   }
 }
 
+function counterBranches() {
+  // Keep upper EAX and CF live through XLAT. Split the slice before and
+  // after each conditional branch, including ECX=0 wrapping to 0xffffffff.
+  for (const [opcode, zero] of [[0xe0, false], [0xe1, true], [0xe2, true]]) {
+    const code = [0x8d, 0x5c, 0x24, 0xc0, 0xc6, 0x03, 0x00, 0xb8, ...le32(0x88776600),
+      0xb9, ...le32(500), 0xf9, 0xd7,
+      0x39, zero ? 0xc0 : 0xcb, 0xf9, opcode, 0xfa, 0xe3, 1, 0xcc, 0xf8, 0xeb, 0xfd];
+    const result = compare(code, [0, 2, 202, 1, 'step', 3, 1700, 1, 107, 5], {minAccesses: 250});
+    assert.equal(result.regs[0], 0x88776600);
+    assert.equal(result.regs[1], 0);
+    assert.equal(result.regs[9] & 1, 0);
+  }
+  compare([0x31, 0xc9, 0xe2, 0xfe], [1, 1, 509, 1, 13]);
+  compare([0x31, 0xc9, 0xe3, 0xfe], [2, 103, 1, 255]);
+  // Walk EBX down through a mapped stack page until XLAT faults. The
+  // failing lookup must leave EAX and the last completed LOOP intact.
+  const code = [0x8d, 0x9c, 0x24, ...le32(-512), 0x31, 0xc0, 0xb9, ...le32(100000),
+    0x81, 0xeb, ...le32(1024), 0xd7, 0xe2, 0xf7];
+  const ref = machine(code, 'interpreter'), jit = machine(code, 'jit');
+  try {
+    assert.throws(() => { for (let n=0; n<300000; ++n) ref.step(); }, /access violation/);
+    assert.throws(() => jit.run_slice(300000), /access violation/);
+    assert.deepEqual(state(jit), state(ref));
+    assert.equal(jit.registers()[8], entry + code.length - 3);
+    assert.ok(jit.jit_stats()[3] > 0);
+  } finally {
+    ref.free();
+    jit.free();
+  }
+}
+
+// The slow path must account for a complete prefix even during a profiling
+// pause, then discover a new, profitable region without overlapping caches.
+function phaseChange() {
+  const cold = [0xb9, ...le32(180000), 0x92, 0xe2, 0xfd]; // XCHG / LOOP
+  const hot = [0xb9, ...le32(3000000), 0x40, 0xe2, 0xfd];
+  const code = [...cold, ...hot];
+  const ref = machine(code, 'block'), jit = machine(code, 'jit');
+  try {
+    for (const n of [262144, 9, 100000, 2200000, 1500000]) {
+      ref.run_slice(n);
+      jit.run_slice(n);
+      assert.deepEqual(state(jit), state(ref));
+    }
+    assert.ok(jit.jit_stats()[1] > 1000000, 'JIT did not resume profiling');
+  } finally {
+    ref.free();
+    jit.free();
+  }
+}
+
 function differential() {
+  phaseChange();
+  counterBranches();
   scanRegression();
   floatingPoint();
   memoryAndLinks();

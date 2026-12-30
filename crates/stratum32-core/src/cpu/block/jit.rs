@@ -110,9 +110,33 @@ impl Profile {
     }
 }
 
+// Short, branch-heavy code can spend more time profiling than executing
+// generated code. Periodically sample again so a later hot phase still tiers up.
+const SAMPLE: u32 = 256 * 1024;
+#[derive(Default)]
+struct Sampling {
+    interpreted: u32,
+    compiled: u32,
+    pause: u32,
+}
+
+impl Sampling {
+    fn record(&mut self, n: u32) {
+        self.interpreted = self.interpreted.saturating_add(n);
+        if self.interpreted >= SAMPLE {
+            if self.compiled < SAMPLE / 64 {
+                self.pause = 8 * SAMPLE;
+            }
+            self.interpreted = 0;
+            self.compiled = 0;
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct WasmJit {
     decoder: BlockInterpreter,
+    sampling: Sampling,
     // Indexed by BlockInterpreter block ID. Discard together on any reset.
     profiles: Vec<Profile>,
     space: Option<Arc<()>>,
@@ -130,6 +154,7 @@ impl WasmJit {
 
     fn clear_profiles(&mut self) {
         self.profiles.clear();
+        self.sampling = Sampling::default();
         self.compiled = 0;
     }
 }
@@ -183,13 +208,29 @@ impl CpuBackend for WasmJit {
             self.space = Some(mem.identity.clone());
         }
 
+        if self.sampling.pause != 0 || self.disabled {
+            // Use exactly the BlockInterpreter hot loop while sampling is off.
+            // Its ID space can wrap even without a write to executable memory.
+            let epoch = self.decoder.epoch;
+            let cap = if self.disabled {
+                budget
+            } else {
+                budget.min(self.sampling.pause)
+            };
+            let result = self.decoder.run_blocks(cpu, mem, cap, limit);
+            if epoch != self.decoder.epoch {
+                self.clear_profiles();
+            } else if let Ok(n) = result {
+                self.sampling.pause = self.sampling.pause.saturating_sub(n);
+            }
+            return result;
+        }
         let (id, reset) = self.decoder.get_or_compile(mem, ip, limit)?;
         if reset {
             self.clear_profiles();
         }
-        let block = &self.decoder.blocks[id];
-        if id == self.profiles.len() {
-            let ops = emit::prefix(block);
+        while self.profiles.len() < self.decoder.blocks.len() {
+            let ops = emit::prefix(&self.decoder.blocks[self.profiles.len()]);
             self.profiles.push(Profile {
                 len: ops.len() as u32,
                 short_exits: 0,
@@ -263,6 +304,7 @@ impl CpuBackend for WasmJit {
                                 commit_x87(cpu, &header);
                                 stats.x87_ops += u64::from(header[FP_OPS]);
                             }
+                            self.sampling.compiled = self.sampling.compiled.saturating_add(n);
                             stats.retired += u64::from(n);
                             stats.memory_ops += u64::from(header[ACCESSES]);
                             stats.links += u64::from(header[LINKS]);
@@ -311,11 +353,14 @@ impl CpuBackend for WasmJit {
                 }
             }
         }
-        let n = self
-            .decoder
-            .execute_blocks::<true>(cpu, mem, budget, limit, |next, left| {
-                !self.disabled && self.profiles[next].ready(left)
-            })?;
+        let n = self.decoder.execute_blocks(
+            cpu,
+            mem,
+            budget,
+            limit,
+            Some(&mut |next: usize, left| !self.disabled && self.profiles[next].ready(left)),
+        )?;
+        self.sampling.record(n.max(1));
         if n != 0 {
             return Ok(n);
         }
