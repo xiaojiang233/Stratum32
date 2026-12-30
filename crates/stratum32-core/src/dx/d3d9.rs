@@ -20,6 +20,12 @@ pub(super) fn color(fmt: u32) -> bool {
     )
 }
 
+// Signed normal maps use RGBA8_SNORM in WebGL2. They are sampleable,
+// but cannot be used as render targets or for sRGB conversions.
+pub(super) fn signed_normal(m: &Machine, fmt: u32, usage: u32) -> bool {
+    m.dx.render.enabled && matches!(fmt, 60 | 63) && usage & 0xd0403 == 0
+}
+
 fn valid(m: &Machine, h: u32, kind: Interface) -> bool {
     m.dx.objects.get(&h).is_some_and(|o| o.kind == kind)
 }
@@ -104,8 +110,12 @@ pub(super) fn invoke(m: &mut Machine, kind: Interface, n: &str, a: &[u32]) -> Re
                     matches!(a[3], 22 | 23) && (matches!(a[4], 21..=26) || a[4] == 0 && a[5] != 0)
                 }
                 "CheckDeviceFormat" => match a[5] {
-                    1 | 3 => color(a[6]) || (a[6] == 80 && a[5] == 1),
-                    4 | 5 => a[4] & 0x403 == 0 && color(a[6]) && (a[5] == 5 || a[6] < 100),
+                    1 => color(a[6]) || a[6] == 80,
+                    3 => color(a[6]) || signed_normal(m, a[6], a[4]),
+                    4 | 5 => {
+                        a[4] & 0x403 == 0 && color(a[6]) && (a[5] == 5 || a[6] < 100)
+                            || signed_normal(m, a[6], a[4])
+                    }
                     6 => a[6] == 100,
                     7 => matches!(a[6], 101 | 102),
                     _ => false,
@@ -188,7 +198,7 @@ pub(super) fn invoke(m: &mut Machine, kind: Interface, n: &str, a: &[u32]) -> Re
             let supported = match n {
                 "CreateIndexBuffer" => a[1] != 0 && matches!(a[3], 101 | 102),
                 "CreateVertexBuffer" => a[1] != 0,
-                "CreateTexture" => color(a[5]) && a[4] & 0x400 == 0,
+                "CreateTexture" => color(a[5]) && a[4] & 0x400 == 0 || signed_normal(m, a[5], a[4]),
                 "CreateOffscreenPlainSurface" => color(a[3]),
                 "CreateDepthStencilSurface" => a[3] == 80 && a[4] == 0 && a[5] == 0,
                 _ => matches!(a[3], 21..=26) && a[4] == 0 && a[5] == 0,

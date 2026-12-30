@@ -176,8 +176,10 @@ impl Resource {
         }
         let bpp = match fmt {
             20 => 3,
-            21 | 22 => 4,
-            23..=26 | 29 | 30 | 80 => 2,
+            21 | 22 | 63 => 4,
+            60 => 2,
+            71 | 75 | 77 | 79 if usage & 2 != 0 => 4,
+            23..=26 | 29 | 30 | 70 | 73 | 80 => 2,
             28 | 50 => 1,
             _ => return Err(format!("unsupported D3DFORMAT {fmt}")),
         };
@@ -295,22 +297,53 @@ impl Machine {
             .copied()
             .ok_or_else(|| format!("unknown resource {h:#x}"))
     }
-    fn new_res(&mut self, k: Interface, mut v: Resource) -> Result<u32> {
-        if v.owner == 0 {
-            v.data = self.allocate(v.allocation_size()?)?;
-        } else {
-            self.retain(v.owner)?;
+    fn new_res(&mut self, k: Interface, v: Resource) -> Result<u32> {
+        self.try_new_res(k, v)?
+            .ok_or_else(|| "DirectX resource allocation failed".into())
+    }
+
+    // Games probe video memory by allocating textures until the API fails.
+    // Keep guest allocation failure separate from invalid memory accesses.
+    fn create_resource(&mut self, k: Interface, v: Resource, out: u32) -> Result<u32> {
+        if out == 0 {
+            return Ok(INVALID);
         }
-        let h = self.object(match (self.dx.render.api9, k) {
+        self.memory.write_u32(out, 0)?;
+        let Some(id) = self.try_new_res(k, v)? else {
+            return Ok(0x8876_017c); // D3DERR_OUTOFVIDEOMEMORY
+        };
+        self.memory.write_u32(out, id)?;
+        Ok(0)
+    }
+
+    fn try_new_res(&mut self, k: Interface, mut v: Resource) -> Result<Option<u32>> {
+        let size = if v.owner == 0 {
+            v.allocation_size()?
+        } else {
+            0
+        };
+        let Some(h) = self.try_object(match (self.dx.render.api9, k) {
             (true, Texture) => Texture9,
             (true, Vertices) => Vertices9,
             (true, Indices) => Indices9,
             (true, Surface) => Surface9,
             _ => k,
-        })?;
+        })?
+        else {
+            return Ok(None);
+        };
+        if v.owner == 0 {
+            v.data = self.heap.alloc(&mut self.memory, size, true)?;
+            if v.data == 0 {
+                self.release(h)?;
+                return Ok(None);
+            }
+        } else {
+            self.retain(v.owner)?;
+        }
         v.dirty = true;
         self.dx.render.resources.insert(h, v);
-        Ok(h)
+        Ok(Some(h))
     }
     fn modified(&mut self, h: u32) -> Result<()> {
         let res = self.resource(h)?;
@@ -346,11 +379,19 @@ impl Machine {
     fn upload_level(&mut self, h: u32, v: Resource) -> Result<()> {
         let src = self.memory.bytes(v.data, (v.size * v.planes()) as usize)?;
         let cmd = &mut self.dx.render.commands;
-        if v.cube || v.depth > 0 {
+        let signed = matches!(v.fmt, 60 | 63);
+        if v.cube || v.depth > 0 || signed {
+            let kind = if v.cube {
+                3
+            } else if v.depth > 0 {
+                4
+            } else {
+                2
+            };
             cmd.extend([
                 20,
                 h,
-                if v.cube { 3 } else { 4 },
+                kind | if signed { 0x100 } else { 0 },
                 v.level,
                 v.w,
                 v.h,
@@ -372,6 +413,8 @@ impl Machine {
                     20..=22 => [px[2], px[1], px[0], if v.fmt == 21 { px[3] } else { 255 }],
                     28 => [255, 255, 255, px[0]],
                     50 => [px[0], px[0], px[0], 255],
+                    60 => [px[0], px[1], 0, 127],       // V8U8
+                    63 => [px[0], px[1], px[2], px[3]], // Q8W8V8U8
                     fmt => {
                         let word = u16::from_le_bytes([px[0], px[1]]) as u32;
                         let channel =
@@ -399,6 +442,18 @@ impl Machine {
         }
         Ok(())
     }
+    pub(super) fn auto_depth_stencil(
+        &mut self,
+        w: u32,
+        h: u32,
+        format: u32,
+        samples: u32,
+    ) -> Result<Option<u32>> {
+        let mut depth = Resource::image(w, h, format, 2, 0)?;
+        depth.samples = samples;
+        self.try_new_res(Surface9, depth)
+    }
+
     pub(super) fn back_buffer(&mut self) -> Result<u32> {
         let r = &self.dx.render;
         if r.back != 0 {
@@ -472,7 +527,11 @@ pub(super) fn invoke(m: &mut Machine, kind: Interface, n: &str, a: &[u32]) -> Re
                 return Ok(INVALID);
             }
             m.memory.write_u32(out, 0)?;
-            if shared != 0 || usage & 0x403 != 0 || !d3d9::color(fmt) || (!cube && is_dxt(fmt)) {
+            if shared != 0
+                || usage & 0x403 != 0
+                || !(d3d9::color(fmt) || d3d9::signed_normal(m, fmt, usage))
+                || (!cube && is_dxt(fmt))
+            {
                 return Ok(0x8876086a);
             }
             let size = w.max(height).max(depth);
@@ -494,11 +553,7 @@ pub(super) fn invoke(m: &mut Machine, kind: Interface, n: &str, a: &[u32]) -> Re
                 levels: if levels == 0 { max } else { levels },
                 ..Resource::image(w, height, fmt, usage, pool)?
             };
-            let id = match m.new_res(if cube { CubeTexture9 } else { VolumeTexture9 }, v) {
-                Ok(id) => id,
-                Err(_) => return Ok(0x8876017c), // D3DERR_OUTOFVIDEOMEMORY
-            };
-            m.memory.write_u32(out, id)?;
+            return m.create_resource(if cube { CubeTexture9 } else { VolumeTexture9 }, v, out);
         }
         "CreateImageSurface"
         | "CreateOffscreenPlainSurface"
@@ -524,8 +579,7 @@ pub(super) fn invoke(m: &mut Machine, kind: Interface, n: &str, a: &[u32]) -> Re
                 }
                 v.levels = if a[3] == 0 { maximum } else { a[3] };
             }
-            let id = m.new_res(k, v)?;
-            m.memory.write_u32(*a.last().unwrap(), id)?;
+            return m.create_resource(k, v, *a.last().unwrap());
         }
         "GetCubeMapSurface" | "GetVolumeLevel" => {
             let out = *a.last().unwrap();
@@ -722,8 +776,7 @@ pub(super) fn invoke(m: &mut Machine, kind: Interface, n: &str, a: &[u32]) -> Re
                 pool: a[4],
                 ..Resource::default()
             };
-            let id = m.new_res(if vertex { Vertices } else { Indices }, v)?;
-            m.memory.write_u32(a[5], id)?;
+            return m.create_resource(if vertex { Vertices } else { Indices }, v, a[5]);
         }
         "Lock" => {
             let v = m.resource(h)?;
@@ -754,7 +807,7 @@ pub(super) fn invoke(m: &mut Machine, kind: Interface, n: &str, a: &[u32]) -> Re
                 m.memory.write_u32(a[1], id)?;
             } else {
                 m.memory.write_u32(a[1], 0)?;
-                return Ok(0x8876_086a); // D3DERR_NOTFOUND
+                return Ok(0x8876_0866); // D3DERR_NOTFOUND
             }
         }
         "SetRenderTarget" => {
@@ -888,4 +941,85 @@ pub(super) fn read_target(m: &mut Machine, src: u32, dst: u32) -> Result<u32> {
     }
     m.modified(dst)?;
     Ok(0)
+}
+
+#[test]
+fn texture_probe_runs_out_of_memory_without_leaking_or_disabling_page_checks() {
+    let mut m = Machine::load(
+        include_bytes!("../../../../web/public/hello.exe"),
+        crate::Config {
+            memory_size: 8 << 20,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    m.dx.render.api9 = true;
+    let out = 0x16000;
+    let small = Resource::image(128, 128, 21, 0, 0).unwrap();
+    let huge = Resource::image(2048, 2048, 21, 0, 0).unwrap();
+    assert_eq!(m.create_resource(Texture, small, out).unwrap(), 0);
+    let first = m.memory.read_u32(out).unwrap();
+    assert_ne!(first, 0);
+    let before = (m.heap.available(), m.dx.objects.len());
+    assert_eq!(m.create_resource(Texture, huge, out).unwrap(), 0x8876_017c);
+    assert_eq!(m.memory.read_u32(out).unwrap(), 0);
+    assert_eq!(m.create_resource(Texture, small, 0).unwrap(), INVALID);
+    assert!(m.create_resource(Texture, small, 0x401000).is_err());
+    assert_eq!((m.heap.available(), m.dx.objects.len()), before);
+    assert_eq!(m.release(first).unwrap(), 0);
+    assert_eq!(m.create_resource(Texture, small, out).unwrap(), 0);
+    assert_eq!((m.heap.available(), m.dx.objects.len()), before);
+}
+
+#[test]
+fn signed_normal_uploads_preserve_negative_components_and_face_order() {
+    let mut m = Machine::load(
+        include_bytes!("../../../../web/public/hello.exe"),
+        crate::Config {
+            memory_size: 8 << 20,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    m.enable_gpu();
+    let p = 0x16000;
+    for fmt in [60, 63] {
+        for usage in [0, 0x20000, 0x20001] {
+            let result = d3d9::invoke(
+                &mut m,
+                D3d9,
+                "CheckDeviceFormat",
+                &[0, 0, 1, 22, usage, 3, fmt],
+            )
+            .unwrap();
+            assert_eq!(result == 0, usage & 1 == 0);
+        }
+    }
+    m.memory.write_u32(p, 0x7f81).unwrap();
+    m.upload_level(
+        1,
+        Resource {
+            data: p,
+            ..Resource::image(1, 1, 60, 0, 1).unwrap()
+        },
+    )
+    .unwrap();
+    assert_eq!(m.take_gpu(), [20, 1, 0x102, 0, 1, 1, 1, 0x7f007f81]);
+    for face in 0..6 {
+        m.memory.write_u32(p + face * 4, 0xff007f80 + face).unwrap();
+    }
+    m.upload_level(
+        2,
+        Resource {
+            data: p,
+            cube: true,
+            ..Resource::image(1, 1, 63, 0, 1).unwrap()
+        },
+    )
+    .unwrap();
+    let commands = m.take_gpu();
+    assert_eq!(&commands[..7], &[20, 2, 0x103, 0, 1, 1, 6]);
+    for face in 0..6 {
+        assert_eq!(commands[7 + face], 0xff007f80 + face as u32);
+    }
 }

@@ -141,10 +141,19 @@ impl Machine {
         Ok(p)
     }
     fn object(&mut self, kind: Interface) -> Result<u32> {
+        self.try_object(kind)?
+            .ok_or_else(|| "DirectX object allocation failed".into())
+    }
+    fn try_object(&mut self, kind: Interface) -> Result<Option<u32>> {
         let table = if let Some(t) = self.dx.tables.get(&kind) {
             *t
         } else {
-            let table = self.allocate(kind.methods().len() as u32 * 4)?;
+            let table = self
+                .heap
+                .alloc(&mut self.memory, kind.methods().len() as u32 * 4, true)?;
+            if table == 0 {
+                return Ok(None);
+            }
             for (i, (method, _)) in kind.methods().iter().enumerate() {
                 let addr = self
                     .imports
@@ -154,10 +163,13 @@ impl Machine {
             self.dx.tables.insert(kind, table);
             table
         };
-        let p = self.allocate(4)?;
+        let p = self.heap.alloc(&mut self.memory, 4, true)?;
+        if p == 0 {
+            return Ok(None);
+        }
         self.memory.write_u32(p, table)?;
         self.dx.objects.insert(p, Object { kind, refs: 1 });
-        Ok(p)
+        Ok(Some(p))
     }
     fn give(&mut self, kind: Interface, out: u32) -> Result<u32> {
         self.memory.write_u32(out, 0)?;

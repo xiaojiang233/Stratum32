@@ -43,6 +43,7 @@ pub(crate) struct Render {
     pub(super) render_target: u32,
     pub(super) extra_targets: [u32; 3],
     pub(super) depth_stencil: u32,
+    auto_depth_format: u32,
     scene: bool,
     pub fullscreen: bool,
 }
@@ -101,6 +102,7 @@ impl Machine {
         r.render_target = 0;
         r.extra_targets = [0; 3];
         r.depth_stencil = 0;
+        r.auto_depth_format = 0;
         r.textures = [0; 20];
         r.streams = Default::default();
         r.indices = (0, 0);
@@ -125,7 +127,28 @@ impl Machine {
         let r = &self.dx.render;
         let depth_changed = self.display.current.bpp != bpp;
         if r.fullscreen && ((r.width, r.height) != (w, h) || depth_changed) {
+            let auto = r.auto_depth_format;
+            let samples = r.samples;
+            let held = [
+                r.render_target,
+                r.depth_stencil,
+                r.extra_targets[0],
+                r.extra_targets[1],
+                r.extra_targets[2],
+            ];
+            let depth = if auto == 0 {
+                0
+            } else {
+                self.auto_depth_stencil(w, h, auto, samples)?
+                    .ok_or("out of depth surface memory")?
+            };
+            if self.dx.render.api9 {
+                for id in held.into_iter().filter(|&v| v != 0) {
+                    self.release(id)?;
+                }
+            }
             self.replace_backbuffer(w, h)?;
+            self.dx.render.depth_stencil = depth;
             if depth_changed {
                 self.dx.render.format = display_format(bpp);
             }
@@ -268,6 +291,24 @@ fn reset(m: &mut Machine, p: u32, nine: bool) -> Result<bool> {
         f => f,
     };
     m.memory.bytes_mut(p, if nine { 16 } else { 12 })?;
+    // EnableAutoDepthStencil requests a real device-owned surface. An
+    // application can immediately GetDepthStencilSurface and retain it.
+    let auto = if nine && m.memory.read_u32(p + 36)? != 0 {
+        m.memory.read_u32(p + 40)?
+    } else {
+        0
+    };
+    let depth = if auto != 0 {
+        if !matches!(auto, 70 | 71 | 73 | 75 | 77 | 79 | 80) {
+            return Ok(false);
+        }
+        let Some(id) = m.auto_depth_stencil(w, h, auto, samples)? else {
+            return Ok(false);
+        };
+        id
+    } else {
+        0
+    };
     let was_fullscreen = std::mem::take(&mut m.dx.render.fullscreen);
     let mode_change = if !windowed {
         let bpp = if matches!(format, 23..=26) { 16 } else { 32 };
@@ -279,6 +320,9 @@ fn reset(m: &mut Machine, p: u32, nine: bool) -> Result<bool> {
     };
     if mode_change.is_err() {
         m.dx.render.fullscreen = was_fullscreen;
+        if depth != 0 {
+            m.release(depth)?;
+        }
         return Ok(false);
     }
     let held = m.dx.render.bound_resources();
@@ -295,6 +339,8 @@ fn reset(m: &mut Machine, p: u32, nine: bool) -> Result<bool> {
     r.shaders.reset(&mut r.commands, r.enabled);
     r.declaration = 0;
     r.api9 = nine;
+    r.auto_depth_format = auto;
+    r.depth_stencil = depth;
     r.fvf = 0;
     r.streams = Default::default();
     r.indices = (0, 0);
@@ -925,4 +971,42 @@ fn draw(m: &mut Machine, n: &str, a: &[u32]) -> Result<u32> {
         r.streams[0] = Stream::default()
     }
     Ok(0)
+}
+
+#[test]
+fn automatic_depth_is_a_retained_surface_and_reset_replaces_only_device_reference() {
+    let mut m = Machine::load(
+        include_bytes!("../../../../web/public/hello.exe"),
+        crate::Config {
+            memory_size: 16 << 20,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let p = 0x16000;
+    words(&mut m, p, &[320, 240, 22, 1, 0, 0, 1, 0, 1, 1, 80, 0, 0, 0]).unwrap();
+    assert!(reset(&mut m, p, true).unwrap());
+    let depth = m.dx.render.depth_stencil;
+    assert_ne!(depth, 0);
+    assert_eq!(
+        resources::invoke(&mut m, Device9, "GetDepthStencilSurface", &[0, p + 64]).unwrap(),
+        0
+    );
+    assert_eq!(m.memory.read_u32(p + 64).unwrap(), depth);
+    let surface = m.resource(depth).unwrap();
+    assert_eq!(
+        (surface.w, surface.h, surface.fmt, surface.usage),
+        (320, 240, 80, 2)
+    );
+    m.memory.write_u32(p, 640).unwrap();
+    assert!(reset(&mut m, p, true).unwrap());
+    let next = m.dx.render.depth_stencil;
+    assert_ne!(depth, next);
+    assert_eq!(m.resource(next).unwrap().w, 640);
+    assert_eq!(m.resource(depth).unwrap().w, 320);
+    assert_eq!(m.release(depth).unwrap(), 0);
+    m.memory.write_u32(p + 36, 0).unwrap();
+    assert!(reset(&mut m, p, true).unwrap());
+    assert_eq!(m.dx.render.depth_stencil, 0);
+    assert!(m.resource(next).is_err());
 }

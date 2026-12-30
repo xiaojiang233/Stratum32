@@ -606,21 +606,27 @@ export class DirectX {
           this.dirtyShaders = true;
         }
       } else if (op === 20) {
-        const [id, kind, level, w, h, planes] = data.subarray(i, i+6);
+        const [id, flags, level, w, h, planes] = data.subarray(i, i+6);
+        const kind = flags & 255, signed = (flags & 0x100) !== 0;
+        const format = signed ? gl.RGBA8_SNORM : gl.RGBA8;
+        const type = signed ? gl.BYTE : gl.UNSIGNED_BYTE;
         i += 6;
         const t = this.textures.get(id) ?? gl.createTexture()!;
         this.textures.set(id, t);
-        const target = kind === 3 ? gl.TEXTURE_CUBE_MAP : gl.TEXTURE_3D;
+        const target = kind === 2 ? gl.TEXTURE_2D : kind === 3 ? gl.TEXTURE_CUBE_MAP : gl.TEXTURE_3D;
         gl.bindTexture(target, t);
         gl.texParameteri(target, gl.TEXTURE_MAX_LEVEL, level);
-        const bytes = new Uint8Array(data.buffer, data.byteOffset + i*4, w*h*planes*4);
-        if (kind === 3) {
+        const offset = data.byteOffset + i*4, size = w*h*planes*4;
+        const bytes = signed ? new Int8Array(data.buffer, offset, size) : new Uint8Array(data.buffer, offset, size);
+        if (kind === 2) {
+          gl.texImage2D(target, level, format, w, h, 0, gl.RGBA, type, bytes);
+        } else if (kind === 3) {
           for (let face = 0; face < 6; ++face) {
-            gl.texImage2D(gl.TEXTURE_CUBE_MAP_POSITIVE_X + face, level, gl.RGBA8,
-              w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, bytes, face*w*h*4);
+            gl.texImage2D(gl.TEXTURE_CUBE_MAP_POSITIVE_X + face, level, format,
+              w, h, 0, gl.RGBA, type, bytes, face*w*h*4);
           }
         } else {
-          gl.texImage3D(target, level, gl.RGBA8, w, h, planes, 0, gl.RGBA, gl.UNSIGNED_BYTE, bytes);
+          gl.texImage3D(target, level, format, w, h, planes, 0, gl.RGBA, type, bytes);
         }
         i += w*h*planes;
       } else if (op === 4 || op === 13 || op === 16) {
