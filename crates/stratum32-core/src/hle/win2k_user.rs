@@ -870,12 +870,19 @@ pub(super) fn invoke(m: &mut Machine, name: &str, a: &[u32]) -> Result<Action> {
                 return Ok(Action::Return(0));
             };
             let msg_name = if wide { "SendMessageW" } else { "SendMessageA" };
-            return super::controls::invoke(m, msg_name, &[hwnd, a[2], a[3], a[4]])
-                .map(Action::Return);
+            // Dialog item messages must run a guest subclass before reaching
+            // the system control. The subclass may translate item data.
+            return super::user32::invoke(m, msg_name, &[hwnd, a[2], a[3], a[4]]);
         }
         "GetClassNameA" | "GetClassNameW" => {
             let cname = if let Some(i) = m.classic.child(a[0]) {
-                match m.classic.controls[i].kind {
+                let c = &m.classic.controls[i];
+                if let Some(class) = c.class_atom.and_then(|atom| m.gui.classes.get(&atom)) {
+                    let name = class.name.clone();
+                    return super::controls::write_text(m, &name, a[1], a[2], wide)
+                        .map(Action::Return);
+                }
+                match c.kind {
                     classic::Kind::Button => "Button",
                     classic::Kind::Edit => "Edit",
                     classic::Kind::Static => "Static",
@@ -1003,19 +1010,12 @@ pub(super) fn invoke(m: &mut Machine, name: &str, a: &[u32]) -> Result<Action> {
             );
             m.gui.z_order.push(hdlg);
             for c in tpl.controls {
-                let kind = match c.class.to_ascii_uppercase().as_str() {
-                    "BUTTON" => classic::Kind::Button,
-                    "EDIT" => classic::Kind::Edit,
-                    "STATIC" => classic::Kind::Static,
-                    "LISTBOX" => classic::Kind::ListBox,
-                    "SCROLLBAR" => classic::Kind::Scroll,
-                    "COMBOBOX" => classic::Kind::ComboBox,
-                    _ => classic::Kind::Static,
-                };
+                let kind = super::controls::control_kind(&c.class.to_ascii_uppercase(), 0)
+                    .unwrap_or(classic::Kind::Static);
                 let handle = 0x20000 + m.classic.controls.len() as u32;
                 let owner_draw = kind == classic::Kind::Button && c.style & 15 == 0x0b;
                 let (cid, rect) = (c.id, c.rect);
-                m.classic.controls.push(classic::Control {
+                m.classic.push_child(classic::Control {
                     kind,
                     rect: c.rect,
                     handle,
@@ -1033,7 +1033,11 @@ pub(super) fn invoke(m: &mut Machine, name: &str, a: &[u32]) -> Result<Action> {
                     items: Vec::new(),
                     selected: -1,
                     dropped: false,
+                    selection_height: 15,
+                    item_height: 14,
                     proc: 0,
+                    class_atom: None,
+                    destroying: false,
                     longs: Default::default(),
                     invalid: (c.style & 0x1000_0000 != 0 && c.rect.w() > 0 && c.rect.h() > 0)
                         .then(|| Rect::xywh(0, 0, c.rect.w(), c.rect.h())),
@@ -1075,11 +1079,10 @@ pub(super) fn invoke(m: &mut Machine, name: &str, a: &[u32]) -> Result<Action> {
             });
         }
         "EndDialog" => {
-            m.gui.secondary.remove(&a[0]);
-            m.gui.z_order.retain(|&h| h != a[0]);
-            m.graphics.surfaces.remove(&a[0]);
-            m.classic.dirty = true;
-            let _ = Abi::Stdcall;
+            if !m.gui.secondary.contains_key(&a[0]) {
+                return crate::win::fail(m, 1400, 0).map(Action::Return);
+            }
+            super::user32::discard(m, a[0]);
             1
         }
         "OpenClipboard" => {

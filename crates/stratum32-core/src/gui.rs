@@ -158,6 +158,16 @@ impl Gui {
         }
     }
 
+    pub fn discard_target(&mut self, hwnd: u32) {
+        if self.capture == hwnd {
+            self.capture = 0;
+        }
+        self.queue.retain(|msg| msg.fields[0] != hwnd);
+        self.timers.retain(|&(target, _), _| target != hwnd);
+        self.pending_activate
+            .retain(|&(target, _, _)| target != hwnd);
+    }
+
     pub fn remove_paint(&mut self, hwnd: u32) {
         self.queue.retain(|m| m.fields[..2] != [hwnd, WM_PAINT]);
     }
@@ -224,6 +234,10 @@ impl Machine {
             WM_KEYDOWN | WM_KEYUP | WM_CLOSE | WM_TIMER => {}
             _ => return false,
         }
+        self.queue_input(hwnd, id, wp, lp)
+    }
+
+    pub(crate) fn queue_input(&mut self, hwnd: u32, id: u32, wp: u32, lp: u32) -> bool {
         if self.gui.queue.len() >= 4096 && id != WM_CLOSE {
             return false;
         }

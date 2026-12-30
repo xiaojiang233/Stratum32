@@ -101,6 +101,8 @@ pub(crate) struct Classic {
     pub menu: u32,
     pub menus: BTreeMap<u32, Vec<Item>>,
     pub controls: Vec<Control>,
+    // Keep control indices (focus, capture and tab order) stable across z-order changes.
+    child_order: Vec<usize>,
     pub focus: Option<usize>,
     pub dialog: Option<Dialog>,
     pub reply: Option<u32>,
@@ -155,6 +157,18 @@ impl Classic {
         }
         self.dirty = true;
         Ok(())
+    }
+    pub fn push_child(&mut self, c: Control) {
+        self.child_order.push(self.controls.len());
+        self.controls.push(c);
+    }
+    fn children(&self) -> impl DoubleEndedIterator<Item = (usize, &Control)> {
+        self.child_order.iter().map(|&i| (i, &self.controls[i]))
+    }
+    pub fn raise_child(&mut self, i: usize) {
+        self.child_order.retain(|&j| j != i);
+        self.child_order.push(i);
+        self.dirty = true;
     }
     pub fn child(&self, id: u32) -> Option<usize> {
         self.controls.iter().position(|c| id != 0 && c.handle == id)
@@ -333,7 +347,7 @@ impl Classic {
                 p.client_rgba(area.intersection(source), w as usize, data);
             }
             p.clipped(area, |p| {
-                for (i, c) in self.controls.iter().enumerate().filter(|(_, c)| {
+                for (i, c) in self.children().filter(|(_, c)| {
                     c.visible()
                         && (c.parent == primary_hwnd || c.parent == 0)
                         && !(c.kind == Kind::Button && c.style & 15 == 0x0b)
@@ -506,7 +520,7 @@ impl Classic {
             }
         }
         p.clipped(area, |p| {
-            for (i, c) in self.controls.iter().enumerate().filter(|(_, c)| {
+            for (i, c) in self.children().filter(|(_, c)| {
                 let subclassed_static = c.kind == Kind::Static
                     && c.proc != 0
                     && !(0x7e00_0000..=0x7eff_ffff).contains(&c.proc);

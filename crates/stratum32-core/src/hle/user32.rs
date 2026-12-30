@@ -95,7 +95,7 @@ fn register(m: &mut Machine, p: u32, ex: bool, wide: bool) -> Result<u32> {
     Ok(atom)
 }
 
-fn client_origin_for(m: &Machine, hwnd: u32) -> Result<(i32, i32)> {
+pub(super) fn client_origin_for(m: &Machine, hwnd: u32) -> Result<(i32, i32)> {
     if let Some(i) = m.classic.child(hwnd) {
         let c = &m.classic.controls[i];
         let (px, py) = client_origin_for(m, c.parent)?;
@@ -118,9 +118,39 @@ fn find_dlg_item(m: &Machine, dlg: u32, id: u32) -> Option<usize> {
         .position(|c| c.handle != 0 && c.id == id && (dlg == 0 || c.parent == dlg || c.parent == 0))
 }
 
+fn create_struct(m: &mut Machine, a: &[u32]) -> Result<u32> {
+    // CREATESTRUCT is valid throughout WM_CREATE, including nested calls and yields.
+    let cs = m.heap.alloc(&mut m.memory, 48, true)?;
+    if cs == 0 {
+        return Ok(0);
+    }
+    for (i, index) in [11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0]
+        .into_iter()
+        .enumerate()
+    {
+        m.memory.write_u32(cs + i as u32 * 4, a[index])?;
+    }
+    Ok(cs)
+}
+
 fn create(m: &mut Machine, a: &[u32], wide: bool) -> Result<Action> {
     if a[3] & 0x4000_0000 != 0 {
-        return super::controls::create(m, a, wide).map(Action::Return);
+        let hwnd = super::controls::create(m, a, wide)?;
+        let i = m.classic.child(hwnd).ok_or("missing child")?;
+        let proc = m.classic.controls[i].proc;
+        if proc == 0 {
+            return Ok(Action::Return(hwnd));
+        }
+        let cs = create_struct(m, a)?;
+        if cs == 0 {
+            m.classic.discard_child(i, &mut m.gui);
+            return Ok(Action::Return(0));
+        }
+        return Ok(Action::Callback {
+            addr: proc,
+            args: [hwnd, WM_CREATE, 0, cs],
+            finish: created,
+        });
     }
     let class = if a[1] <= 65535 {
         m.gui.classes.get(&a[1])
@@ -258,16 +288,9 @@ fn create(m: &mut Machine, a: &[u32], wide: bool) -> Result<Action> {
             .painter(&mut m.memory, None)?
             .fill(Rect::xywh(0, 0, bounds.w(), bounds.h()), theme::FACE);
     }
-    // CREATESTRUCT is valid throughout WM_CREATE, including nested calls and yields.
-    let cs = m.heap.alloc(&mut m.memory, 48, true)?;
+    let cs = create_struct(m, a)?;
     if cs == 0 {
         return Ok(Action::Return(0));
-    }
-    for (i, index) in [11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0]
-        .into_iter()
-        .enumerate()
-    {
-        m.memory.write_u32(cs + i as u32 * 4, a[index])?;
     }
     m.gui.sequence += 1;
     let hwnd = 0x10000 + m.gui.sequence;
@@ -329,6 +352,19 @@ fn show_chain(
 fn created(m: &mut Machine, args: [u32; 4], result: u32) -> Result<u32> {
     let hwnd = args[0];
     m.heap.free(args[3]);
+    if let Some(i) = m.classic.child(hwnd) {
+        if result == u32::MAX {
+            m.classic.discard_child(i, &mut m.gui);
+            return Ok(0);
+        }
+        let c = &m.classic.controls[i];
+        if c.visible() && c.invalid.is_some() {
+            m.gui.remove_paint(hwnd);
+            m.gui
+                .post([hwnd, WM_PAINT, 0, 0], (m.clock_us / 1000) as u32);
+        }
+        return Ok(hwnd);
+    }
     if result == u32::MAX {
         discard(m, hwnd);
         return Ok(0);
@@ -343,19 +379,18 @@ fn created(m: &mut Machine, args: [u32; 4], result: u32) -> Result<u32> {
     Ok(hwnd)
 }
 
-fn discard(m: &mut Machine, hwnd: u32) {
+pub(super) fn discard(m: &mut Machine, hwnd: u32) {
+    if let Some(i) = m.classic.child(hwnd) {
+        m.classic.discard_child(i, &mut m.gui);
+        return;
+    }
     if m.gui.window(hwnd).is_err() {
         return;
     }
-    if m.gui.capture == hwnd {
-        m.gui.capture = 0;
-    }
-    m.gui.queue.retain(|msg| msg.fields[0] != hwnd);
-    m.gui.timers.retain(|&(id, _), _| id != hwnd);
-    for c in &mut m.classic.controls {
-        if c.parent == hwnd {
-            c.handle = 0;
-            c.style &= !0x10000000;
+    m.gui.discard_target(hwnd);
+    for i in 0..m.classic.controls.len() {
+        if m.classic.controls[i].parent == hwnd {
+            m.classic.discard_child(i, &mut m.gui);
         }
     }
     if m.gui.is_primary(hwnd) {
@@ -381,14 +416,22 @@ fn discard(m: &mut Machine, hwnd: u32) {
 }
 
 fn destroy(m: &mut Machine, hwnd: u32, from_close: bool) -> Result<Action> {
-    let Ok(w) = m.gui.window_mut(hwnd) else {
+    let (proc, destroying) = if let Some(i) = m.classic.child(hwnd) {
+        let c = &mut m.classic.controls[i];
+        if c.class_atom.is_none() || c.proc == 0 || (0x7e00_0000..=0x7eff_ffff).contains(&c.proc) {
+            discard(m, hwnd);
+            return Ok(Action::Return(u32::from(!from_close)));
+        }
+        (c.proc, &mut c.destroying)
+    } else if let Ok(w) = m.gui.window_mut(hwnd) {
+        (w.proc, &mut w.destroying)
+    } else {
         return Ok(Action::Return(0));
     };
-    if w.destroying {
+    if *destroying {
         return Ok(Action::Return(0));
     }
-    w.destroying = true;
-    let proc = w.proc;
+    *destroying = true;
     Ok(Action::Callback {
         addr: proc,
         args: [hwnd, WM_DESTROY, 0, 0],
@@ -491,7 +534,8 @@ fn dispatch(m: &mut Machine, p: u32) -> Result<Action> {
     if let Some(i) = m.classic.child(hwnd) {
         let proc = m.classic.controls[i].proc;
         if proc == 0 || (0x7e00_0000..=0x7eff_ffff).contains(&proc) {
-            return Ok(Action::Return(0));
+            return super::controls::invoke(m, "SendMessageA", &[hwnd, id, wp, lp])
+                .map(Action::Return);
         }
         return Ok(Action::Callback {
             addr: proc,
@@ -499,7 +543,9 @@ fn dispatch(m: &mut Machine, p: u32) -> Result<Action> {
             finish: |_, _, v| Ok(v),
         });
     }
-    let w = m.gui.window(hwnd)?;
+    let Ok(w) = m.gui.window(hwnd) else {
+        return crate::win::fail(m, 1400, 0).map(Action::Return);
+    };
     if w.proc == 0 {
         return Ok(Action::Return(0));
     }
@@ -575,10 +621,33 @@ pub(super) fn invoke(m: &mut Machine, name: &str, a: &[u32]) -> Result<Action> {
     let wide = name.ends_with('W');
     let h = a.first().copied().unwrap_or_default();
     let now = m.clock_us / 1000;
+    // A popup may destroy itself in a nested callback while the caller still
+    // holds its HWND. Stale handle queries are recoverable Win32 failures.
     if matches!(
         name,
-        "GetClientRect" | "DestroyWindow" | "ShowWindow" | "EnableWindow"
-    ) && m.classic.child(h).is_some()
+        "GetWindowRect"
+            | "GetClientRect"
+            | "ClientToScreen"
+            | "ScreenToClient"
+            | "MoveWindow"
+            | "SetWindowPos"
+            | "BringWindowToTop"
+            | "UpdateWindow"
+            | "ShowWindow"
+            | "EnableWindow"
+            | "InvalidateRect"
+            | "ValidateRect"
+            | "SetTimer"
+    ) && h != 0
+        && h != DESKTOP_HWND
+        && !m.gui.is_primary(h)
+        && !m.gui.secondary.contains_key(&h)
+        && m.classic.child(h).is_none()
+    {
+        return crate::win::fail(m, 1400, 0).map(Action::Return);
+    }
+    if matches!(name, "GetClientRect" | "ShowWindow" | "EnableWindow")
+        && m.classic.child(h).is_some()
     {
         return super::controls::invoke(m, name, a).map(Action::Return);
     }
@@ -610,6 +679,12 @@ pub(super) fn invoke(m: &mut Machine, name: &str, a: &[u32]) -> Result<Action> {
         "GetDesktopWindow" => DESKTOP_HWND,
         "GetActiveWindow" | "GetForegroundWindow" => m.gui.top_visible().map_or(0, |w| w.hwnd),
         "SetActiveWindow" | "SetForegroundWindow" | "BringWindowToTop" => {
+            if name == "BringWindowToTop" {
+                if let Some(i) = m.classic.child(h) {
+                    m.classic.raise_child(i);
+                    return Ok(Action::Return(1));
+                }
+            }
             let prev = m.gui.top_visible().map_or(0, |w| w.hwnd);
             if h != 0 {
                 m.gui.window(h)?;
@@ -700,7 +775,7 @@ pub(super) fn invoke(m: &mut Machine, name: &str, a: &[u32]) -> Result<Action> {
         }
         "GetCursorPos" => {
             let top = m.gui.top_visible().map_or(0, |w| w.hwnd);
-            let (ox, oy) = if top != 0 {
+            let (ox, oy) = if top != 0 && !m.direct_primary() {
                 client_origin_for(m, top)?
             } else {
                 (0, 0)
@@ -721,10 +796,10 @@ pub(super) fn invoke(m: &mut Machine, name: &str, a: &[u32]) -> Result<Action> {
             } else {
                 let target = if h == 0 {
                     m.gui.top_visible().map_or(0, |w| w.hwnd)
-                } else if let Some(i) = m.classic.child(h) {
-                    m.classic.controls[i].parent
                 } else {
-                    m.gui.window(h)?;
+                    if m.classic.child(h).is_none() && m.gui.window(h).is_err() {
+                        return crate::win::fail(m, 1400, 0).map(Action::Return);
+                    }
                     h
                 };
                 if target != 0 {
@@ -915,6 +990,16 @@ pub(super) fn invoke(m: &mut Machine, name: &str, a: &[u32]) -> Result<Action> {
                     )
                 };
                 let old_rect = c.rect;
+                // A reposition using the closed height from GetWindowRect must
+                // leave the associated dropdown list at its requested extent.
+                let nh = if c.kind == crate::classic::Kind::ComboBox
+                    && c.style & 3 != 1
+                    && nh == c.window_rect().h()
+                {
+                    old_rect.h()
+                } else {
+                    nh
+                };
                 c.rect = Rect::xywh(nx, ny, nw, nh);
                 if flags & 0x40 != 0 {
                     c.style |= 0x1000_0000;
@@ -928,6 +1013,9 @@ pub(super) fn invoke(m: &mut Machine, name: &str, a: &[u32]) -> Result<Action> {
                         || flags & 0x40 != 0)
                 {
                     c.invalid = Some(Rect::xywh(0, 0, nw, nh));
+                }
+                if off == 1 && flags & 4 == 0 && (a[1] == 0 || a[1] == u32::MAX) {
+                    m.classic.raise_child(i);
                 }
                 m.classic.dirty = true;
                 return Ok(Action::Return(1));
@@ -1251,7 +1339,9 @@ pub(super) fn invoke(m: &mut Machine, name: &str, a: &[u32]) -> Result<Action> {
             match a[1] {
                 WM_CLOSE => return destroy(m, h, true),
                 WM_PAINT => {
-                    if let Ok(w) = m.gui.window_mut(h) {
+                    if let Some(i) = m.classic.child(h) {
+                        m.classic.controls[i].invalid = None;
+                    } else if let Ok(w) = m.gui.window_mut(h) {
                         w.invalid = None;
                     }
                     m.gui.remove_paint(h);

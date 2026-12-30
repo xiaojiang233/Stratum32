@@ -277,10 +277,7 @@ impl Machine {
                 return Ok(self.state);
             }
         }
-        self.steps += 1;
-        if self.dx.render.width == 0 || self.steps.is_multiple_of(256) {
-            self.clock_us += 1;
-        }
+        self.retire(1);
         if !self.sched.threads.is_empty() {
             self.maybe_preempt()?;
         }
@@ -350,13 +347,7 @@ impl Machine {
                         return Err(err);
                     }
                 };
-                let old_steps = self.steps;
-                self.steps += ran as u64;
-                if self.dx.render.width == 0 {
-                    self.clock_us += ran as u64;
-                } else {
-                    self.clock_us += (self.steps / 256) - (old_steps / 256);
-                }
+                self.retire(ran);
                 remaining = remaining.saturating_sub(ran);
                 if self.sched.threads.len() > 1 {
                     self.sched.slice_steps += ran as u64;
@@ -377,6 +368,18 @@ impl Machine {
         }
         self.compose_frame()?;
         Ok(self.state)
+    }
+
+    fn retire(&mut self, count: u32) {
+        let before = self.steps;
+        self.steps += u64::from(count);
+        // At the desktop rate a DirectDraw paint handler can take longer
+        // than its own timer period, starving the game's idle loop forever.
+        self.clock_us += if self.dx.render.width != 0 || self.direct_primary() {
+            self.steps / 256 - before / 256
+        } else {
+            u64::from(count)
+        };
     }
 
     pub fn has_pending_spawn(&self) -> bool {

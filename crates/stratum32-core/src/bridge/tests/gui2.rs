@@ -214,13 +214,51 @@ fn listbox_combobox_progress_trackbar_and_dialog_helpers() {
     assert_eq!(user(&mut m, "SendMessageA", &[cb, 0x143, 0, TEXT]), 0);
     write_s(&mut m, TEXT, "Two");
     assert_eq!(user(&mut m, "SendMessageA", &[cb, 0x143, 0, TEXT]), 1);
-    assert_eq!(user(&mut m, "SendMessageA", &[cb, 0x14f, 1, 0]), 1); // CB_SHOWDROPDOWN
-                                                                     // Click second dropdown row (cb top=53, row_h=21 -> dropdown top=74, row 1 around y=92).
+    m.gui.queue.clear();
+    assert_eq!(user(&mut m, "PostMessageA", &[cb, 0x14f, 1, 0]), 1);
+    assert_eq!(user(&mut m, "GetMessageA", &[MSG, cb, 0, 0]), 1);
+    assert_eq!(user(&mut m, "DispatchMessageA", &[MSG]), 1);
+    assert_eq!(
+        m.gui.queue.pop_front().unwrap().fields,
+        [h1, 0x111, 202 | (7 << 16), cb]
+    ); // CB_SHOWDROPDOWN
+       // Click second dropdown row (cb top=53, row_h=21 -> dropdown top=74, row 1 around y=92).
     m.gui.queue.clear();
     m.post_pointer(WM_LBUTTONDOWN, 0, 160, 92).unwrap();
     assert_eq!(user(&mut m, "SendMessageA", &[cb, 0x147, 0, 0]), 1);
     assert_eq!(user(&mut m, "GetMessageA", &[MSG, h1, 0x111, 0x111]), 1);
     assert_eq!(m.memory.read_u32(MSG + 8).unwrap(), 202 | (1 << 16)); // CBN_SELCHANGE
+
+    // Setting the closed field height must not change the list item height.
+    assert_eq!(user(&mut m, "SendMessageA", &[cb, 0x157, 0, 0]), 0);
+    assert_eq!(user(&mut m, "SendMessageA", &[cb, 0x153, u32::MAX, 19]), 0);
+    assert_eq!(user(&mut m, "SendMessageA", &[cb, 0x153, 0, 23]), 0);
+    assert_eq!(user(&mut m, "SendMessageA", &[cb, 0x154, u32::MAX, 0]), 19);
+    assert_eq!(user(&mut m, "SendMessageA", &[cb, 0x154, 0, 0]), 23);
+    assert_eq!(user(&mut m, "SendMessageA", &[cb, 0x153, 0, 0]), u32::MAX);
+    assert_eq!(user(&mut m, "MoveWindow", &[cb, 120, 10, 100, 121, 0]), 1);
+    assert_eq!(user(&mut m, "GetWindowRect", &[cb, DATA]), 1);
+    let closed = Rect::read(&m.memory, DATA).unwrap();
+    assert_eq!(closed.h(), 25);
+    assert_eq!(
+        user(
+            &mut m,
+            "MoveWindow",
+            &[cb, 120, 10, 100, closed.h() as u32, 0]
+        ),
+        1
+    );
+    assert_eq!(user(&mut m, "SendMessageA", &[cb, 0x152, 0, DATA]), 1);
+    let open = Rect::read(&m.memory, DATA).unwrap();
+    assert_eq!(
+        (open.left, open.top, open.h()),
+        (closed.left, closed.top, 121)
+    );
+    assert_eq!(user(&mut m, "SendMessageA", &[cb, 0x14f, 1, 0]), 1);
+    assert_eq!(user(&mut m, "SendMessageA", &[cb, 0x157, 0, 0]), 1);
+    m.post_pointer(WM_LBUTTONDOWN, 1, closed.left + 4, closed.bottom + 19)
+        .unwrap();
+    assert_eq!(user(&mut m, "SendMessageA", &[cb, 0x147, 0, 0]), 0);
 
     // Progress bar (msctls_progress32)
     write_s(&mut m, DATA, "msctls_progress32");
@@ -243,10 +281,24 @@ fn listbox_combobox_progress_trackbar_and_dialog_helpers() {
         "CreateWindowExA",
         &[0, DATA, 0, child_style, 10, 120, 120, 24, h1, 204, 0, 0],
     );
-    user(&mut m, "SendMessageA", &[tb, 0x407, 0, 0]); // TBM_SETRANGEMIN
+    assert_eq!(user(&mut m, "SendMessageA", &[tb, 0x402, 0, 0]), 100); // TBM_GETRANGEMAX
+    user(&mut m, "SendMessageA", &[tb, 0x407, 0, 5]); // TBM_SETRANGEMIN
     user(&mut m, "SendMessageA", &[tb, 0x408, 0, 50]); // TBM_SETRANGEMAX
+    assert_eq!(user(&mut m, "SendMessageA", &[tb, 0x401, 0, 0]), 5);
+    assert_eq!(user(&mut m, "SendMessageA", &[tb, 0x402, 0, 0]), 50);
     user(&mut m, "SendMessageA", &[tb, 0x405, 1, 33]); // TBM_SETPOS
     assert_eq!(user(&mut m, "SendMessageA", &[tb, 0x400, 0, 0]), 33); // TBM_GETPOS
+    user(&mut m, "SendMessageA", &[tb, 0x407, 0, 101]);
+    assert_eq!(user(&mut m, "SendMessageA", &[tb, 0x400, 0, 0]), 101);
+    user(&mut m, "SendMessageA", &[tb, 0x407, 0, i32::MIN as u32]);
+    user(&mut m, "SendMessageA", &[tb, 0x408, 0, i32::MAX as u32]);
+    let i = m.classic.child(tb).unwrap();
+    let width = m.classic.controls[i].rect.w();
+    m.classic.controls[i].set_track_x(width);
+    assert_eq!(
+        user(&mut m, "SendMessageA", &[tb, 0x400, 0, 0]),
+        i32::MAX as u32
+    );
 
     // Dialog item helpers & EM_GETSEL
     write_s(&mut m, DATA, "EDIT");
@@ -476,6 +528,14 @@ fn child_control_subclass_and_wm_user() {
     seq.extend(call_wp.to_le_bytes());
     seq.extend([0xff, 0xd0, 0xc2, 0x10, 0x00]);
     m.memory.write(sub_proc, &seq).unwrap();
+    assert_eq!(
+        user(&mut m, "SendDlgItemMessageA", &[parent, 7, 0x497, 1, 2]),
+        0x42
+    );
+    assert_eq!(
+        user(&mut m, "SendDlgItemMessageW", &[parent, 7, 0x497, 1, 2]),
+        0x42
+    );
     // Direct SendMessageA(child, 0x497) hits subclass proc.
     let send = m.imports.bind("user32.dll", "SendMessageA").unwrap();
     for (msg, expected) in [(0x0497u32, 0x42u32), (0x000eu32, 2u32)] {
@@ -674,4 +734,177 @@ fn devmode_ansi_unicode_validation_test_and_restore() {
     assert_eq!(user(&mut m, "ChangeDisplaySettingsA", &[0, 0]), 0);
     assert_eq!(m.desktop_size(), (1280, 720));
     assert_eq!(gdi(&mut m, "GetDeviceCaps", &[0, 12]), 32);
+}
+
+#[test]
+fn destroying_a_window_retires_child_input_and_timers() {
+    let (mut m, main, dlg, _) = setup_two_windows();
+    let create = |m: &mut Machine, id| {
+        user(
+            m,
+            "CreateWindowExA",
+            &[0, 0x80, 0, 0x50000000, 0, 0, 40, 20, dlg, id, 0, 0],
+        )
+    };
+    let a = create(&mut m, 1);
+    let b = create(&mut m, 2);
+    for hwnd in [main, dlg, a, b] {
+        assert_eq!(user(&mut m, "SetTimer", &[hwnd, 7, 15, 0]), 7);
+    }
+    m.gui.queue.clear();
+    m.advance_time(16);
+    assert_eq!(user(&mut m, "SetCapture", &[a]), 0);
+    user(&mut m, "DestroyWindow", &[a]);
+    assert_eq!(user(&mut m, "GetCapture", &[]), 0);
+    assert!(!m.gui.timers.contains_key(&(a, 7)));
+    assert!(!m.gui.queue.iter().any(|msg| msg.fields[0] == a));
+    assert!(m.gui.timers.contains_key(&(b, 7)));
+    user(&mut m, "SetFocus", &[b]);
+    user(&mut m, "SetCapture", &[b]);
+    user(&mut m, "DestroyWindow", &[dlg]);
+    m.advance_time(20);
+    assert_eq!(user(&mut m, "GetCapture", &[]), 0);
+    assert_eq!(user(&mut m, "IsWindow", &[b]), 0);
+    assert_eq!(m.classic.focus, None);
+    assert_eq!(m.gui.timers.len(), 1);
+    assert_eq!(m.gui.queue.len(), 1);
+    assert_eq!(m.gui.queue[0].fields, [main, WM_TIMER, 7, 0]);
+}
+
+#[test]
+fn directdraw_dialog_dispatches_to_subclass_and_preserves_screen_coordinates() {
+    let (mut m, main, dlg, proc) = setup_two_windows();
+    let method = |m: &mut Machine, object, slot: u32, args: &[u32]| {
+        let table = m.memory.read_u32(object).unwrap();
+        let addr = m.memory.read_u32(table + slot * 4).unwrap();
+        let mut params = vec![object];
+        params.extend_from_slice(args);
+        m.call_guest(addr, &params, Abi::Stdcall).unwrap();
+        assert_eq!(m.run_slice(128).unwrap(), State::CallbackReturned(0));
+    };
+    assert_eq!(
+        api(&mut m, "ddraw.dll", "DirectDrawCreateEx", &[0, DATA, 0, 0]),
+        0
+    );
+    let dd = m.memory.read_u32(DATA).unwrap();
+    method(&mut m, dd, 20, &[main, 0x11]);
+    method(&mut m, dd, 21, &[640, 480, 16, 60, 0]);
+    m.memory.bytes_mut(DATA, 124).unwrap().fill(0);
+    m.memory.write_u32(DATA, 124).unwrap();
+    m.memory.write_u32(DATA + 4, 1).unwrap();
+    m.memory.write_u32(DATA + 104, 0x200).unwrap();
+    method(&mut m, dd, 6, &[DATA, DATA + 128, 0]);
+    let primary = m.memory.read_u32(DATA + 128).unwrap();
+    method(&mut m, primary, 25, &[0, DATA, 0, 0]);
+    method(&mut m, primary, 32, &[0]);
+    assert!(m.direct_primary());
+
+    // Chain the real guest WNDPROC into CallWindowProcA with the saved
+    // button procedure, preserving the return address and original arguments.
+    let btn = user(
+        &mut m,
+        "CreateWindowExA",
+        &[0, 0x80, 0, 0x5000000b, 10, 12, 64, 20, dlg, 42, 0, 0],
+    );
+    let hook = proc + 64;
+    let old = user(&mut m, "SetWindowLongA", &[btn, (-4i32) as u32, hook]);
+    let call_prev = m.imports.bind("user32.dll", "CallWindowProcA").unwrap();
+    let mut code = vec![0x5a, 0x68]; // pop edx, push old
+    code.extend_from_slice(&old.to_le_bytes());
+    code.extend_from_slice(&[0x52, 0xb8]); // push edx, mov eax, call_prev
+    code.extend_from_slice(&call_prev.to_le_bytes());
+    code.extend_from_slice(&[0xff, 0xe0]); // jmp eax
+    m.memory.write(hook, &code).unwrap();
+    m.gui.queue.clear();
+    let area = crate::classic::secondary_rects(m.gui.window(dlg).unwrap()).2;
+    let (x, y) = (area.left + 10, area.top + 12);
+    let mouse = |m: &mut Machine, id, dx: i32| {
+        assert!(m
+            .post_pointer(id, u32::from(id == WM_LBUTTONDOWN), x + dx, y + 5)
+            .unwrap());
+        assert_eq!(user(m, "GetMessageA", &[MSG, btn, id, id]), 1);
+        assert_eq!(
+            m.memory.read_u32(MSG + 12).unwrap(),
+            (5 << 16) | dx as u16 as u32
+        );
+        assert_eq!(m.memory.read_u32(MSG + 20).unwrap(), (x + dx) as u32);
+        assert_eq!(user(m, "GetCursorPos", &[DATA]), 1);
+        assert_eq!(m.memory.read_u32(DATA).unwrap(), (x + dx) as u32);
+        assert_eq!(user(m, "DispatchMessageA", &[MSG]), 0);
+    };
+    mouse(&mut m, WM_LBUTTONDOWN, 3);
+    assert_eq!(user(&mut m, "GetCapture", &[]), btn);
+    mouse(&mut m, WM_MOUSEMOVE, -20);
+    mouse(&mut m, WM_LBUTTONUP, -20);
+    assert!(m.gui.queue.is_empty());
+    assert_eq!(user(&mut m, "GetCapture", &[]), 0);
+    mouse(&mut m, WM_LBUTTONDOWN, 7);
+    mouse(&mut m, WM_LBUTTONUP, 7);
+    assert_eq!(
+        m.gui.queue.pop_front().unwrap().fields,
+        [dlg, 0x111, 42, btn]
+    );
+    assert!(m.gui.queue.is_empty());
+
+    // A paint pass of 40k guest instructions must not continuously retrigger
+    // a 15 ms timer. Single stepping and a block slice share the same clock.
+    user(&mut m, "SetTimer", &[btn, 1, 15, 0]);
+    m.memory.write(hook, &[0xeb, 0xfe]).unwrap();
+    m.cpu.eip = hook;
+    let start = m.clock_us;
+    let steps = m.steps;
+    for _ in 0..257 {
+        m.step().unwrap();
+    }
+    assert_eq!(m.run_slice(40000).unwrap(), State::Running);
+    assert_eq!(m.clock_us - start, (steps + 40257) / 256 - steps / 256);
+    m.advance_time(0);
+    assert!(m.gui.queue.is_empty());
+    m.advance_time(15);
+    assert_eq!(m.gui.queue[0].fields, [btn, WM_TIMER, 1, 0]);
+}
+
+#[test]
+fn registered_child_receives_creation_parameter_paint_input_and_destroy() {
+    let (mut m, _, parent, proc) = setup_two_windows();
+    let hook = proc + 64;
+    // Remember the message, and lpCreateParams on WM_CREATE.
+    let mut code = vec![0x8b, 0x44, 0x24, 8, 0xa3];
+    code.extend_from_slice(&DATA.to_le_bytes());
+    code.extend_from_slice(&[0x83, 0xf8, 1, 0x75, 11, 0x8b, 0x44, 0x24, 16, 0x8b, 0, 0xa3]);
+    code.extend_from_slice(&(DATA + 4).to_le_bytes());
+    code.extend_from_slice(&[0x31, 0xc0, 0xc2, 16, 0]);
+    m.memory.write(hook, &code).unwrap();
+    m.memory.write_u32(CLASS + 4, hook).unwrap();
+    m.memory.write_u32(CLASS + 36, TEXT).unwrap();
+    let atom = user(&mut m, "RegisterClassA", &[CLASS]);
+    for class in [TEXT, atom] {
+        m.gui.queue.clear();
+        let h = user(
+            &mut m,
+            "CreateWindowExA",
+            &[
+                0, class, 0, 0x40000000, 1, 1, 40, 30, parent, 8, 0, 0x11223344,
+            ],
+        );
+        assert_ne!(h, 0);
+        assert_eq!(m.memory.read_u32(DATA).unwrap(), WM_CREATE);
+        assert_eq!(m.memory.read_u32(DATA + 4).unwrap(), 0x11223344);
+        assert_eq!(user(&mut m, "GetClassNameA", &[h, PS, 100]), 8);
+        assert_eq!(m.memory.string(PS, false).unwrap(), "ChildWin");
+        assert_eq!(user(&mut m, "GetWindowLongA", &[h, (-4i32) as u32]), hook);
+        user(&mut m, "ShowWindow", &[h, 1]);
+        assert_eq!(user(&mut m, "GetMessageA", &[MSG, h, 0, 0]), 1);
+        user(&mut m, "DispatchMessageA", &[MSG]);
+        assert_eq!(m.memory.read_u32(DATA).unwrap(), WM_PAINT);
+        user(&mut m, "SendMessageA", &[h, WM_LBUTTONDOWN, 1, 0]);
+        assert_eq!(m.memory.read_u32(DATA).unwrap(), WM_LBUTTONDOWN);
+        assert_eq!(user(&mut m, "DestroyWindow", &[h]), 1);
+        assert_eq!(m.memory.read_u32(DATA).unwrap(), WM_DESTROY);
+        assert_eq!(user(&mut m, "IsWindow", &[h]), 0);
+        assert_eq!(user(&mut m, "BringWindowToTop", &[h]), 0);
+        assert_eq!(user(&mut m, "GetWindowRect", &[h, DATA]), 0);
+        assert_eq!(call(&mut m, "GetLastError", &[]), 1400);
+        assert_eq!(m.memory.read_u32(DATA).unwrap(), WM_DESTROY);
+    }
 }

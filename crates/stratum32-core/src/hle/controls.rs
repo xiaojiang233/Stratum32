@@ -21,14 +21,8 @@ pub(super) fn argc(name: &str) -> Option<u32> {
         _ => return None,
     })
 }
-pub(super) fn create(m: &mut Machine, a: &[u32], wide: bool) -> Result<u32> {
-    m.gui.window(a[8])?;
-    let class = if a[1] < 65536 {
-        String::new()
-    } else {
-        m.memory.string(a[1], wide)?.to_uppercase()
-    };
-    let kind = match (class.as_str(), a[1]) {
+pub(super) fn control_kind(class: &str, atom: u32) -> Option<Kind> {
+    Some(match (class, atom) {
         ("BUTTON", _) | (_, 0x80) => Kind::Button,
         ("EDIT", _) | (_, 0x81) => Kind::Edit,
         ("STATIC", _) | (_, 0x82) => Kind::Static,
@@ -41,15 +35,30 @@ pub(super) fn create(m: &mut Machine, a: &[u32], wide: bool) -> Result<u32> {
         ("SYSLISTVIEW32", _) => Kind::ListView,
         ("MSCTLS_STATUSBAR32", _) => Kind::StatusBar,
         ("TOOLBARWINDOW32", _) => Kind::ToolBar,
-        _ if m
-            .gui
-            .classes
-            .values()
-            .any(|c| c.name.eq_ignore_ascii_case(&class)) =>
-        {
-            Kind::Static
-        }
-        _ => return Err(format!("unsupported child class {class}")),
+        _ => return None,
+    })
+}
+
+pub(super) fn create(m: &mut Machine, a: &[u32], wide: bool) -> Result<u32> {
+    m.gui.window(a[8])?;
+    let class = if a[1] < 65536 {
+        String::new()
+    } else {
+        m.memory.string(a[1], wide)?.to_uppercase()
+    };
+    let (kind, class_atom, proc) = if let Some(kind) = control_kind(&class, a[1]) {
+        (kind, None, 0)
+    } else {
+        let Some((&atom, registered)) = m.gui.classes.iter().find(|&(&atom, c)| {
+            if a[1] < 65536 {
+                atom == a[1]
+            } else {
+                c.name.eq_ignore_ascii_case(&class)
+            }
+        }) else {
+            return Err(format!("unsupported child class {class}"));
+        };
+        (Kind::Static, Some(atom), registered.proc)
     };
     if m.classic.controls.len() >= 1024 {
         return Err("child window limit".into());
@@ -67,7 +76,7 @@ pub(super) fn create(m: &mut Machine, a: &[u32], wide: bool) -> Result<u32> {
     );
     m.classic.ensure_screen()?;
     let handle = 0x20000 + m.classic.controls.len() as u32;
-    m.classic.controls.push(Control {
+    m.classic.push_child(Control {
         kind,
         rect,
         handle,
@@ -85,7 +94,11 @@ pub(super) fn create(m: &mut Machine, a: &[u32], wide: bool) -> Result<u32> {
         items: Vec::new(),
         selected: -1,
         dropped: false,
-        proc: 0,
+        selection_height: 15,
+        item_height: 14,
+        proc,
+        class_atom,
+        destroying: false,
         longs: Default::default(),
         invalid: (a[3] & 0x1000_0000 != 0 && rect.w() > 0 && rect.h() > 0)
             .then(|| Rect::xywh(0, 0, rect.w(), rect.h())),
@@ -230,7 +243,7 @@ pub(super) fn invoke(m: &mut Machine, name: &str, a: &[u32]) -> Result<u32> {
                 } else {
                     super::super::classic::secondary_rects(m.gui.window(c.parent)?).2
                 };
-                c.rect.offset(area.left, area.top)
+                c.window_rect().offset(area.left, area.top)
             } else if h == 0x10000 {
                 let (w, hgt) = m.desktop_size();
                 Rect::new(0, 0, w, hgt)
@@ -243,7 +256,7 @@ pub(super) fn invoke(m: &mut Machine, name: &str, a: &[u32]) -> Result<u32> {
             1
         }
         "GetClientRect" => {
-            let r = ui.controls[idx.ok_or("unknown child")?].rect;
+            let r = ui.controls[idx.ok_or("unknown child")?].window_rect();
             Rect::xywh(0, 0, r.w(), r.h()).write(&mut m.memory, a[1])?;
             1
         }
@@ -264,6 +277,10 @@ pub(super) fn invoke(m: &mut Machine, name: &str, a: &[u32]) -> Result<u32> {
         }
         "ShowWindow" | "EnableWindow" | "DestroyWindow" => {
             let i = idx.ok_or("unknown child")?;
+            if name == "DestroyWindow" {
+                ui.discard_child(i, &mut m.gui);
+                return Ok(1);
+            }
             let c = &mut ui.controls[i];
             let prev = if name == "EnableWindow" {
                 let was = c.disabled();
@@ -275,16 +292,19 @@ pub(super) fn invoke(m: &mut Machine, name: &str, a: &[u32]) -> Result<u32> {
                 was
             } else {
                 let was = c.visible();
-                if name == "DestroyWindow" {
-                    c.handle = 0;
-                    c.style &= !0x10000000;
-                } else if a[1] == 0 {
+                if a[1] == 0 {
                     c.style &= !0x10000000
                 } else {
                     c.style |= 0x10000000
                 }
-                was || name == "DestroyWindow"
+                was
             };
+            if name == "ShowWindow" && !prev && c.visible() && c.class_atom.is_some() {
+                c.invalid = Some(Rect::xywh(0, 0, c.rect.w(), c.rect.h()));
+                m.gui.remove_paint(h);
+                m.gui
+                    .post([h, crate::gui::WM_PAINT, 0, 0], (m.clock_us / 1000) as u32);
+            }
             if !c.interactive() && ui.focus == Some(i) {
                 ui.focus = None;
             }
@@ -334,6 +354,18 @@ pub(super) fn invoke(m: &mut Machine, name: &str, a: &[u32]) -> Result<u32> {
             let c = &mut ui.controls[i];
             ui.dirty = true;
             match a[1] {
+                crate::gui::WM_MOUSEMOVE
+                | crate::gui::WM_LBUTTONDOWN
+                | crate::gui::WM_LBUTTONUP => {
+                    m.control_pointer(i, a[1], a[3]);
+                    0
+                }
+                crate::gui::WM_TIMER => 0,
+                crate::gui::WM_PAINT => {
+                    c.invalid = None;
+                    m.gui.remove_paint(h);
+                    0
+                }
                 // Button messages
                 0xf0 => c.checked as u32,
                 0xf1 => {
@@ -463,10 +495,37 @@ pub(super) fn invoke(m: &mut Machine, name: &str, a: &[u32]) -> Result<u32> {
                     }
                     hit.map_or(u32::MAX, |k| k as u32)
                 }
-                0x14f => {
-                    c.dropped = a[2] != 0;
+                0x14f if c.kind == Kind::ComboBox => {
+                    let show = a[2] != 0;
+                    if c.dropped != show {
+                        c.dropped = show;
+                        m.notify_control(i, if show { 7 } else { 8 }); // CBN_DROPDOWN / CBN_CLOSEUP
+                    }
                     1
                 }
+                0x152 if c.kind == Kind::ComboBox => {
+                    // CB_GETDROPPEDCONTROLRECT
+                    let (ox, oy) = super::user32::client_origin_for(m, h)?;
+                    let r = m.classic.controls[i].rect;
+                    Rect::xywh(ox, oy, r.w(), r.h()).write(&mut m.memory, a[3])?;
+                    1
+                }
+                0x153 | 0x154 if c.kind == Kind::ComboBox => {
+                    let height = match a[2] {
+                        u32::MAX => &mut c.selection_height,
+                        0 => &mut c.item_height,
+                        _ => return Ok(u32::MAX),
+                    };
+                    if a[1] == 0x154 {
+                        return Ok(*height as u32);
+                    }
+                    if !(1..=255).contains(&a[3]) {
+                        return Ok(u32::MAX);
+                    }
+                    *height = a[3] as i32;
+                    0
+                }
+                0x157 if c.kind == Kind::ComboBox => c.dropped as u32,
                 0x151 | 0x19a => {
                     // CB_SETITEMDATA / LB_SETITEMDATA
                     m.win.item_data.insert((h, a[2] as usize), a[3]);
@@ -482,21 +541,23 @@ pub(super) fn invoke(m: &mut Machine, name: &str, a: &[u32]) -> Result<u32> {
                 }
                 // ProgressBar (msctls_progress32) & TrackBar (msctls_trackbar32)
                 0x400 if c.kind == Kind::TrackBar => c.pos as u32,
+                0x401 if c.kind == Kind::TrackBar => c.min as u32,
+                0x402 if c.kind == Kind::TrackBar => c.max as u32,
                 0x401 if c.kind == Kind::Progress => {
                     let prev = ((c.min as u32) & 0xffff) | (((c.max as u32) & 0xffff) << 16);
                     c.min = (a[3] & 0xffff) as i32;
                     c.max = ((a[3] >> 16) & 0xffff) as i32;
-                    c.pos = c.pos.clamp(c.min, c.max);
+                    c.set_position(c.pos);
                     prev
                 }
                 0x402 if c.kind == Kind::Progress => {
                     let prev = c.pos;
-                    c.pos = (a[2] as i32).clamp(c.min, c.max);
+                    c.set_position(a[2] as i32);
                     prev as u32
                 }
                 0x403 if c.kind == Kind::Progress => {
                     let prev = c.pos;
-                    c.pos = (c.pos + a[2] as i32).clamp(c.min, c.max);
+                    c.set_position(c.pos.saturating_add(a[2] as i32));
                     prev as u32
                 }
                 0x404 if c.kind == Kind::Progress => {
@@ -506,34 +567,34 @@ pub(super) fn invoke(m: &mut Machine, name: &str, a: &[u32]) -> Result<u32> {
                 }
                 0x405 if c.kind == Kind::Progress => {
                     let prev = c.pos;
-                    c.pos = (c.pos + c.step).clamp(c.min, c.max);
+                    c.set_position(c.pos.saturating_add(c.step));
                     prev as u32
                 }
                 0x405 if c.kind == Kind::TrackBar => {
-                    c.pos = (a[3] as i32).clamp(c.min, c.max);
+                    c.set_position(a[3] as i32);
                     0
                 }
                 0x406 if c.kind == Kind::Progress => {
                     c.min = a[2] as i32;
                     c.max = a[3] as i32;
-                    c.pos = c.pos.clamp(c.min, c.max);
+                    c.set_position(c.pos);
                     0
                 }
                 0x406 if c.kind == Kind::TrackBar => {
                     c.min = (a[3] & 0xffff) as i16 as i32;
                     c.max = ((a[3] >> 16) & 0xffff) as i16 as i32;
-                    c.pos = c.pos.clamp(c.min, c.max);
+                    c.set_position(c.pos);
                     0
                 }
                 0x407 if c.kind == Kind::TrackBar => {
                     c.min = a[3] as i32;
-                    c.pos = c.pos.clamp(c.min, c.max);
+                    c.set_position(c.pos);
                     0
                 }
                 0x408 if c.kind == Kind::Progress => c.pos as u32,
                 0x408 if c.kind == Kind::TrackBar => {
                     c.max = a[3] as i32;
-                    c.pos = c.pos.clamp(c.min, c.max);
+                    c.set_position(c.pos);
                     0
                 }
                 // Common Controls: TreeView (0x1100+), ListView (0x1000+), StatusBar / ToolBar (0x0400+)

@@ -68,18 +68,18 @@ impl Classic {
         }
         let (x, y) = (x - client.left, y - client.top);
         // Check dropped ComboBox popups first so items outside box bounds remain clickable.
-        for (i, c) in self.controls.iter().enumerate().rev() {
+        for (i, c) in self.children().rev() {
             if c.visible() && c.kind == Kind::ComboBox && c.dropped && !c.items.is_empty() {
-                let row_h = c.rect.h().min(21);
-                let drop_h = (c.items.len() as i32 * 14 + 4).min(116);
+                let row_h = c.window_rect().h();
+                let drop_h = c.drop_height();
                 let list = Rect::xywh(c.rect.left, c.rect.top + row_h, c.rect.w(), drop_h);
                 if list.contains(x, y) {
                     return Hit::Child(i, 6);
                 }
             }
         }
-        for (i, c) in self.controls.iter().enumerate().rev() {
-            if c.visible() && !c.group() && c.rect.contains(x, y) {
+        for (i, c) in self.children().rev() {
+            if c.visible() && !c.group() && c.window_rect().contains(x, y) {
                 if !c.interactive() {
                     return Hit::None;
                 }
@@ -97,6 +97,27 @@ impl Classic {
         }
         Hit::Client
     }
+    pub(crate) fn discard_child(&mut self, i: usize, gui: &mut Gui) {
+        let c = &mut self.controls[i];
+        if c.handle == 0 {
+            return;
+        }
+        gui.discard_target(c.handle);
+        self.child_order.retain(|&j| j != i);
+        c.handle = 0;
+        c.style &= !0x1000_0000;
+        if self.focus == Some(i) {
+            self.focus = None;
+        }
+        if matches!(self.down, Hit::Child(index, _) if index == i) {
+            self.down = Hit::None;
+        }
+        if matches!(self.over, Hit::Child(index, _) if index == i) {
+            self.over = Hit::None;
+        }
+        self.dirty = true;
+    }
+
     pub fn reset_capture(&mut self) {
         self.down = Hit::None;
         self.over = Hit::None;
@@ -113,6 +134,8 @@ impl Machine {
         if !active {
             self.classic.ctrl = false;
             self.classic.shift = false;
+            self.gui.capture = 0;
+            self.win.keys[0] &= !2;
             self.classic.reset_capture();
         }
     }
@@ -252,6 +275,14 @@ impl Machine {
         self.classic.reset_capture();
     }
 
+    fn secondary_at(&self, x: i32, y: i32) -> Option<u32> {
+        self.gui.z_order.iter().rev().copied().find(|h| {
+            self.gui
+                .secondary
+                .get(h)
+                .is_some_and(|w| w.visible && !w.destroying && w.outer.contains(x, y))
+        })
+    }
     fn handle_secondary_pointer(&mut self, id: u32, wp: u32, x: i32, y: i32) -> Result<bool> {
         let down = self.classic.down;
         if let Hit::SecondaryTitle(hwnd) = down {
@@ -320,7 +351,7 @@ impl Machine {
                     self.classic.down = Hit::None;
                     self.classic.dirty = true;
                     let c = &self.classic.controls[i];
-                    if c.rect.contains(x - area.left, y - area.top) {
+                    if c.window_rect().contains(x - area.left, y - area.top) {
                         self.click_control(i);
                     }
                     return Ok(true);
@@ -387,13 +418,7 @@ impl Machine {
                 self.classic.secondary_popup = None;
             }
         }
-        let target = self.gui.z_order.iter().rev().copied().find(|&h| {
-            self.gui
-                .secondary
-                .get(&h)
-                .is_some_and(|w| w.visible && !w.destroying && w.outer.contains(x, y))
-        });
-        let Some(hwnd) = target else {
+        let Some(hwnd) = self.secondary_at(x, y) else {
             return Ok(false);
         };
         let w_ref = &self.gui.secondary[&hwnd];
@@ -440,15 +465,15 @@ impl Machine {
         }
         if area.contains(x, y) {
             let mut hit_child = None;
-            for (i, c) in self.classic.controls.iter().enumerate().rev() {
+            for (i, c) in self.classic.children().rev() {
                 if c.visible()
                     && c.parent == hwnd
                     && c.kind == Kind::ComboBox
                     && c.dropped
                     && !c.items.is_empty()
                 {
-                    let row_h = c.rect.h().min(21);
-                    let drop_h = (c.items.len() as i32 * 14 + 4).min(116);
+                    let row_h = c.window_rect().h();
+                    let drop_h = c.drop_height();
                     let list = Rect::xywh(c.rect.left, c.rect.top + row_h, c.rect.w(), drop_h);
                     if list.contains(lx, ly) {
                         hit_child = Some((i, 6));
@@ -457,8 +482,12 @@ impl Machine {
                 }
             }
             if hit_child.is_none() {
-                for (i, c) in self.classic.controls.iter().enumerate().rev() {
-                    if c.visible() && c.parent == hwnd && !c.group() && c.rect.contains(lx, ly) {
+                for (i, c) in self.classic.children().rev() {
+                    if c.visible()
+                        && c.parent == hwnd
+                        && !c.group()
+                        && c.window_rect().contains(lx, ly)
+                    {
                         if !c.interactive() {
                             return Ok(true);
                         }
@@ -488,15 +517,15 @@ impl Machine {
                     } else if c.kind == Kind::Scroll && part != 5 {
                         self.scroll_control(i, part, 0);
                     } else if c.kind == Kind::ListBox {
-                        let item_idx = (ly - c.rect.top - 2) / 14;
+                        let item_idx = (ly - c.rect.top - 2) / c.item_height;
                         if item_idx >= 0 && (item_idx as usize) < c.items.len() {
                             c.selected = item_idx;
                             self.notify_control(i, 1);
                         }
                     } else if c.kind == Kind::ComboBox {
                         if part == 6 {
-                            let row_h = c.rect.h().min(21);
-                            let item_idx = (ly - (c.rect.top + row_h + 1)) / 14;
+                            let row_h = c.window_rect().h();
+                            let item_idx = (ly - (c.rect.top + row_h + 1)) / c.item_height;
                             if item_idx >= 0 && (item_idx as usize) < c.items.len() {
                                 c.selected = item_idx;
                                 c.text = c.items[item_idx as usize].clone();
@@ -507,10 +536,7 @@ impl Machine {
                             c.dropped = !c.dropped;
                         }
                     } else if c.kind == Kind::TrackBar {
-                        let range = (c.max - c.min).max(1);
-                        let track_w = (c.rect.w() - 12).max(1);
-                        let rel_x = (lx - c.rect.left - 6).clamp(0, track_w);
-                        c.pos = c.min + ((rel_x as i64 * range as i64) / track_w as i64) as i32;
+                        c.set_track_x(lx - c.rect.left);
                     }
                 }
                 return Ok(true);
@@ -518,12 +544,84 @@ impl Machine {
             if id == WM_LBUTTONDOWN {
                 self.classic.focus_on(None, self.clock_us / 1000);
             }
-            self.gui.point = [lx as u32, ly as u32];
+            if !self.direct_primary() {
+                self.gui.point = [lx as u32, ly as u32];
+            }
             let lp = (lx as u16 as u32) | ((ly as u32) << 16);
             self.gui
                 .post([hwnd, id, wp, lp], (self.clock_us / 1000) as u32);
         }
         Ok(true)
+    }
+
+    // Called when a guest button subclass chains to the original window procedure.
+    pub(crate) fn control_pointer(&mut self, i: usize, id: u32, lp: u32) {
+        let c = &self.classic.controls[i];
+        if !c.interactive() || c.kind != Kind::Button {
+            return;
+        }
+        let (x, y) = (lp as i16 as i32, lp as i32 >> 16);
+        let inside = (0..c.rect.w()).contains(&x) && (0..c.rect.h()).contains(&y);
+        let hit = Hit::Child(i, 0);
+        self.classic.over = if inside { hit } else { Hit::None };
+        if id == WM_LBUTTONDOWN {
+            self.gui.capture = c.handle;
+            self.classic.down = hit;
+            self.classic.focus_on(Some(i), self.clock_us / 1000);
+        } else if id == WM_LBUTTONUP && self.classic.down == hit {
+            self.classic.down = Hit::None;
+            if self.gui.capture == c.handle {
+                self.gui.capture = 0;
+                if inside {
+                    self.click_control(i);
+                }
+            }
+        }
+    }
+
+    // A subclassed control owns the mouse messages, even if it is drawn
+    // by the application rather than our desktop compositor.
+    fn direct_pointer_target(&self, x: i32, y: i32) -> Option<(u32, i32, i32)> {
+        let capture = self.gui.capture;
+        let parent = if capture != 0 {
+            self.classic
+                .child(capture)
+                .map_or(capture, |i| self.classic.controls[i].parent)
+        } else {
+            self.secondary_at(x, y).or_else(|| {
+                self.gui
+                    .window
+                    .as_ref()
+                    .filter(|w| w.visible)
+                    .map(|w| w.hwnd)
+            })?
+        };
+        let (px, py) = if self.gui.is_primary(parent) {
+            (x, y)
+        } else {
+            let area = secondary_rects(self.gui.secondary.get(&parent)?).2;
+            (x - area.left, y - area.top)
+        };
+        if capture == parent {
+            return Some((parent, px, py));
+        }
+        let (_, child) = self.classic.children().rev().find(|(_, c)| {
+            c.parent == parent
+                && c.visible()
+                && !c.disabled()
+                && c.handle != 0
+                && !c.group()
+                && if capture != 0 {
+                    c.handle == capture
+                } else {
+                    c.window_rect().contains(px, py)
+                }
+        })?;
+        (child.proc != 0 && !(0x7e00_0000..=0x7eff_ffff).contains(&child.proc)).then_some((
+            child.handle,
+            px - child.rect.left,
+            py - child.rect.top,
+        ))
     }
 
     /// Convert desktop hit testing to either a control operation or a client-coordinate message.
@@ -534,8 +632,32 @@ impl Machine {
             return Ok(false);
         }
         let (x, y) = (x.clamp(-65536, 65536), y.clamp(-65536, 65536));
+        if id == WM_LBUTTONDOWN {
+            self.win.keys[0] |= 2; // VK_LBUTTON
+        } else if id == WM_LBUTTONUP {
+            self.win.keys[0] &= !2;
+        }
         if self.direct_primary() {
-            return Ok(self.post_input(id, wp, x as u16 as u32 | ((y as u32) << 16)));
+            // Exclusive DirectDraw games can paint their own Win32 dialogs onto
+            // the primary surface. Their controls still own pointer hit testing.
+            self.gui.point = [x as u32, y as u32];
+            if let Some((hwnd, cx, cy)) = self.direct_pointer_target(x, y) {
+                let lp = cx as u16 as u32 | ((cy as u32) << 16);
+                return Ok(self.queue_input(hwnd, id, wp, lp));
+            }
+            if self.handle_secondary_pointer(id, wp, x, y)? {
+                return Ok(true);
+            }
+            if let Some(hwnd) = self
+                .gui
+                .window
+                .as_ref()
+                .filter(|w| w.visible)
+                .map(|w| w.hwnd)
+            {
+                return Ok(self.post_input_to(hwnd, id, wp, x as u16 as u32 | ((y as u32) << 16)));
+            }
+            return Ok(false);
         }
         // WebGL presents the device backbuffer directly, without a non-client frame.
         let r = &self.dx.render;
@@ -606,7 +728,7 @@ impl Machine {
                         return Ok(true);
                     } else if c.kind == Kind::ListBox {
                         let rel_y = y - area.top - c.rect.top - 2;
-                        let item_idx = rel_y / 14;
+                        let item_idx = rel_y / c.item_height;
                         if item_idx >= 0 && (item_idx as usize) < c.items.len() {
                             c.selected = item_idx;
                             self.notify_control(i, 1); // LBN_SELCHANGE
@@ -614,9 +736,9 @@ impl Machine {
                         return Ok(true);
                     } else if c.kind == Kind::ComboBox {
                         if part == 6 {
-                            let row_h = c.rect.h().min(21);
+                            let row_h = c.window_rect().h();
                             let rel_y = y - area.top - (c.rect.top + row_h + 1);
-                            let item_idx = rel_y / 14;
+                            let item_idx = rel_y / c.item_height;
                             if item_idx >= 0 && (item_idx as usize) < c.items.len() {
                                 c.selected = item_idx;
                                 c.text = c.items[item_idx as usize].clone();
@@ -628,11 +750,7 @@ impl Machine {
                         }
                         return Ok(true);
                     } else if c.kind == Kind::TrackBar {
-                        let range = (c.max - c.min).max(1);
-                        let rel_x =
-                            (x - area.left - c.rect.left - 6).clamp(0, (c.rect.w() - 12).max(1));
-                        let track_w = (c.rect.w() - 12).max(1);
-                        c.pos = c.min + ((rel_x as i64 * range as i64) / track_w as i64) as i32;
+                        c.set_track_x(x - area.left - c.rect.left);
                         return Ok(true);
                     }
                 }

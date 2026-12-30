@@ -41,11 +41,43 @@ pub(crate) struct Control {
     pub items: Vec<String>,
     pub selected: i32,
     pub dropped: bool,
+    pub selection_height: i32,
+    pub item_height: i32,
     pub proc: u32,
+    pub class_atom: Option<u32>,
+    pub destroying: bool,
     pub longs: std::collections::BTreeMap<i32, u32>,
     pub invalid: Option<Rect>,
 }
 impl Control {
+    // For dropdowns the creation and MoveWindow height includes the list.
+    // The closed window and the list occupy different portions of that extent.
+    pub fn window_rect(&self) -> Rect {
+        if self.kind == ComboBox && self.style & 3 != 1 {
+            Rect::xywh(
+                self.rect.left,
+                self.rect.top,
+                self.rect.w(),
+                self.rect.h().min(self.selection_height + 6),
+            )
+        } else {
+            self.rect
+        }
+    }
+    pub fn drop_height(&self) -> i32 {
+        (self.items.len().min(116) as i32 * self.item_height + 4).min(116)
+    }
+    // The two endpoints can be set in separate messages and temporarily
+    // cross. Neither an empty range nor the full i32 range may panic the host.
+    pub fn set_position(&mut self, value: i32) {
+        self.pos = value.clamp(self.min, self.max.max(self.min));
+    }
+    pub fn set_track_x(&mut self, x: i32) {
+        let travel = i64::from((self.rect.w() - 12).max(1));
+        let offset = (i64::from(x) - 6).clamp(0, travel);
+        let range = (i64::from(self.max) - i64::from(self.min)).max(0);
+        self.pos = (i64::from(self.min) + offset * range / travel) as i32;
+    }
     pub fn visible(&self) -> bool {
         self.style & 0x10000000 != 0
     }
@@ -289,13 +321,16 @@ impl Control {
                 let inner = r.inset(2);
                 p.clipped(inner, |p| {
                     for (idx, item) in self.items.iter().enumerate() {
-                        let ry = inner.top + idx as i32 * 14;
+                        let ry = inner.top + idx as i32 * self.item_height;
                         if ry >= inner.bottom {
                             break;
                         }
                         let sel = self.selected == idx as i32;
                         if sel {
-                            p.fill(Rect::xywh(inner.left, ry, inner.w(), 14), ACTIVE);
+                            p.fill(
+                                Rect::xywh(inner.left, ry, inner.w(), self.item_height),
+                                ACTIVE,
+                            );
                         }
                         p.label(
                             inner.left + 3,
@@ -314,7 +349,7 @@ impl Control {
                 });
             }
             ComboBox => {
-                let row_h = r.h().min(21);
+                let row_h = self.window_rect().h();
                 let box_r = Rect::xywh(r.left, r.top, r.w(), row_h);
                 p.fill(box_r, if disabled { FACE } else { WHITE });
                 p.draw_edge(box_r, Sunken);
@@ -350,19 +385,22 @@ impl Control {
                     },
                 );
                 if self.dropped && !self.items.is_empty() {
-                    let drop_h = (self.items.len() as i32 * 14 + 4).min(116);
+                    let drop_h = self.drop_height();
                     let list = Rect::xywh(r.left, box_r.bottom, r.w(), drop_h);
                     p.fill(list, WHITE);
                     p.rim(list, BLACK, BLACK);
                     let inner = list.inset(1);
                     for (idx, item) in self.items.iter().enumerate() {
-                        let ry = inner.top + idx as i32 * 14;
+                        let ry = inner.top + idx as i32 * self.item_height;
                         if ry >= inner.bottom {
                             break;
                         }
                         let sel = self.selected == idx as i32;
                         if sel {
-                            p.fill(Rect::xywh(inner.left, ry, inner.w(), 14), ACTIVE);
+                            p.fill(
+                                Rect::xywh(inner.left, ry, inner.w(), self.item_height),
+                                ACTIVE,
+                            );
                         }
                         p.label(
                             inner.left + 3,
@@ -378,8 +416,9 @@ impl Control {
                 p.fill(r, FACE);
                 p.draw_edge(r, Sunken);
                 let inner = r.inset(2);
-                let range = (self.max - self.min).max(1);
-                let frac = (self.pos - self.min).clamp(0, range) as f32 / range as f32;
+                let range = (i64::from(self.max) - i64::from(self.min)).max(1);
+                let frac = (i64::from(self.pos) - i64::from(self.min)).clamp(0, range) as f32
+                    / range as f32;
                 let fill_w = (inner.w() as f32 * frac) as i32;
                 let mut x = inner.left;
                 while x + 6 <= inner.left + fill_w {
@@ -395,14 +434,14 @@ impl Control {
             }
             TrackBar => {
                 p.fill(r, FACE);
-                let range = (self.max - self.min).max(1);
+                let range = (i64::from(self.max) - i64::from(self.min)).max(1);
                 let mid_y = r.top + r.h() / 2;
                 let track = Rect::xywh(r.left + 6, mid_y - 2, (r.w() - 12).max(1), 4);
                 p.draw_edge(track, Sunken);
                 let travel = (track.w() - 9).max(0);
                 let tx = track.left
-                    + ((self.pos - self.min).clamp(0, range) as i64 * travel as i64 / range as i64)
-                        as i32;
+                    + ((i64::from(self.pos) - i64::from(self.min)).clamp(0, range) * travel as i64
+                        / range) as i32;
                 let thumb = Rect::xywh(tx, r.top + 3, 9, (r.h() - 6).max(6));
                 p.fill(thumb, FACE);
                 p.draw_edge(thumb, Raised);
