@@ -223,6 +223,34 @@ function sparsePages() {
   const promoted = compare([0xbf, ...le32(base), ...cross], [2049, 2, 3, 4096], { minAccesses: 4000 });
   assert.equal(promoted.regs[0], promoted.regs[3]);
 
+  // Two independent working sets, like a matrix and its stack temporaries.
+  // The first pair may cross a tile boundary or genuinely need a full page.
+  // In neither case should the second pair get promoted to an entire page.
+  for (const [offsets, bound] of [
+    [[0x400, 0x4cc0, 0x3c0, 0x4d00], 1024],
+    [[0x3c0, 0x4cc0, 0x380, 0x4d00, 0x400], 1024],
+    [[0x400, 0x4cc0, 0x900, 0x4d00], 4096 + 512],
+    [[0, 0x4fc0, 64, 0x4f80], 1024],
+  ]) {
+    const addresses = offsets.map(n => base + n);
+    const body = addresses.flatMap(p => [0xff, 5, ...le32(p), 0x03, 5, ...le32(p)]);
+    const code = loop(body);
+    const jit = machine(code, 'jit'), ref = machine(code, 'interpreter');
+    try {
+      for (let k = 0; k < 48; k++) {
+        for (const m of [jit, ref]) m.run_slice((2 * addresses.length + 1) * 64);
+        assert.deepEqual(state(jit), state(ref));
+      }
+      const [, retired, errors, , , calls, , bytes] = jit.jit_stats();
+      assert.equal(errors, 0);
+      assert.ok(retired > jit.steps * 0.95 && calls >= 48);
+      assert.ok(bytes <= calls * bound, 'excess tile staging: ' + bytes + ' for ' + calls + ' calls');
+    } finally {
+      jit.free();
+      ref.free();
+    }
+  }
+
   // These RW pages share the same low eight page-number bits. A tag
   // collision must never alias the two counters, even during cooldown.
   const a = base + 0x700, b = 0x10700;

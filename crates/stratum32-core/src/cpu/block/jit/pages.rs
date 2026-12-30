@@ -72,16 +72,25 @@ impl Pages {
             if old.size == PAGE {
                 return true;
             }
-            // Small matrices and stack frames often cross a line without
-            // needing a full page. Keep exactly one authoritative span.
-            let tile = self.last_dense.is_none()
+            // Center a small working set in a tile even if the first two
+            // lines happen to fall on opposite sides of a tile boundary.
+            // Only skip tiles for adjacent dense pages: a dense array says
+            // nothing about the size of an unrelated stack frame.
+            let lo = old.start.min(line);
+            let hi = old.start.max(line);
+            let tile = self.last_dense.is_none_or(|p| p.abs_diff(page) != PAGE)
                 && old.size == LINE
                 && old.start != line
-                && old.start / TILE == line / TILE;
+                && hi - lo <= TILE - LINE;
             self.wide -= usize::from(old.size > LINE);
             self.spans.remove(index);
             if tile {
-                self.promote(line & !(TILE - 1), TILE);
+                // Stay within this guest page, including the first and last
+                // pages of the 32-bit address space. Keep whole cache lines.
+                let margin = (TILE - LINE - (hi - lo)) / 2;
+                let start =
+                    lo.saturating_sub(margin).clamp(page, page + (PAGE - TILE)) & !(LINE - 1);
+                self.promote(start, TILE);
                 return stalled;
             }
             self.direction = match self.last_dense {
