@@ -668,3 +668,67 @@ fn d3d9_resource_slots_lifetimes_offsets_and_signed_base() {
     assert_eq!(method(&mut m, fresh, 2, &[]), 0);
     assert_eq!(method(&mut m, d, 2, &[]), 0);
 }
+
+#[test]
+fn d3d9ex_interfaces_msaa_reset_and_release() {
+    let mut m = machine();
+    m.enable_gpu();
+    let p = page(&mut m);
+    let out = p + 64;
+    let iid = p + 128;
+    let invalid = 0x8876_086c;
+    let base = factory(&mut m, "d3d9.dll", "Direct3DCreate9", &[32]);
+    m.memory
+        .write(iid, &0x41721702fc690c408ff193a44df6861du128.to_be_bytes())
+        .unwrap();
+    assert_eq!(method(&mut m, base, 0, &[iid, out]), 0x80004002);
+    assert_eq!(method(&mut m, base, 2, &[]), 0);
+    assert_eq!(
+        factory(&mut m, "d3d9.dll", "Direct3DCreate9Ex", &[32, out]),
+        0
+    );
+    let root = m.memory.read_u32(out).unwrap();
+    assert_eq!(method(&mut m, root, 0, &[iid, out]), 0);
+    assert_eq!(method(&mut m, root, 2, &[]), 1);
+    assert_eq!(method(&mut m, root, 11, &[0, 1, 22, 1, 4, out]), 0);
+    assert_eq!(m.memory.read_u32(out).unwrap(), 1);
+    assert_eq!(
+        method(&mut m, root, 11, &[0, 1, 22, 1, 16, out]),
+        0x8876086a
+    );
+    m.memory.write_u32(p + 160, 12).unwrap();
+    m.memory.write_u32(p + 164, 22).unwrap();
+    m.memory.write_u32(p + 192, 24).unwrap();
+    assert!(method(&mut m, root, 17, &[0, p + 160]) > 0);
+    assert_eq!(method(&mut m, root, 18, &[0, p + 160, 0, p + 192]), 0);
+    assert_eq!(m.memory.read_u32(p + 208).unwrap(), 22);
+    for (offset, value) in [(0, 320), (4, 240), (16, 4), (24, 1), (32, 1)] {
+        m.memory.write_u32(p + offset, value).unwrap();
+    }
+    assert_eq!(
+        method(&mut m, root, 20, &[0, 1, 0, 32, p, p + 192, out]),
+        invalid
+    );
+    assert_eq!(method(&mut m, root, 20, &[0, 1, 0, 32, p, 0, out]), 0);
+    let dev = m.memory.read_u32(out).unwrap();
+    assert_eq!(m.take_gpu(), [1, 320, 240, 9, 4]);
+    assert_eq!(method(&mut m, dev, 18, &[0, 0, 0, out]), 0);
+    let old = m.memory.read_u32(out).unwrap();
+    assert_eq!(method(&mut m, old, 13, &[out, 0, 0]), invalid);
+    assert_eq!(method(&mut m, dev, 121, &[0; 5]), 0);
+    assert_eq!(m.take_gpu(), [3]);
+    m.memory.write_u32(p + 16, 0).unwrap();
+    assert_eq!(method(&mut m, dev, 132, &[p, 0]), 0);
+    assert_eq!(m.take_gpu(), [1, 320, 240]);
+    assert_eq!(method(&mut m, old, 12, &[p + 256]), 0);
+    assert_eq!(m.memory.read_u32(p + 272).unwrap(), 4);
+    assert_eq!(method(&mut m, old, 2, &[]), 0);
+    assert_eq!(method(&mut m, dev, 26, &[60, 0, 0x44, 0, out, 0]), 0);
+    let vb = m.memory.read_u32(out).unwrap();
+    assert_eq!(method(&mut m, dev, 100, &[0, vb, 0, 20]), 0);
+    assert_eq!(method(&mut m, dev, 89, &[0x44]), 0);
+    assert_eq!(method(&mut m, dev, 83, &[4, 1, p + 512, 20]), 0);
+    assert_eq!(method(&mut m, vb, 2, &[]), 0);
+    assert_eq!(method(&mut m, dev, 2, &[]), 0);
+    assert_eq!(method(&mut m, root, 2, &[]), 0);
+}

@@ -77,6 +77,7 @@ export class DirectX {
   private gl: WebGL2RenderingContext;
   private textures = new Map<number, WebGLTexture>();
   private fbo: WebGLFramebuffer;
+  private msaa?: { target: WebGLFramebuffer; buffers: WebGLRenderbuffer[] };
   private targetSize: [number, number] | null = null;
   private uniforms = new Map<string, WebGLUniformLocation>();
   private program: WebGLProgram;
@@ -128,6 +129,34 @@ export class DirectX {
       new Uint8Array([255, 255, 255, 255]),
     );
   }
+  private multisample(samples: number) {
+    const gl = this.gl;
+    if (this.msaa) {
+      gl.deleteFramebuffer(this.msaa.target);
+      for (const buffer of this.msaa.buffers) gl.deleteRenderbuffer(buffer);
+      this.msaa = undefined;
+    }
+    if (!samples) return;
+    const target = gl.createFramebuffer()!;
+    const buffers: WebGLRenderbuffer[] = [];
+    gl.bindFramebuffer(gl.FRAMEBUFFER, target);
+    // The alpha:false drawing buffer is RGB. A multisample resolve needs
+    // matching source and destination formats (RGBA8 fails on Chromium).
+    for (const [attachment, format] of [
+      [gl.COLOR_ATTACHMENT0, gl.RGB8], [gl.DEPTH_ATTACHMENT, gl.DEPTH_COMPONENT16],
+    ]) {
+      const rb = gl.createRenderbuffer()!;
+      buffers.push(rb);
+      gl.bindRenderbuffer(gl.RENDERBUFFER, rb);
+      gl.renderbufferStorageMultisample(gl.RENDERBUFFER, samples, format, this.surface.width, this.surface.height);
+      gl.framebufferRenderbuffer(gl.FRAMEBUFFER, attachment, gl.RENDERBUFFER, rb);
+    }
+    gl.bindRenderbuffer(gl.RENDERBUFFER, null);
+    this.msaa = {target, buffers};
+    if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE)
+      throw Error('Cannot allocate a multisample backbuffer');
+  }
+
   destroy() {
     this.gl.getExtension('WEBGL_lose_context')?.loseContext();
   }
@@ -232,6 +261,7 @@ export class DirectX {
     while (i < data.length) {
       const op = data[i++];
       if (op === 1) {
+        this.multisample(0);
         gl.bindFramebuffer(gl.FRAMEBUFFER, null);
         this.targetSize = null;
         this.surface.width = data[i++];
@@ -243,13 +273,20 @@ export class DirectX {
         const [x, y, w, h] = data.subarray(i, i + 4);
         i += 4;
         gl.enable(gl.SCISSOR_TEST);
-        gl.scissor(x, this.surface.height - y - h, w, h);
+        gl.scissor(x, (this.targetSize?.[1] ?? this.surface.height) - y - h, w, h);
         gl.clearColor(...color(bg));
         gl.clearDepth(z);
         gl.depthMask(true);
         gl.clear((mask & 1 ? gl.COLOR_BUFFER_BIT : 0) | (mask & 2 ? gl.DEPTH_BUFFER_BIT : 0));
         gl.disable(gl.SCISSOR_TEST);
       } else if (op === 3) {
+        if (this.msaa) {
+          const {width: w, height: h} = this.surface;
+          gl.bindFramebuffer(gl.READ_FRAMEBUFFER, this.msaa.target);
+          gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, null);
+          gl.blitFramebuffer(0, 0, w, h, 0, 0, w, h, gl.COLOR_BUFFER_BIT, gl.NEAREST);
+          gl.bindFramebuffer(gl.FRAMEBUFFER, this.targetSize ? this.fbo : this.msaa.target);
+        }
         const err = gl.getError();
         if (err) throw Error('WebGL error ' + err);
         onPresent(this.surface);
@@ -306,7 +343,7 @@ export class DirectX {
           w = data[i++],
           h = data[i++];
         if (!id) {
-          gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+          gl.bindFramebuffer(gl.FRAMEBUFFER, this.msaa?.target ?? null);
           this.targetSize = null;
         } else {
           let t = this.textures.get(id);
@@ -320,6 +357,8 @@ export class DirectX {
           gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, t, 0);
           this.targetSize = [w, h];
         }
+      } else if (op === 9) {
+        this.multisample(data[i++]);
       } else throw Error('Unknown Direct3D command ' + op);
     }
   }

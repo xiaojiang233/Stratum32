@@ -3,6 +3,8 @@
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum Interface {
     D3d9,
+    D3d9Ex,
+    Device9Ex,
     Device9,
     Texture9,
     Surface9,
@@ -29,6 +31,8 @@ use Interface::*;
 impl Interface {
     pub fn name(self) -> &'static str {
         match self {
+            D3d9Ex => "IDirect3D9Ex",
+            Device9Ex => "IDirect3DDevice9Ex",
             D3d9 => "IDirect3D9",
             Device9 => "IDirect3DDevice9",
             Texture9 => "IDirect3DTexture9",
@@ -55,7 +59,9 @@ impl Interface {
     }
     pub fn methods(self) -> &'static [(&'static str, u32)] {
         match self {
-            D3d9 => &[
+            D3d9 => &D3d9Ex.methods()[..17],
+            Device9 => &Device9Ex.methods()[..119],
+            D3d9Ex => &[
                 ("QueryInterface", 3),
                 ("AddRef", 1),
                 ("Release", 1),
@@ -73,8 +79,13 @@ impl Interface {
                 ("GetDeviceCaps", 4),
                 ("GetAdapterMonitor", 2),
                 ("CreateDevice", 7),
+                ("GetAdapterModeCountEx", 3),
+                ("EnumAdapterModesEx", 5),
+                ("GetAdapterDisplayModeEx", 4),
+                ("CreateDeviceEx", 8),
+                ("GetAdapterLUID", 3),
             ],
-            Device9 => &[
+            Device9Ex => &[
                 ("QueryInterface", 3),
                 ("AddRef", 1),
                 ("Release", 1),
@@ -194,6 +205,21 @@ impl Interface {
                 ("DrawTriPatch", 4),
                 ("DeletePatch", 2),
                 ("CreateQuery", 3),
+                ("SetConvolutionMonoKernel", 5),
+                ("ComposeRects", 9),
+                ("PresentEx", 6),
+                ("GetGPUThreadPriority", 2),
+                ("SetGPUThreadPriority", 2),
+                ("WaitForVBlank", 2),
+                ("CheckResourceResidency", 3),
+                ("SetMaximumFrameLatency", 2),
+                ("GetMaximumFrameLatency", 2),
+                ("CheckDeviceState", 2),
+                ("CreateRenderTargetEx", 10),
+                ("CreateOffscreenPlainSurfaceEx", 8),
+                ("CreateDepthStencilSurfaceEx", 10),
+                ("ResetEx", 3),
+                ("GetDisplayModeEx", 4),
             ],
             Texture9 => &[
                 ("QueryInterface", 3),
@@ -649,12 +675,16 @@ impl Interface {
             Input | Keyboard => "dinput8.dll",
             Sound | Buffer | Notify => "dsound.dll",
             Draw1 | Draw | DdSurface | DdPalette | DdClipper => "ddraw.dll",
-            D3d9 | Device9 | Texture9 | Surface9 | Vertices9 | Indices9 => "d3d9.dll",
+            D3d9Ex | Device9Ex | D3d9 | Device9 | Texture9 | Surface9 | Vertices9 | Indices9 => {
+                "d3d9.dll"
+            }
             _ => "d3d8.dll",
         }
     }
     pub fn parse(n: &str) -> Option<Self> {
         Some(match n {
+            "IDirect3D9Ex" => D3d9Ex,
+            "IDirect3DDevice9Ex" => Device9Ex,
             "IDirect3D9" => D3d9,
             "IDirect3DDevice9" => Device9,
             "IDirect3DTexture9" => Texture9,

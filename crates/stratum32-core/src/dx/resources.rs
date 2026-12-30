@@ -15,6 +15,7 @@ pub(super) struct Resource {
     pub owner: u32,
     pub locked: bool,
     pub dirty: bool,
+    pub samples: u32,
 }
 pub(super) const DXT1: u32 = 0x3154_5844;
 pub(super) const DXT3: u32 = 0x3354_5844;
@@ -308,7 +309,8 @@ impl Machine {
         if r.back != 0 {
             return Ok(r.back);
         }
-        let res = Resource::image(r.width, r.height, r.format, 1, 0)?;
+        let mut res = Resource::image(r.width, r.height, r.format, 1, 0)?;
+        res.samples = r.samples;
         let h = self.new_res(Surface, res)?;
         self.dx.render.back = h;
         Ok(h)
@@ -398,7 +400,7 @@ pub(super) fn invoke(m: &mut Machine, kind: Interface, n: &str, a: &[u32]) -> Re
             let p = *a.last().unwrap();
             if v.w != 0 {
                 let size = if m.dx.objects[&h].kind.dll() == "d3d9.dll" {
-                    0
+                    v.samples
                 } else {
                     v.size
                 };
@@ -420,7 +422,7 @@ pub(super) fn invoke(m: &mut Machine, kind: Interface, n: &str, a: &[u32]) -> Re
         "LockRect" => {
             let v = m.resource(h)?;
             let j = if kind == Texture { 2 } else { 1 };
-            if v.locked || (j == 2 && a[1] != 0) {
+            if v.samples != 0 || v.locked || (j == 2 && a[1] != 0) {
                 return Ok(INVALID);
             }
             let r = if a[j + 1] != 0 {

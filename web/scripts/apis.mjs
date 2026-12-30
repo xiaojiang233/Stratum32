@@ -59,8 +59,9 @@ function program(imports, assemble) {
   return pe;
 }
 
-function triangle() {
-  return program({ kernel32: ['Sleep', 'ExitProcess'], d3d9: ['Direct3DCreate9'] },
+function triangle(ex = false) {
+  const create = ex ? 'Direct3DCreate9Ex' : 'Direct3DCreate9';
+  return program({ kernel32: ['Sleep', 'ExitProcess'], d3d9: [create] },
     ({ emit, call, method, buf }) => {
       const root = data + 64, dev = data + 68;
       for (const [offset, value] of [[0, 320], [4, 240], [24, 1], [32, 1]]) buf.writeUInt32LE(value, offset);
@@ -71,15 +72,22 @@ function triangle() {
         buf.writeFloatLE(1, v + 12);
         buf.writeUInt32LE(0xffff0000, v + 16);
       });
-      call('Direct3DCreate9', 32);
-      emit(...store(root));
-      method(root, 16, 0, 1, 0, 32, data, dev);
+      if (ex) {
+        buf.writeUInt32LE(4, 16);
+        call(create, 32, root);
+        method(root, 20, 0, 1, 0, 32, data, 0, dev);
+      } else {
+        call(create, 32);
+        emit(...store(root));
+        method(root, 16, 0, 1, 0, 32, data, dev);
+      }
       method(dev, 43, 0, 0, 1, 0xff002244, 0, 0);
       method(dev, 41);
       method(dev, 89, 0x44);
       method(dev, 83, 4, 1, data + 80, 20);
       method(dev, 42);
-      method(dev, 17, 0, 0, 0, 0);
+      if (ex) method(dev, 121, 0, 0, 0, 0, 0);
+      else method(dev, 17, 0, 0, 0, 0);
       call('Sleep', 1000);
       call('ExitProcess', 0);
     });
@@ -170,6 +178,18 @@ try {
   }), [320, 240, [255,0,0,255], [0,34,68,255]]);
   await wait('Exited (0)');
   console.log('D3D9 PE32 triangle and background pixels passed in WebGL2.');
+  await load('msaa.exe', triangle(true));
+  await page.click('#run');
+  await wait('Sleeping');
+  const edges = await page.locator('canvas').evaluate(c => {
+    const {data} = c.getContext('2d').getImageData(0,0,c.width,c.height);
+    let mixed = 0;
+    for (let i = 0; i < data.length; i += 4) if (data[i] > 0 && data[i] < 255) mixed++;
+    return mixed;
+  });
+  assert.ok(edges > 100 && edges < 2000, 'unexpected MSAA edge count ' + edges);
+  await wait('Exited (0)');
+  console.log('D3D9Ex 4x MSAA triangle resolved with', edges, 'partially covered pixels.');
   // Observe the actual samples sent to the Web Audio destination.
   await page.evaluate(() => {
     const connect = AudioNode.prototype.connect;

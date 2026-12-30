@@ -101,7 +101,9 @@ pub(super) fn invoke(m: &mut Machine, kind: Interface, n: &str, a: &[u32]) -> Re
                     7 => matches!(a[6], 101 | 102),
                     _ => false,
                 },
-                "CheckDeviceMultiSampleType" => a[5] == 0 && matches!(a[3], 21..=26 | 80),
+                "CheckDeviceMultiSampleType" => {
+                    matches!(a[5], 0 | 4) && matches!(a[3], 21..=26 | 80)
+                }
                 "CheckDepthStencilMatch" => matches!(a[4], 21..=26) && a[5] == 80,
                 _ => a[3] == a[4] && color(a[3]),
             };

@@ -32,6 +32,7 @@ pub(crate) struct Render {
     pub(super) stream_offset: u32,
     pub(super) creation: [u32; 4],
     pub(super) api9: bool,
+    pub(super) samples: u32,
     pub(super) indices: (u32, u32),
     pub(super) textures: [u32; 2],
     pub(super) render_target: u32,
@@ -122,6 +123,9 @@ impl Machine {
         r.depth_stencil = 0;
         if r.enabled {
             r.commands.extend([1, w, h]);
+            if r.samples != 0 {
+                r.commands.extend([9, r.samples]);
+            }
         }
         Ok(())
     }
@@ -186,8 +190,12 @@ fn caps(m: &mut Machine, p: u32) -> Result<()> {
 fn reset(m: &mut Machine, p: u32, nine: bool) -> Result<bool> {
     let extra = if nine { 4 } else { 0 };
     m.memory.bytes(p, 52 + extra as usize)?;
+    let samples = if nine { m.memory.read_u32(p + 16)? } else { 0 };
     if nine
-        && (m.memory.read_u32(p + 16)? != 0
+        && (!matches!(samples, 0 | 4)
+            || (samples != 0
+                && (m.memory.read_u32(p + 24)? != 1
+                    || m.memory.read_u32(p + 36)? != 0 && m.memory.read_u32(p + 40)? != 80))
             || m.memory.read_u32(p + 20)? != 0
             || m.memory.read_u32(p + 12)? > 1
             || !matches!(m.memory.read_u32(p + 8)?, 0 | 21..=26))
@@ -242,6 +250,7 @@ fn reset(m: &mut Machine, p: u32, nine: bool) -> Result<bool> {
     if nine {
         m.memory.write_u32(p + 12, 1)?;
     }
+    m.dx.render.samples = samples;
     m.replace_backbuffer(w, h)?;
     let r = &mut m.dx.render;
     r.api9 = nine;
@@ -371,7 +380,14 @@ pub(super) fn invoke(m: &mut Machine, kind: Interface, n: &str, a: &[u32]) -> Re
                 m.retain(h)?;
                 m.dx.render.creation.copy_from_slice(&a[1..5]);
             }
-            m.dx.render.device = m.give(if nine { Device9 } else { Device }, a[6])?;
+            let interface = if !nine {
+                Device
+            } else if m.dx.objects[&h].kind == D3d9Ex {
+                Device9Ex
+            } else {
+                Device9
+            };
+            m.dx.render.device = m.give(interface, a[6])?;
             if let Some(window) = m.gui.window.as_mut() {
                 let hwnd = window.hwnd;
                 window.visible = true;
@@ -698,7 +714,8 @@ fn draw(m: &mut Machine, n: &str, a: &[u32]) -> Result<u32> {
     if r.enabled {
         r.submit(cmd);
     }
-    if up {
+    // D3D9 must release the old binding before clearing the handle.
+    if up && !r.api9 {
         r.stream = (0, 0)
     }
     Ok(0)

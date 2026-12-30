@@ -2,6 +2,7 @@ mod abi;
 mod d3d;
 mod d3d9;
 mod ddraw;
+mod ex;
 mod resources;
 mod sound;
 use crate::{Machine, Result};
@@ -25,6 +26,12 @@ impl Interface {
             return true; // IDirect3DBaseTexture9
         }
         match self {
+            D3d9Ex => {
+                D3d9.supports(id) || id == 0x41721702fc690c408ff193a44df6861du128.to_be_bytes()
+            }
+            Device9Ex => {
+                Device9.supports(id) || id == 0xce108bb149265a40870f95f777d4313au128.to_be_bytes()
+            }
             D3d9 => id == 0xcacbbd81d4646d42ae8dad0147f4275cu128.to_be_bytes(),
             Device9 => id == 0x963b22d07abffd4392bda43b0d82b9ebu128.to_be_bytes(),
             Texture9 => id == 0x2712c385e53d004f9b3af11ac38c18b5u128.to_be_bytes(),
@@ -85,6 +92,7 @@ impl Default for DirectX {
 pub(crate) fn argc(dll: &str, name: &str) -> Option<u32> {
     match (dll, name) {
         ("d3d8.dll", "Direct3DCreate8") | ("d3d9.dll", "Direct3DCreate9") => Some(1),
+        ("d3d9.dll", "Direct3DCreate9Ex") => Some(2),
         ("ddraw.dll", "DirectDrawCreate") => Some(3),
         ("ddraw.dll", "DirectDrawCreateEx") => Some(4),
         ("dinput8.dll", "DirectInput8Create") => Some(5),
@@ -179,6 +187,17 @@ pub(crate) fn dispatch(m: &mut Machine, name: &str, args: &[u32]) -> Result<crat
 fn invoke(m: &mut Machine, name: &str, a: &[u32]) -> Result<u32> {
     let h = a[0];
     match name {
+        "Direct3DCreate9Ex" => {
+            if a[1] == 0 {
+                return Ok(INVALID);
+            }
+            m.memory.write_u32(a[1], 0)?;
+            if !matches!(h & 0x7fff_ffff, 31 | 32) {
+                return Ok(INVALID);
+            }
+            m.give(D3d9Ex, a[1])?;
+            return Ok(0);
+        }
         "Direct3DCreate9" => {
             return if matches!(h & 0x7fff_ffff, 31 | 32) {
                 m.object(D3d9)
@@ -302,6 +321,7 @@ fn invoke(m: &mut Machine, name: &str, a: &[u32]) -> Result<u32> {
         Draw1 | Draw | DdSurface | DdPalette | DdClipper => {
             return ddraw::invoke(m, kind, method, a)
         }
+        D3d9Ex | Device9Ex => return ex::invoke(m, kind, method, a),
         D3d9 | Device9 | Texture9 | Surface9 | Vertices9 | Indices9 => {
             return d3d9::invoke(m, kind, method, a)
         }
