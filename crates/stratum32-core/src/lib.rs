@@ -236,15 +236,9 @@ impl Machine {
         {
             self.wake_threads()?;
         }
-        if self.sched.has_waiters
-            && self
-                .sched
-                .threads
-                .get(&self.sched.active_tid)
-                .is_some_and(|t| t.wait.is_some())
-            && !self.switch_to_runnable()?
-        {
-            return Ok(State::Yield(Yield::Wait));
+        if self.sched.active_blocked() && !self.switch_to_runnable()? {
+            self.state = State::Yield(Yield::Wait);
+            return Ok(self.state);
         }
         self.state = State::Running;
         let ip = self.cpu.eip;
@@ -311,14 +305,7 @@ impl Machine {
             {
                 self.wake_threads()?;
             }
-            if self.sched.has_waiters
-                && self
-                    .sched
-                    .threads
-                    .get(&self.sched.active_tid)
-                    .is_some_and(|t| t.wait.is_some())
-                && !self.switch_to_runnable()?
-            {
+            if self.sched.active_blocked() && !self.switch_to_runnable()? {
                 self.state = State::Yield(Yield::Wait);
                 break;
             }
@@ -371,6 +358,9 @@ impl Machine {
     }
 
     fn retire(&mut self, count: u32) {
+        if !self.frames.is_empty() {
+            self.discard_unwound_handlers();
+        }
         let before = self.steps;
         self.steps += u64::from(count);
         // At the desktop rate a DirectDraw paint handler can take longer

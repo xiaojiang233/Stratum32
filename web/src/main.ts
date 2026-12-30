@@ -445,12 +445,15 @@ function advance(single: boolean) {
       if (!file) throw Error('Missing folder entry ' + path);
       loading = true;
       status('Reading ' + file.name);
-      file
+      const range = target.requested_range();
+      const source = range ? file.slice(range[0], range[0] + range[1]) : file;
+      source
         .arrayBuffer()
         .then((bytes) => {
           if (vm === target) {
-            target.mount(path, new Uint8Array(bytes));
-            message('info', 'Read ' + path + ' · ' + file.size + ' bytes');
+            if (range) target.supply_range(path, range[0], new Uint8Array(bytes));
+            else target.mount(path, new Uint8Array(bytes));
+            message('info', 'Read ' + path + (range ? ' @ ' + range[0] : '') + ' · ' + bytes.byteLength + ' bytes');
           }
         })
         .catch((e) => {
@@ -686,6 +689,24 @@ function openFiles(files: File[]) {
   return changeFiles(async () => {
     const programs = files.filter((f) => f.name.toLowerCase().endsWith('.exe'));
     if (programs.length > 1) throw Error('Select a single PE32 executable.');
+    // Additional archives selected after opening a folder must survive a
+    // launch from Explorer and Reset. Keep the File handles, not their contents.
+    if (!programs.length && mountedFolder) {
+      revokeNetwork();
+      for (const file of files) {
+        const key = root + file.name.toLowerCase();
+        if (vm && programKey) {
+          if (mountedFolder.files.has(key)) vm.mount(key, new Uint8Array(await file.arrayBuffer()));
+          else vm.defer_file(root + file.name, file.size);
+        }
+        mountedFolder.files.set(key, file);
+        mountedFolder.labels.set(key, file.name);
+        message('info', 'Mounted C:\\' + file.name);
+      }
+      renderFiles(program);
+      if (explorer.isOpen) explorer.update(folderItems(mountedFolder), mountedFolder.name);
+      return;
+    }
     const data = async (f: File) => ({ name: f.name, bytes: new Uint8Array(await f.arrayBuffer()) });
     const exe = programs.length ? await data(programs[0]) : program;
     if (!exe) throw Error('Include a PE32 executable.');
@@ -814,6 +835,7 @@ async function launchFolder(getFolder: () => Promise<MountedFolder>) {
     } else {
       revokeNetwork();
       mountedFolder = folder;
+      programKey = undefined;
       renderFiles(program);
       message(
         'info',

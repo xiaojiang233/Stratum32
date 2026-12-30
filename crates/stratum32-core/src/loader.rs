@@ -71,25 +71,59 @@ fn candidate_paths(m: &Machine, raw: &str) -> Vec<String> {
     out.push(normalize(&format!("{}/{name}", m.vfs.cwd)));
     out.push(normalize(&format!("C:/windows/system32/{name}")));
     out.push(normalize(&format!("C:/{name}")));
+    // Launchers commonly add their binary directory to the process PATH
+    // before loading a DLL whose import descriptors use bare file names.
+    if let Some(path) = m.win.env.get("PATH") {
+        for dir in path
+            .split(';')
+            .map(|d| d.trim().trim_matches('"'))
+            .filter(|d| !d.is_empty())
+        {
+            out.push(m.vfs.resolve(&format!("{dir}/{name}")));
+        }
+    }
     out.dedup();
     out
 }
 
-pub(crate) fn find_dll_path(m: &mut Machine, raw: &str) -> Option<String> {
+fn first_dll_path(m: &Machine, raw: &str) -> Option<String> {
     candidate_paths(m, raw)
         .into_iter()
         .find(|p| m.vfs.exists(p))
-        .filter(|p| m.vfs.files.contains_key(p) || m.vfs.has_pending(p))
+}
+
+pub(crate) fn find_dll_path(m: &mut Machine, raw: &str) -> Option<String> {
+    first_dll_path(m, raw).filter(|p| m.vfs.files.contains_key(p) || m.vfs.has_pending(p))
 }
 
 pub(crate) fn request_deferred_dll(m: &mut Machine, raw: &str) -> bool {
-    if m.win.loader.by_name(raw).is_some() {
+    if !m.vfs.has_deferred() {
         return false;
     }
-    candidate_paths(m, raw)
-        .into_iter()
-        .find(|p| m.vfs.exists(p))
-        .is_some_and(|p| m.vfs.request_if_deferred(&p))
+    // The browser can supply one file per yield. Walk the import graph before
+    // mapping anything so retries cannot leave data imports pointing at thunks
+    // or invoke a DLL initializer twice.
+    let mut pending = vec![raw.to_owned()];
+    let mut seen = BTreeSet::new();
+    while let Some(name) = pending.pop() {
+        let key = module_key(&name);
+        if hle::is_builtin_dll(&key) || m.win.loader.by_name(&key).is_some() || !seen.insert(key) {
+            continue;
+        }
+        let Some(path) = first_dll_path(m, &name) else {
+            continue;
+        };
+        if m.vfs.request_if_deferred(&path) {
+            return true;
+        }
+        if let Some(bytes) = m.vfs.files.get(&path) {
+            // The mapping pass remains responsible for reporting malformed images.
+            if let Ok(deps) = pe::dependencies(bytes) {
+                pending.extend(deps.into_iter().rev());
+            }
+        }
+    }
+    false
 }
 
 pub(crate) fn resolve_proc(
@@ -280,36 +314,29 @@ pub(crate) fn patch_crt_data(m: &mut Machine, base: u32, end: u32) -> Result<()>
         m.heap.free(data_page);
         return Ok(());
     }
-    let mut pos = base + imp_rva;
-    let imp_end = pos + imp_len;
-    while pos + 20 <= imp_end && pos < end {
-        let lookup = m.memory.read_u32(pos)?;
-        let name = m.memory.read_u32(pos + 12)?;
-        let iat = m.memory.read_u32(pos + 16)?;
-        if lookup == 0 && name == 0 && iat == 0 {
-            break;
-        }
-        let mut slot = base + iat;
-        while slot + 4 <= end {
-            let cur = m.memory.read_u32(slot)?;
-            if cur == 0 {
-                break;
-            }
-            if let Some(&(_, real_addr)) = thunks.iter().find(|&&(t, _)| t == cur) {
-                let page = slot & !(crate::memory::PAGE - 1);
-                let _ = m.memory.protect(
-                    page,
-                    crate::memory::PAGE,
-                    crate::memory::RW | crate::memory::EXEC,
-                );
-                m.memory.write_u32(slot, real_addr)?;
-            }
-            slot += 4;
-        }
-        pos += 20;
+    patch_iat(&mut m.memory, base, end, &thunks)
+}
+
+// An IAT may occupy read-only data. Only grant write access for the
+// loader write, preserving the original protection on both sides of a
+// possible page boundary. The caller already read the complete slot.
+fn write_iat_slot(mem: &mut crate::memory::Memory, slot: u32, value: u32) -> Result<()> {
+    let bytes = value.to_le_bytes();
+    let mut written = 0;
+    while written < bytes.len() {
+        let addr = slot + written as u32;
+        let page = addr & !(PAGE - 1);
+        let flags = mem.page_flags(addr).ok_or("invalid import page")?;
+        let count = (bytes.len() - written).min((page + PAGE - addr) as usize);
+        mem.protect(page, PAGE, flags | crate::memory::WRITE)?;
+        let result = mem.write(addr, &bytes[written..written + count]);
+        mem.protect(page, PAGE, flags)?;
+        result?;
+        written += count;
     }
     Ok(())
 }
+
 fn patch_iat(
     mem: &mut crate::memory::Memory,
     base: u32,
@@ -327,25 +354,26 @@ fn patch_iat(
     if imp_rva == 0 || imp_len == 0 {
         return Ok(());
     }
-    let mut pos = base + imp_rva;
-    let imp_end = pos + imp_len;
-    while pos + 20 <= imp_end && pos < end {
+    let mut pos = base.checked_add(imp_rva).ok_or("invalid import RVA")?;
+    let imp_end = pos
+        .checked_add(imp_len)
+        .filter(|&v| v <= end)
+        .ok_or("invalid import size")?;
+    while imp_end - pos >= 20 {
         let lookup = mem.read_u32(pos)?;
         let name = mem.read_u32(pos + 12)?;
         let iat = mem.read_u32(pos + 16)?;
         if lookup == 0 && name == 0 && iat == 0 {
             break;
         }
-        let mut slot = base + iat;
-        while slot + 4 <= end {
+        let mut slot = base.checked_add(iat).ok_or("invalid IAT RVA")?;
+        while end.saturating_sub(slot) >= 4 {
             let cur = mem.read_u32(slot)?;
             if cur == 0 {
                 break;
             }
             if let Some(&(_, real_va)) = patches.iter().find(|&&(ph, _)| ph == cur) {
-                let page = slot & !(PAGE - 1);
-                mem.protect(page, PAGE, crate::memory::RW | crate::memory::EXEC)?;
-                mem.write_u32(slot, real_va)?;
+                write_iat_slot(mem, slot, real_va)?;
             }
             slot += 4;
         }
@@ -379,7 +407,9 @@ fn finish_dll_init(m: &mut Machine, _call: &Call, result: u32) -> Result<InvokeO
 pub(crate) fn load_library(m: &mut Machine, raw: &str) -> Result<Action> {
     let key = module_key(raw);
     if hle::is_builtin_dll(&key) {
-        return m.imports.ensure_module(&key).map(Action::Return);
+        let handle = m.imports.ensure_module(&key)?;
+        m.memory.expose_builtin(handle);
+        return Ok(Action::Return(handle));
     }
     if let Some(md) = m.win.loader.modules.iter_mut().find(|md| md.name == key) {
         md.refs += 1;

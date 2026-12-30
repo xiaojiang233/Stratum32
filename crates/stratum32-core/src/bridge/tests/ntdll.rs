@@ -269,3 +269,90 @@ fn system_information_and_image_protection_roundtrip() {
     assert_eq!(m.memory.read_u32(old).unwrap(), 1);
     assert_eq!(m.memory.read_u16(image).unwrap(), 0x5a4d);
 }
+
+#[test]
+fn thread_priority_tracks_real_and_pseudo_handles_independently() {
+    let mut m = machine();
+    let worker = call(&mut m, "CreateThread", &[0, 0, 0x401000, 0, 0, 0]);
+    assert_eq!(call(&mut m, "GetThreadPriority", &[THREAD]), 0);
+    assert_eq!(call(&mut m, "SetThreadPriority", &[worker, u32::MAX]), 1);
+    assert_eq!(call(&mut m, "SetThreadPriority", &[THREAD, 2]), 1);
+    assert_eq!(call(&mut m, "GetThreadPriority", &[worker]), u32::MAX);
+    assert_eq!(call(&mut m, "GetThreadPriority", &[THREAD]), 2);
+    assert_eq!(call(&mut m, "SetThreadPriorityBoost", &[THREAD, 1]), 1);
+    assert_eq!(call(&mut m, "GetThreadPriorityBoost", &[THREAD, BUF]), 1);
+    assert_eq!(m.memory.read_u32(BUF).unwrap(), 1);
+    assert_eq!(call(&mut m, "GetThreadPriorityBoost", &[worker, BUF]), 1);
+    assert_eq!(m.memory.read_u32(BUF).unwrap(), 0);
+    assert_eq!(
+        nt(&mut m, "NtQueryInformationThread", &[worker, 0, BUF, 28, 0]),
+        0
+    );
+    assert_eq!(words(&m, BUF + 20), [7, 7]);
+    assert_eq!(call(&mut m, "SetThreadPriority", &[worker, 888]), 0);
+    assert_eq!(call(&mut m, "GetLastError", &[]), 87);
+    assert_eq!(call(&mut m, "CloseHandle", &[worker]), 1);
+    assert_eq!(call(&mut m, "GetThreadPriority", &[worker]), 0x7fff_ffff);
+    assert_eq!(call(&mut m, "GetLastError", &[]), 6);
+}
+
+#[test]
+fn suspend_count_controls_scheduling_and_preserves_context() {
+    use crate::thread::MAIN_TID;
+    let mut m = machine();
+    let worker = call(&mut m, "CreateThread", &[0, 0, 0x401000, 42, 4, BUF]);
+    let tid = m.memory.read_u32(BUF).unwrap();
+    assert!(!m.switch_to_runnable().unwrap());
+    assert_eq!(call(&mut m, "SuspendThread", &[worker]), 1);
+    assert_eq!(call(&mut m, "ResumeThread", &[worker]), 2);
+    assert!(!m.has_runnable_worker());
+    assert_eq!(call(&mut m, "ResumeThread", &[worker]), 1);
+    assert_eq!(call(&mut m, "ResumeThread", &[worker]), 0);
+    assert!(m.switch_to_runnable().unwrap());
+    assert_eq!((m.sched.active_tid, m.cpu.eip), (tid, 0x401000));
+    assert_eq!(call(&mut m, "SuspendThread", &[THREAD]), 0);
+    assert!(m.sched.active_blocked());
+    assert!(m.switch_to_runnable().unwrap());
+    assert_eq!(m.sched.active_tid, MAIN_TID);
+    assert!(!m.switch_to_runnable().unwrap());
+    assert_eq!(call(&mut m, "ResumeThread", &[worker]), 1);
+    assert!(m.switch_to_runnable().unwrap());
+    assert_eq!((m.sched.active_tid, m.cpu.eip), (tid, 0x1234));
+    assert_eq!(call(&mut m, "ResumeThread", &[0]), u32::MAX);
+    assert_eq!(call(&mut m, "GetLastError", &[]), 6);
+    assert_eq!(call(&mut m, "GetExitCodeThread", &[worker, BUF]), 1);
+    assert_eq!(m.memory.read_u32(BUF).unwrap(), 259);
+    m.cpu.push(&mut m.memory, 42).unwrap();
+    m.cpu.push(&mut m.memory, 0xdeadbeef).unwrap();
+    m.cpu.eip = m.imports.bind("kernel32.dll", "ExitThread").unwrap();
+    m.step().unwrap();
+    assert_eq!(m.sched.active_tid, MAIN_TID);
+    assert_eq!(call(&mut m, "GetExitCodeThread", &[worker, BUF]), 1);
+    assert_eq!(m.memory.read_u32(BUF).unwrap(), 42);
+    assert!(!m.switch_to_runnable().unwrap());
+}
+
+#[test]
+fn duplicate_current_thread_has_independent_lifetime_and_shared_priority() {
+    let mut m = machine();
+    let args = [PROCESS, THREAD, PROCESS, BUF, 0, 0, 2];
+    assert_eq!(call(&mut m, "DuplicateHandle", &args), 1);
+    let first = m.memory.read_u32(BUF).unwrap();
+    assert_ne!(first, THREAD);
+    assert_eq!(call(&mut m, "SetThreadPriority", &[first, 1]), 1);
+    assert_eq!(call(&mut m, "GetThreadPriority", &[THREAD]), 1);
+    assert_eq!(
+        call(
+            &mut m,
+            "DuplicateHandle",
+            &[PROCESS, first, PROCESS, BUF, 0, 0, 3]
+        ),
+        1
+    );
+    let second = m.memory.read_u32(BUF).unwrap();
+    assert_ne!(first, second);
+    assert_eq!(call(&mut m, "CloseHandle", &[first]), 0);
+    assert_eq!(call(&mut m, "GetThreadPriority", &[second]), 1);
+    assert_eq!(call(&mut m, "CloseHandle", &[second]), 1);
+    assert_eq!(call(&mut m, "GetThreadPriority", &[THREAD]), 1);
+}

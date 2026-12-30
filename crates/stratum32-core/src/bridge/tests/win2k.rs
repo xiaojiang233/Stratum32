@@ -787,6 +787,91 @@ fn file_pointer_ex_and_handle_metadata_preserve_position_on_failure() {
 }
 
 #[test]
+fn dll_load_waits_for_transitive_imports_on_guest_path_before_binding_data() {
+    let mut m = machine();
+    let p = call(&mut m, "VirtualAlloc", &[0, 4096, 0x3000, 4]);
+    m.memory
+        .write(p, b"Path\0C:\\missing;\"C:\\My Libs\";\0")
+        .unwrap();
+    assert_eq!(call(&mut m, "SetEnvironmentVariableA", &[p, p + 5]), 1);
+    let root = "c:/游戏/bin/engine.dll";
+    let child = "c:/my libs/child.dll";
+    let data = "c:/my libs/state.dll";
+    for path in [root, child, data] {
+        m.vfs.defer(path);
+    }
+    // Use an ordinal import whose IAT is in a read-only section. The last
+    // DLL exports a data address that callers dereference without a call.
+    let importer = |name: &[u8]| {
+        let mut dll = build_mini_dll(0x1000_0000);
+        for (offset, word) in [
+            (0x98 + 104, 0x2100u32),
+            (0x98 + 108, 40),
+            (0x210c, 0x2140),
+            (0x2110, 0x2180),
+            (0x2180, 0x8000_000b),
+        ] {
+            dll[offset..offset + 4].copy_from_slice(&word.to_le_bytes());
+        }
+        dll[0x2140..0x2140 + name.len()].copy_from_slice(name);
+        dll
+    };
+    let mut state = build_mini_dll(0x1000_0000);
+    state[0x202c..0x2030].copy_from_slice(&0x1100u32.to_le_bytes());
+    for (path, dll) in [
+        (root, importer(b"child.dll")),
+        (child, importer(b"state.dll")),
+        (data, state),
+    ] {
+        assert!(matches!(
+            crate::loader::load_library(&mut m, r"bin\engine").unwrap(),
+            Action::Wait
+        ));
+        assert_eq!(m.vfs.request(), Some(path));
+        assert!(m.win.loader.modules.is_empty());
+        assert!(m.win.loader.pending_init.is_empty());
+        m.vfs.mount(path, dll);
+    }
+    m.memory.write(p, b"bin\\engine\0").unwrap();
+    let base = call_dll(&mut m, "kernel32.dll", "LoadLibraryA", &[p]);
+    let dep = m.win.loader.by_name("child.dll").unwrap().base;
+    let state = m.win.loader.by_name("state.dll").unwrap().base;
+    assert_eq!(m.win.loader.modules.len(), 3);
+    assert_eq!(m.memory.read_u32(base + 0x2180).unwrap(), dep + 0x1030);
+    assert_eq!(m.memory.read_u32(dep + 0x2180).unwrap(), state + 0x1100);
+    for dll in [base, dep, state] {
+        assert_eq!(m.memory.read_u32(dll + 0x1100).unwrap(), 0x55aa_1234);
+        assert_eq!(m.memory.page_flags(dll + 0x2180), Some(crate::memory::READ));
+        assert!(m.memory.write_u32(dll + 0x2180, 0).is_err());
+    }
+}
+
+#[test]
+fn environment_blocks_are_sorted_terminated_snapshots_and_debugger_flag_uses_peb() {
+    let mut m = machine();
+    let empty = call(&mut m, "GetEnvironmentStringsW", &[]);
+    assert_eq!(m.memory.read_u32(empty).unwrap(), 0);
+    assert_eq!(call(&mut m, "FreeEnvironmentStringsW", &[empty]), 1);
+    let p = call(&mut m, "VirtualAlloc", &[0, 4096, 0x3000, 4]);
+    m.memory.write(p, b"Path\0C:\\bin\0").unwrap();
+    assert_eq!(call(&mut m, "SetEnvironmentVariableA", &[p, p + 5]), 1);
+    m.win.env.insert("APP".into(), "東京".into());
+    let wide = call(&mut m, "GetEnvironmentStringsW", &[]);
+    let narrow = call(&mut m, "GetEnvironmentStrings", &[]);
+    assert_eq!(call(&mut m, "SetEnvironmentVariableA", &[p, 0]), 1);
+    let snapshot = "APP=東京\0PATH=C:\\bin\0\0";
+    let utf16: Vec<_> = snapshot.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    let ansi = encoding_rs::SHIFT_JIS.encode(snapshot).0;
+    assert_eq!(m.memory.bytes(wide, utf16.len()).unwrap(), utf16);
+    assert_eq!(m.memory.bytes(narrow, ansi.len()).unwrap(), &*ansi);
+    assert_eq!(call(&mut m, "FreeEnvironmentStringsW", &[wide]), 1);
+    assert_eq!(call(&mut m, "FreeEnvironmentStringsA", &[narrow]), 1);
+    assert_eq!(call(&mut m, "IsDebuggerPresent", &[]), 0);
+    m.memory.write_u8(crate::runtime::PEB + 2, 1).unwrap();
+    assert_eq!(call(&mut m, "IsDebuggerPresent", &[]), 1);
+}
+
+#[test]
 fn relative_library_paths_and_premounted_thunks_resolve_the_guest_module() {
     let mut m = machine();
     let p = call(&mut m, "VirtualAlloc", &[0, 4096, 0x3000, 4]);
@@ -904,4 +989,137 @@ fn registered_com_factory_uses_guest_iunknown_and_balances_references() {
     assert_eq!(activate(&mut m, 7), 0x80040154);
     assert_eq!(ole(&mut m, "CoRevokeClassObject", &[token]), 0);
     assert_eq!(m.memory.read_u32(obj + 4).unwrap(), 1);
+}
+
+#[test]
+fn streamed_reads_yield_before_retirement_and_respect_eof_and_guest_permissions() {
+    let mut m = machine();
+    let p = call(&mut m, "VirtualAlloc", &[0, 4096, 0x3000, 4]);
+    let path = "c:/huge.dat";
+    let size = 0x5000_0000;
+    m.vfs.enable_range_reads();
+    m.vfs.defer(path);
+    m.vfs.note_file_size(path, size as u64);
+    m.memory.write(p, b"C:\\huge.dat\0").unwrap();
+    let file = call(&mut m, "CreateFileA", &[p, 0x8000_0000, 3, 0, 3, 0, 0]);
+    assert_ne!(file, u32::MAX);
+    assert_eq!(m.vfs.request(), None);
+    assert_eq!(call(&mut m, "GetFileSize", &[file, 0]), size);
+    assert_eq!(
+        call(&mut m, "SetFilePointer", &[file, (-8i32) as u32, 0, 2]),
+        size - 8
+    );
+
+    let out = p + 32;
+    let buf = p + 64;
+    m.memory.write_u32(out, 0xdead_beef).unwrap();
+    let sp = m.cpu.regs[ESP];
+    for arg in [0, out, 4, buf, file, 0x1234] {
+        m.cpu.push(&mut m.memory, arg).unwrap();
+    }
+    m.cpu.eip = m.imports.bind("kernel32.dll", "ReadFile").unwrap();
+    let before = (m.steps, m.cpu.eip, m.cpu.regs[ESP]);
+    assert_eq!(m.step().unwrap(), State::Yield(crate::Yield::Message));
+    assert_eq!(before, (m.steps, m.cpu.eip, m.cpu.regs[ESP]));
+    assert_eq!(m.memory.read_u32(out).unwrap(), 0xdead_beef);
+    assert_eq!(m.vfs.request(), Some(path));
+    assert_eq!(m.vfs.requested_range(), Some((size - 8, 8)));
+    assert!(m.vfs.supply_range(path, 0, vec![0; 8]).is_err());
+    assert!(m.vfs.supply_range(path, size - 8, vec![0; 7]).is_err());
+    m.vfs
+        .supply_range(path, size - 8, b"abcdefgh".to_vec())
+        .unwrap();
+    m.step().unwrap();
+    assert_eq!(
+        (m.cpu.eip, m.cpu.regs[ESP], m.cpu.regs[EAX]),
+        (0x1234, sp, 1)
+    );
+    assert_eq!(m.memory.read_u32(out).unwrap(), 4);
+    assert_eq!(m.memory.bytes(buf, 4).unwrap(), b"abcd");
+    assert_eq!(call(&mut m, "ReadFile", &[file, buf, 100, out, 0]), 1);
+    assert_eq!(m.memory.read_u32(out).unwrap(), 4);
+    assert_eq!(m.memory.bytes(buf, 4).unwrap(), b"efgh");
+    assert_eq!(call(&mut m, "ReadFile", &[file, buf, 100, out, 0]), 1);
+    assert_eq!(m.memory.read_u32(out).unwrap(), 0);
+    assert_eq!(m.vfs.request(), None);
+    assert!(m.vfs.get(path).is_none());
+
+    assert_eq!(call(&mut m, "SetFilePointer", &[file, 12, 0, 0]), 12);
+    let symbol = Symbol {
+        dll: "kernel32.dll".into(),
+        name: "ReadFile".into(),
+    };
+    assert!(crate::hle::invoke(&mut m, &symbol, &[file, 0, 5, out, 0]).is_err());
+    assert_eq!(m.vfs.request(), None);
+    assert!(matches!(
+        crate::hle::invoke(&mut m, &symbol, &[file, buf, 5, out, 0]).unwrap(),
+        Action::Wait
+    ));
+    assert_eq!(m.vfs.requested_range(), Some((12, 2 << 20)));
+}
+
+#[test]
+fn exchange_add_returns_old_value_and_wraps() {
+    let mut m = machine();
+    let p = call(&mut m, "VirtualAlloc", &[0, 4096, 0x3000, 4]);
+    m.memory.write_u32(p, u32::MAX).unwrap();
+    assert_eq!(call(&mut m, "InterlockedExchangeAdd", &[p, 2]), u32::MAX);
+    assert_eq!(m.memory.read_u32(p).unwrap(), 1);
+    for name in ["AVIFileInit", "AVIFileInit", "AVIFileExit", "AVIFileExit"] {
+        call_dll(&mut m, "avifil32.dll", name, &[]);
+    }
+}
+
+#[test]
+fn builtin_handles_expose_only_a_read_only_pe_header() {
+    let mut m = machine();
+    let p = call(&mut m, "VirtualAlloc", &[0, 4096, 0x3000, 4]);
+    for (api, dll) in [
+        ("GetModuleHandleA", "KERNEL32"),
+        ("LoadLibraryA", "user32.dll"),
+    ] {
+        m.memory.write(p, format!("{dll}\0").as_bytes()).unwrap();
+        let handle = call(&mut m, api, &[p]);
+        assert_ne!(handle, 0);
+        assert_eq!(m.memory.bytes(handle, 2).unwrap(), b"MZ");
+        let pe = handle + m.memory.read_u32(handle + 0x3c).unwrap();
+        assert_eq!(m.memory.bytes(pe, 4).unwrap(), b"PE\0\0");
+        assert_eq!(m.memory.read_u32(pe + 24 + 28).unwrap(), handle);
+        assert_eq!(m.memory.read_u32(pe + 0x74).unwrap(), 16);
+        assert_eq!(m.memory.read_u32(pe + 0x78).unwrap(), 0);
+        assert_eq!(call(&mut m, "VirtualQuery", &[handle, p, 28]), 28);
+        assert_eq!(m.memory.read_u32(p + 20).unwrap(), 2);
+        assert_eq!(m.memory.read_u32(p + 24).unwrap(), 0x1000000);
+        assert!(m.memory.write_u32(handle, 0).is_err());
+        assert!(m.memory.fetch(handle).is_err());
+        assert!(m.memory.read_u32(handle + 4094).is_err());
+        assert!(m.memory.read_u8(handle + 4096).is_err());
+    }
+}
+
+#[test]
+fn keyboard_layout_scan_codes_and_extended_modifiers() {
+    let mut m = machine();
+    let p = call(&mut m, "VirtualAlloc", &[0, 4096, 0x3000, 4]);
+    m.memory.write(p, b"00000409\0").unwrap();
+    let layout = call_dll(&mut m, "user32.dll", "LoadKeyboardLayoutA", &[p, 0]);
+    assert_eq!(layout, 0x04090409);
+    for (code, mode, expected) in [
+        (0x57, 0, 0x11),
+        (0x11, 1, 0x57),
+        (0x36, 3, 0xa1),
+        (0x36, 1, 0x10),
+        (0xe01d, 3, 0xa3),
+        (0xbd, 2, 45),
+    ] {
+        assert_eq!(
+            call_dll(
+                &mut m,
+                "user32.dll",
+                "MapVirtualKeyExA",
+                &[code, mode, layout]
+            ),
+            expected
+        );
+    }
 }

@@ -68,6 +68,7 @@ export async function dropped(items: FileSystemEntry[]) {
 }
 
 export function mountFolder(vm: Emulator, folder: MountedFolder) {
+  vm.enable_range_reads();
   for (const [path,file] of folder.files) {
     const display = folder.labels.get(path);
     vm.defer_file(display ? root + display : path, file.size);

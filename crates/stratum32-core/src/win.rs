@@ -90,8 +90,7 @@ pub(crate) struct Process {
     pub pending_spawn: Option<(String, String, u32, bool)>,
     pub com_stack: Vec<ComActivation>,
     pub class_objects: std::collections::BTreeMap<u32, ClassObject>,
-    pub enum_child_queue: Vec<u32>,
-    pub enum_child_param: u32,
+    pub window_enums: std::collections::BTreeMap<(u32, usize), std::vec::IntoIter<u32>>,
 }
 
 impl Default for Process {
@@ -130,8 +129,7 @@ impl Default for Process {
             pending_spawn: None,
             com_stack: Default::default(),
             class_objects: Default::default(),
-            enum_child_queue: Default::default(),
-            enum_child_param: 0,
+            window_enums: Default::default(),
         }
     }
 }
@@ -232,6 +230,7 @@ pub fn argc(n: &str) -> Option<u32> {
         | "GetCurrentProcessId"
         | "GetCurrentProcess"
         | "GetEnvironmentStringsW"
+        | "GetEnvironmentStringsA"
         | "GetEnvironmentStrings" => 0,
         "GetVersionExA"
         | "GetStartupInfoA"
@@ -410,10 +409,10 @@ pub fn invoke(m: &mut Machine, n: &str, a: &[u32]) -> Result<u32> {
             })
         }
         "CreateThread" => {
-            if a[4] & 4 != 0 {
-                return Err("CREATE_SUSPENDED unsupported".into());
-            }
             let tid = m.spawn_thread(a[1], a[2], a[3])?;
+            if a[4] & 4 != 0 {
+                m.sched.threads.get_mut(&tid).unwrap().suspend_count = 1;
+            }
             if a[5] != 0 {
                 m.memory.write_u32(a[5], tid)?;
             }
@@ -592,7 +591,37 @@ pub fn invoke(m: &mut Machine, n: &str, a: &[u32]) -> Result<u32> {
             mem.write_u32(h + 12, (depth != 0) as u32)?;
             0
         }
-        "GetEnvironmentStringsW" | "GetEnvironmentStrings" => m.heap.alloc(mem, 4, true)?,
+        "GetEnvironmentStringsW" | "GetEnvironmentStringsA" | "GetEnvironmentStrings" => {
+            // A DLL's CRT takes its own snapshot, including changes made by the EXE.
+            let mut block = String::new();
+            for (key, value) in &m.win.env {
+                block.push_str(key);
+                block.push('=');
+                block.push_str(value);
+                block.push('\0');
+            }
+            if block.is_empty() {
+                block.push('\0');
+            }
+            block.push('\0');
+            let bytes: Vec<u8> = if n.ends_with('W') {
+                block.encode_utf16().flat_map(u16::to_le_bytes).collect()
+            } else {
+                encoding_rs::SHIFT_JIS.encode(&block).0.into_owned()
+            };
+            let ptr = m.heap.alloc(
+                mem,
+                bytes
+                    .len()
+                    .try_into()
+                    .map_err(|_| "environment too large")?,
+                false,
+            )?;
+            if ptr != 0 {
+                mem.write(ptr, &bytes)?;
+            }
+            ptr
+        }
         "FreeEnvironmentStringsW" | "FreeEnvironmentStringsA" => m.heap.free(h) as u32,
         "SetUnhandledExceptionFilter" => std::mem::replace(&mut m.win.filter, h),
         "IsBadReadPtr" => mem.bytes(h, a[1] as usize).is_err() as u32,

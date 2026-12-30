@@ -108,6 +108,7 @@ pub(crate) enum InvokeOutcome {
 
 pub(crate) enum Action {
     Return(u32),
+    ExitThread(u32),
     Raise,
     Wait,
     Block {
@@ -190,6 +191,22 @@ impl Machine {
         self.cpu.eip = addr;
         self.state = State::Running;
         Ok(())
+    }
+
+    // A guest SEH handler can transfer to a catch block by restoring ESP
+    // and jumping, without ever returning to GUEST_RETURN. That discards
+    // its synthetic call frame, not the surrounding Win32 callback.
+    pub(crate) fn discard_unwound_handlers(&mut self) {
+        if self.cpu.eip == GUEST_RETURN {
+            return;
+        }
+        while self.frames.last().is_some_and(|f| {
+            matches!(f.resume, Some(Resume::Handler(_))) && self.cpu.regs[ESP] >= f.saved.regs[ESP]
+        }) {
+            if let Some(Resume::Handler(exception)) = self.frames.pop().unwrap().resume {
+                self.heap.free(exception.record);
+            }
+        }
     }
 
     pub(crate) fn finish_guest(&mut self) -> Result<()> {
@@ -303,6 +320,10 @@ impl Machine {
             next_sp,
         };
         match action {
+            Action::ExitThread(code) => {
+                self.complete_call(call, code);
+                return self.exit_current_thread();
+            }
             Action::Raise => return seh::raise(self, call),
             Action::Return(value) => self.complete_call(call, value),
             // Retry the same thunk with its original arguments once a message matches.

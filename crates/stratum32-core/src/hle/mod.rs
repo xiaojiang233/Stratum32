@@ -40,6 +40,7 @@ pub(crate) fn is_builtin_dll(name: &str) -> bool {
             | "oleaut32.dll"
             | "wininet.dll"
             | "winmm.dll"
+            | "avifil32.dll"
             | "version.dll"
             | "ws2_32.dll"
             | "wsock32.dll"
@@ -57,6 +58,9 @@ pub(crate) fn signature(s: &Symbol) -> Option<(Abi, u32)> {
         return Some((Abi::Stdcall, n));
     }
     match s.dll.as_str() {
+        "avifil32.dll" if matches!(s.name.as_str(), "AVIFileInit" | "AVIFileExit") => {
+            Some((Abi::Stdcall, 0))
+        }
         "advapi32.dll" => advapi32::argc(&s.name).map(|n| (Abi::Stdcall, n)),
         "d3d9.dll" | "d3d8.dll" | "ddraw.dll" | "dinput8.dll" | "dsound.dll" => {
             crate::dx::argc(&s.dll, &s.name).map(|n| (Abi::Stdcall, n))
@@ -89,6 +93,14 @@ pub(crate) fn signature(s: &Symbol) -> Option<(Abi, u32)> {
 }
 
 pub(crate) fn invoke(m: &mut Machine, s: &Symbol, args: &[u32]) -> Result<Action> {
+    if s.dll == "gdi32.dll" && s.name.starts_with("AddFontResource") && args[0] != 0 {
+        let name = m.memory.string(args[0], s.name.ends_with('W'))?;
+        let path = m.vfs.resolve(&name);
+        if m.vfs.request_if_deferred(&path) {
+            return Ok(Action::Wait);
+        }
+        m.vfs.materialize(&path)?;
+    }
     if (s.dll == "kernel32.dll"
         && matches!(
             s.name.as_str(),
@@ -107,12 +119,53 @@ pub(crate) fn invoke(m: &mut Machine, s: &Symbol, args: &[u32]) -> Result<Action
             crate::win::ansi(m, args[0])?
         };
         let metadata = s.name.starts_with("GetFileAttributesEx");
-        if !metadata || m.vfs.file_size(&m.vfs.resolve(&path)).is_none() {
+        let resolved = m.vfs.resolve(&path);
+        let stream = matches!(s.name.as_str(), "CreateFileA" | "CreateFileW")
+            && args[1] == 0x8000_0000
+            && args[4] == 3
+            && m.vfs.can_stream(&resolved);
+        if !stream && (!metadata || m.vfs.file_size(&resolved).is_none()) {
             if m.vfs.request_if_deferred(&path) {
                 return Ok(Action::Wait);
             }
             if metadata {
-                m.vfs.materialize(&m.vfs.resolve(&path))?;
+                m.vfs.materialize(&resolved)?;
+            }
+        }
+    }
+    if s.dll == "kernel32.dll"
+        && matches!(
+            s.name.as_str(),
+            "ReadFile" | "_lread" | "_hread" | "CreateFileMappingA" | "CreateFileMappingW"
+        )
+    {
+        if let Some(crate::vfs::Handle::File {
+            path,
+            offset,
+            readable: true,
+            ..
+        }) = m.handles.table.get(&args[0])
+        {
+            if m.vfs.can_stream(path) {
+                if s.name.starts_with("CreateFileMapping") {
+                    // Mapping needs a stable backing store.
+                    if m.vfs.request_if_deferred(path) {
+                        return Ok(Action::Wait);
+                    }
+                } else if s.name != "ReadFile" || args[4] == 0 {
+                    let remaining = m
+                        .vfs
+                        .file_size(path)
+                        .unwrap()
+                        .saturating_sub((*offset).into());
+                    let count = remaining.min(args[2].into()) as u32;
+                    if count != 0 {
+                        m.memory.check_write(args[1], count as usize)?;
+                        if m.vfs.request_read(path, *offset, count) {
+                            return Ok(Action::Wait);
+                        }
+                    }
+                }
             }
         }
     }
@@ -120,9 +173,23 @@ pub(crate) fn invoke(m: &mut Machine, s: &Symbol, args: &[u32]) -> Result<Action
         return crate::dx::gl::invoke(m, &s.name, args).map(Action::Return);
     }
     match s.dll.as_str() {
+        "avifil32.dll" => {
+            let refs = &mut m.win.mmio.avi_refs;
+            *refs = match s.name.as_str() {
+                "AVIFileInit" => refs.saturating_add(1),
+                "AVIFileExit" => refs.saturating_sub(1),
+                _ => return Err(format!("unimplemented AVIFIL32 call {}", s.name)),
+            };
+            Ok(Action::Return(0))
+        }
         "advapi32.dll" => advapi32::invoke(m, &s.name, args).map(Action::Return),
         "d3d9.dll" | "d3d8.dll" | "ddraw.dll" | "dinput8.dll" | "dsound.dll" => {
             crate::dx::dispatch(m, &s.name, args)
+        }
+        "kernel32.dll"
+            if s.name == "ExitThread" && m.sched.active_tid != crate::thread::MAIN_TID =>
+        {
+            Ok(Action::ExitThread(args[0]))
         }
         "kernel32.dll" if s.name == "RaiseException" => Ok(Action::Raise),
         "kernel32.dll" if s.name == "Sleep" && !m.sched.threads.is_empty() && args[0] > 0 => {

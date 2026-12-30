@@ -25,6 +25,7 @@ pub(crate) struct MmioFile {
 
 #[derive(Default)]
 pub(crate) struct WinMm {
+    pub(super) avi_refs: u32,
     next: u32,
     files: BTreeMap<u32, MmioFile>,
     midi: midi::Midi,

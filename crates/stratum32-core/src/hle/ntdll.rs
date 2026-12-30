@@ -157,12 +157,19 @@ fn native(m: &mut Machine, op: &str, a: &[u32]) -> Result<u32> {
                     thread.exited.unwrap_or(PENDING),
                 )
             };
+            let local_id = if a[0] == CURRENT_THREAD {
+                m.sched.active_tid
+            } else {
+                tid
+            };
+            let relative = m.sched.priorities.get(&local_id).map_or(0, |p| p.relative);
+            let priority = (8 + relative).clamp(1, 15) as u32;
             // THREAD_BASIC_INFORMATION: ExitStatus, TebBaseAddress, CLIENT_ID,
             // affinity, dynamic priority and base priority.
             query(
                 &mut m.memory,
                 &a[2..],
-                &[status, teb, m.win.pid, tid, 1, 8, 8],
+                &[status, teb, m.win.pid, tid, 1, priority, priority],
                 true,
             )
         }
@@ -347,6 +354,9 @@ pub(super) fn committed_protection(m: &Machine, base: u32, len: u32) -> Option<u
 /// MEMORY_BASIC_INFORMATION (x86), shared with kernel32!VirtualQuery.
 pub(super) fn basic_info(m: &Machine, addr: u32) -> Option<[u32; 7]> {
     let base = addr & !(PAGE - 1);
+    if m.memory.is_builtin_header(base) {
+        return Some([base, base, 2, PAGE, 0x1000, 2, 0x1000000]); // MEM_IMAGE
+    }
     if base == KUSER_SHARED_DATA {
         return Some([base, base, 2, PAGE, 0x1000, 2, 0x20000]);
     }

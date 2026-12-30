@@ -257,6 +257,13 @@ fn command_line_module_lookup_and_clock() {
         proc,
         m.imports.bind("kernel32.dll", "GetTickCount").unwrap()
     );
+    m.memory.write(p, b"MissingOptionalExport\0").unwrap();
+    assert_eq!(call(&mut m, "GetProcAddress", &[dll, p]), 0);
+    assert_eq!(call(&mut m, "GetLastError", &[]), 127);
+    assert!(m
+        .imports
+        .find("kernel32.dll", "MissingOptionalExport")
+        .is_none());
     call(&mut m, "Sleep", &[50]);
     assert_eq!(m.state(), State::Yield(crate::Yield::Sleep(50)));
     assert_eq!(call(&mut m, "GetTickCount", &[]), 50);
@@ -360,4 +367,40 @@ fn guest_memory_setting_controls_real_allocations_and_status() {
     assert_eq!(call(&mut m, "VirtualFree", &[ptr, 0, 0x8000]), 1);
     call(&mut m, "GlobalMemoryStatus", &[p]);
     assert_eq!(m.memory.read_u32(p + 12).unwrap(), free);
+}
+
+#[test]
+fn nonlocal_seh_exit_releases_only_abandoned_frames() {
+    let mut m = machine();
+    let p = call(&mut m, "VirtualAlloc", &[0, 4096, 0x3000, 0x40]);
+    // The outer host callback remains live. Simulate a guest catch transfer
+    // with MOV ESP,[ESP+8] (establisher frame), JMP +0 instead of RET.
+    m.memory
+        .write(p, &[0x8b, 0x64, 0x24, 8, 0xeb, 0, 0x90])
+        .unwrap();
+    m.call_guest(p + 6, &[], Abi::Stdcall).unwrap();
+    let sp = m.cpu.regs[ESP] - 8;
+    m.cpu.regs[ESP] = sp;
+    m.memory.write_u32(crate::runtime::TEB, sp).unwrap();
+    m.memory.write_u32(sp, u32::MAX).unwrap();
+    m.memory.write_u32(sp + 4, p).unwrap();
+    let raise = m.imports.bind("kernel32.dll", "RaiseException").unwrap();
+    let before = m.heap.available();
+    for i in 0..80 {
+        for arg in [0, 0, 1, 0xe06d7363, 0x401000] {
+            m.cpu.push(&mut m.memory, arg).unwrap();
+        }
+        m.cpu.eip = raise;
+        m.step().unwrap();
+        assert_eq!(m.frames.len(), 2);
+        if i % 2 == 0 {
+            m.run_slice(2).unwrap();
+        } else {
+            m.step().unwrap();
+            m.step().unwrap();
+        }
+        assert_eq!((m.cpu.eip, m.cpu.regs[ESP]), (p + 6, sp));
+        assert_eq!(m.frames.len(), 1);
+        assert_eq!(m.heap.available(), before);
+    }
 }

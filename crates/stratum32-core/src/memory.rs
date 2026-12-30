@@ -39,6 +39,7 @@ pub struct Memory {
     data: Vec<u8>,
     pages: Vec<u8>,
     kuser: Box<[u8; PAGE as usize]>,
+    module_headers: std::collections::BTreeMap<u32, Box<[u8; PAGE as usize]>>,
     code_gen: u64,
     // A backend may be reused with a different memory at the same generation.
     #[cfg(target_arch = "wasm32")]
@@ -72,6 +73,7 @@ impl Memory {
             data,
             pages: vec![0; size / PAGE as usize],
             kuser: build_kuser_shared_data(),
+            module_headers: Default::default(),
             code_gen: 1,
             #[cfg(target_arch = "wasm32")]
             identity: std::sync::Arc::new(()),
@@ -132,7 +134,51 @@ impl Memory {
         Ok(())
     }
 
+    // Built-in HMODULEs live outside the linear guest arena. Some CRTs read
+    // the NT headers directly to check for a PE data directory. Only the
+    // header page is mapped; it has no code or regular export directory.
+    pub(crate) fn expose_builtin(&mut self, base: u32) {
+        self.module_headers.entry(base).or_insert_with(|| {
+            let mut header = Box::new([0; PAGE as usize]);
+            header[..2].copy_from_slice(b"MZ");
+            header[0x3c..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+            header[0x80..0x84].copy_from_slice(b"PE\0\0");
+            header[0x84..0x86].copy_from_slice(&0x14cu16.to_le_bytes()); // i386
+            header[0x94..0x96].copy_from_slice(&224u16.to_le_bytes());
+            header[0x96..0x98].copy_from_slice(&0x2102u16.to_le_bytes());
+            let opt = &mut header[0x98..];
+            opt[..2].copy_from_slice(&0x10bu16.to_le_bytes());
+            opt[28..32].copy_from_slice(&base.to_le_bytes());
+            opt[32..36].copy_from_slice(&PAGE.to_le_bytes());
+            opt[36..40].copy_from_slice(&512u32.to_le_bytes());
+            opt[40..42].copy_from_slice(&5u16.to_le_bytes());
+            opt[48..50].copy_from_slice(&4u16.to_le_bytes());
+            opt[56..60].copy_from_slice(&PAGE.to_le_bytes());
+            opt[60..64].copy_from_slice(&PAGE.to_le_bytes());
+            opt[68..70].copy_from_slice(&2u16.to_le_bytes());
+            opt[92..96].copy_from_slice(&16u32.to_le_bytes());
+            header
+        });
+    }
+
+    pub(crate) fn is_builtin_header(&self, base: u32) -> bool {
+        self.module_headers.contains_key(&base)
+    }
+
     pub fn bytes(&self, addr: u32, len: usize) -> Result<&[u8]> {
+        if addr >= 0x7000_0000 {
+            let base = addr & !(PAGE - 1);
+            if let Some(header) = self.module_headers.get(&base) {
+                let off = (addr - base) as usize;
+                if let Some(bytes) = header.get(off..off.saturating_add(len)) {
+                    return Ok(bytes);
+                }
+                return Err(format!(
+                    "access violation at {:#010x}, required {READ:#x}",
+                    base + PAGE
+                ));
+            }
+        }
         if addr >= KUSER_SHARED_DATA {
             if let Some(off) = addr.checked_sub(KUSER_SHARED_DATA).map(|o| o as usize) {
                 if let Some(end) = off.checked_add(len).filter(|&e| e <= PAGE as usize) {
@@ -141,6 +187,10 @@ impl Memory {
             }
         }
         Ok(&self.data[self.range(addr, len, READ)?])
+    }
+
+    pub(crate) fn check_write(&self, addr: u32, len: usize) -> Result<()> {
+        self.range(addr, len, WRITE).map(|_| ())
     }
 
     pub fn bytes_mut(&mut self, addr: u32, len: usize) -> Result<&mut [u8]> {

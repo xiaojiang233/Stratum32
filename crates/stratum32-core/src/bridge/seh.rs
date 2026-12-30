@@ -17,7 +17,7 @@ pub(super) struct Exception {
     code: u32,
     flags: u32,
     fault_ip: u32,
-    record: u32,
+    pub(super) record: u32,
     registration: u32,
     depth: u32,
 }

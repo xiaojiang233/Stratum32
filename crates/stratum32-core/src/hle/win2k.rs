@@ -21,6 +21,7 @@ pub(crate) struct MappedView {
 pub(crate) fn argc(n: &str) -> Option<u32> {
     Some(match n {
         "GetVersion"
+        | "IsDebuggerPresent"
         | "GetSystemDefaultLCID"
         | "GetUserDefaultLCID"
         | "GetUserDefaultLangID"
@@ -35,7 +36,10 @@ pub(crate) fn argc(n: &str) -> Option<u32> {
         | "DebugBreak"
         | "AllocConsole"
         | "FreeConsole" => 0,
-        "FindClose"
+        "SuspendThread"
+        | "ResumeThread"
+        | "GetThreadPriority"
+        | "FindClose"
         | "RemoveDirectoryA"
         | "RemoveDirectoryW"
         | "DeleteFileW"
@@ -122,6 +126,7 @@ pub(crate) fn argc(n: &str) -> Option<u32> {
         | "GetComputerNameA"
         | "SleepEx"
         | "InterlockedExchange"
+        | "InterlockedExchangeAdd"
         | "lstrcpyA"
         | "lstrcpyW"
         | "lstrcatA"
@@ -137,6 +142,8 @@ pub(crate) fn argc(n: &str) -> Option<u32> {
         | "TerminateProcess"
         | "SetStdHandle"
         | "SetThreadPriority"
+        | "SetThreadPriorityBoost"
+        | "GetThreadPriorityBoost"
         | "WinExec"
         | "SetConsoleCtrlHandler"
         | "GetConsoleMode"
@@ -151,6 +158,7 @@ pub(crate) fn argc(n: &str) -> Option<u32> {
         | "IsValidLocale"
         | "SetPriorityClass"
         | "GetExitCodeProcess"
+        | "GetExitCodeThread"
         | "GetLogicalDriveStringsA"
         | "GetLogicalDriveStringsW"
         | "GetFileInformationByHandle"
@@ -331,6 +339,7 @@ fn write_find_data(m: &mut Machine, p: u32, entry: &FindEntry, wide: bool) -> Re
 pub(crate) fn invoke(m: &mut Machine, n: &str, a: &[u32]) -> Result<u32> {
     let wide = n.ends_with('W');
     match n {
+        "IsDebuggerPresent" => Ok(u32::from(m.memory.read_u8(crate::runtime::PEB + 2)? != 0)),
         "GetVersion" => Ok(0x0893_0005), // Windows 2000 NT 5.0 Build 2195
         "GetVersionExW" => {
             let h = a[0];
@@ -591,6 +600,22 @@ pub(crate) fn invoke(m: &mut Machine, n: &str, a: &[u32]) -> Result<u32> {
             }
             Ok(1)
         }
+        "GetExitCodeThread" => {
+            let code = if a[0] == 0xffff_fffe {
+                None
+            } else if let Some(&Handle::Thread(id)) = m.handles.table.get(&a[0]) {
+                let Some(t) = m.sched.threads.get(&id) else {
+                    return fail(m, 6, 0);
+                };
+                t.exited
+            } else {
+                return fail(m, 6, 0);
+            };
+            if m.memory.write_u32(a[1], code.unwrap_or(259)).is_err() {
+                return fail(m, 998, 0);
+            }
+            Ok(1)
+        }
         "GetExitCodeProcess" => {
             if a[1] != 0 {
                 m.memory.write_u32(a[1], 0)?;
@@ -661,7 +686,70 @@ pub(crate) fn invoke(m: &mut Machine, n: &str, a: &[u32]) -> Result<u32> {
             }
         }
         "GetCurrentThread" => Ok(0xffff_fffe),
-        "SetThreadPriority" | "SetStdHandle" | "FreeResource" => Ok(1),
+        "SuspendThread" | "ResumeThread" => {
+            let tid = if a[0] == 0xffff_fffe {
+                m.ensure_main_thread();
+                m.sched.active_tid
+            } else if let Some(&Handle::Thread(id)) = m.handles.table.get(&a[0]) {
+                id
+            } else {
+                return fail(m, 6, u32::MAX);
+            };
+            let Some(thread) = m.sched.threads.get_mut(&tid).filter(|t| t.exited.is_none()) else {
+                return fail(m, 6, u32::MAX);
+            };
+            let previous = thread.suspend_count;
+            if n == "ResumeThread" {
+                thread.suspend_count = previous.saturating_sub(1);
+            } else if previous == 127 {
+                return fail(m, 156, u32::MAX); // ERROR_SIGNAL_REFUSED
+            } else {
+                thread.suspend_count += 1;
+            }
+            Ok(previous)
+        }
+        "GetThreadPriority"
+        | "SetThreadPriority"
+        | "GetThreadPriorityBoost"
+        | "SetThreadPriorityBoost" => {
+            let tid = if a[0] == 0xffff_fffe {
+                m.sched.active_tid
+            } else if let Some(&Handle::Thread(id)) = m.handles.table.get(&a[0]) {
+                id
+            } else {
+                return fail(
+                    m,
+                    6,
+                    if n == "GetThreadPriority" {
+                        i32::MAX as u32
+                    } else {
+                        0
+                    },
+                );
+            };
+            let state = m.sched.priorities.entry(tid).or_default();
+            match n {
+                "GetThreadPriority" => return Ok(state.relative as u32),
+                "SetThreadPriorityBoost" => state.disable_boost = a[1] != 0,
+                "GetThreadPriorityBoost" => {
+                    if m.memory
+                        .write_u32(a[1], u32::from(state.disable_boost))
+                        .is_err()
+                    {
+                        return fail(m, 998, 0);
+                    }
+                }
+                _ => {
+                    let priority = a[1] as i32;
+                    if !matches!(priority, -15 | -2..=2 | 15) {
+                        return fail(m, 87, 0);
+                    }
+                    state.relative = priority;
+                }
+            }
+            Ok(1)
+        }
+        "SetStdHandle" | "FreeResource" => Ok(1),
         "SetEndOfFile" => {
             let Some(Handle::File {
                 path,
@@ -735,12 +823,7 @@ pub(crate) fn invoke(m: &mut Machine, n: &str, a: &[u32]) -> Result<u32> {
             let Some(Handle::File { path, offset, .. }) = m.handles.table.get_mut(&a[0]) else {
                 return Ok(u32::MAX);
             };
-            let data = m
-                .vfs
-                .files
-                .get(path)
-                .and_then(|v| v.get(*offset as usize..))
-                .unwrap_or_default();
+            let data = m.vfs.read_at(path, *offset).unwrap_or_default();
             let n = (a[2] as usize).min(data.len());
             if n > 0 {
                 m.memory.write(a[1], &data[..n])?;
@@ -752,7 +835,7 @@ pub(crate) fn invoke(m: &mut Machine, n: &str, a: &[u32]) -> Result<u32> {
             let Some(Handle::File { path, offset, .. }) = m.handles.table.get_mut(&a[0]) else {
                 return Ok(u32::MAX);
             };
-            let len = m.vfs.files.get(path).map_or(0, Vec::len) as i64;
+            let len = m.vfs.file_size(path).unwrap_or(0) as i64;
             let base = match a[2] {
                 0 => 0i64,
                 1 => *offset as i64,
@@ -1282,9 +1365,14 @@ pub(crate) fn invoke(m: &mut Machine, n: &str, a: &[u32]) -> Result<u32> {
             m.memory.write_u32(a[0], v)?;
             Ok(v)
         }
-        "InterlockedExchange" => {
+        "InterlockedExchange" | "InterlockedExchangeAdd" => {
             let old = m.memory.read_u32(a[0])?;
-            m.memory.write_u32(a[0], a[1])?;
+            let value = if n == "InterlockedExchangeAdd" {
+                old.wrapping_add(a[1])
+            } else {
+                a[1]
+            };
+            m.memory.write_u32(a[0], value)?;
             Ok(old)
         }
         "InterlockedCompareExchange" => {

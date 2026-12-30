@@ -24,7 +24,7 @@ pub(super) fn argc(name: &str) -> Option<u32> {
         "VirtualFree" | "HeapAlloc" | "HeapFree" => 3,
         "VirtualAlloc" | "HeapReAlloc" | "SetFilePointer" => 4,
         "WriteFile" | "ReadFile" | "SetFilePointerEx" => 5,
-        "CreateFileA" | "CreateFileW" => 7,
+        "CreateFileA" | "CreateFileW" | "DuplicateHandle" => 7,
         _ => return crate::win::argc(name),
     })
 }
@@ -61,7 +61,12 @@ pub(super) fn invoke(m: &mut Machine, name: &str, a: &[u32]) -> Result<u32> {
                 return Ok(md.base);
             }
             match m.imports.module(&module) {
-                Some(handle) => Ok(handle),
+                Some(handle) => {
+                    if super::is_builtin_dll(&module.to_ascii_lowercase()) {
+                        m.memory.expose_builtin(handle);
+                    }
+                    Ok(handle)
+                }
                 None => fail(m, 126, 0),
             }
         }
@@ -182,7 +187,14 @@ pub(super) fn invoke(m: &mut Machine, name: &str, a: &[u32]) -> Result<u32> {
                     }
                     return fail(m, 127, 0);
                 }
-                return Err(format!("unimplemented API {dll}!{proc_name}"));
+                // An optional lookup must not stop execution or return a
+                // thunk without a signature. Static calls remain strict.
+                if m.trace {
+                    m.output.push(Output::Trace(format!(
+                        "GetProcAddress({dll}!{proc_name}) -> NULL (unimplemented export)"
+                    )));
+                }
+                return fail(m, 127, 0);
             }
             m.imports.bind(&dll, &proc_name)
         }
@@ -230,6 +242,44 @@ pub(super) fn invoke(m: &mut Machine, name: &str, a: &[u32]) -> Result<u32> {
             -12 => Ok(12),
             _ => fail(m, 87, INVALID),
         },
+        "DuplicateHandle" => {
+            // Only duplicate objects with shared identity. Copying a file
+            // cursor or event by value would give the two handles different state.
+            let local = |h: u32| {
+                h == u32::MAX
+                    || matches!(m.handles.table.get(&h), Some(Handle::Process(pid)) if *pid == m.win.pid)
+            };
+            if !local(a[0]) || !local(a[2]) {
+                return fail(m, 6, 0);
+            }
+            if a[6] & !3 != 0 {
+                return fail(m, 87, 0);
+            }
+            let source = match a[1] {
+                u32::MAX => Handle::Process(m.win.pid),
+                0xffff_fffe => {
+                    m.ensure_main_thread();
+                    Handle::Thread(m.sched.active_tid)
+                }
+                h => match m.handles.table.get(&h) {
+                    Some(Handle::Thread(t)) => Handle::Thread(*t),
+                    Some(Handle::Process(p)) => Handle::Process(*p),
+                    Some(Handle::Mutex(k)) => Handle::Mutex(k.clone()),
+                    Some(Handle::Semaphore(k)) => Handle::Semaphore(k.clone()),
+                    Some(_) => return fail(m, 50, 0),
+                    None => return fail(m, 6, 0),
+                },
+            };
+            if a[6] & 1 != 0 {
+                close_handle(m, a[1]);
+            }
+            if m.memory.check_write(a[3], 4).is_err() {
+                return fail(m, 998, 0);
+            }
+            let handle = m.handles.insert(source);
+            m.memory.write_u32(a[3], handle)?;
+            Ok(1)
+        }
         "CloseHandle" => {
             if close_handle(m, a[0]) {
                 Ok(1)
@@ -345,10 +395,10 @@ fn seek(m: &mut Machine, a: &[u32], extended: bool) -> Result<u32> {
         0 => 0,
         1 => i64::from(*offset),
         2 => {
-            let Some(data) = m.vfs.files.get(path) else {
+            let Some(size) = m.vfs.file_size(path) else {
                 return fail(m, 6, failed);
             };
-            data.len() as i64
+            size as i64
         }
         _ => return fail(m, 87, failed),
     };
@@ -431,8 +481,13 @@ fn transfer(m: &mut Machine, a: &[u32], write: bool) -> Result<u32> {
                 }
                 count
             } else if !write && *readable {
-                let file = m.vfs.files.get(path).ok_or("missing VFS file")?;
-                let data = file.get(pos..).unwrap_or_default();
+                let data = if count == 0 {
+                    &[][..]
+                } else {
+                    m.vfs
+                        .read_at(path, *offset)
+                        .ok_or("missing VFS file data")?
+                };
                 let n = count.min(data.len());
                 m.memory.write(buf, &data[..n])?;
                 n

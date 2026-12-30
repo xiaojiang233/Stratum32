@@ -395,6 +395,17 @@ pub(crate) fn load_with_resolver(
 
 /// Inspect the PE32 Import Directory statically without executing the image.
 pub(crate) fn inspect_imports(bytes: &[u8]) -> Result<Vec<(String, Vec<String>)>> {
+    inspect_import_directory(bytes, true)
+}
+
+pub(crate) fn dependencies(bytes: &[u8]) -> Result<Vec<String>> {
+    Ok(inspect_import_directory(bytes, false)?
+        .into_iter()
+        .map(|(dll, _)| dll)
+        .collect())
+}
+
+fn inspect_import_directory(bytes: &[u8], symbols: bool) -> Result<Vec<(String, Vec<String>)>> {
     let f = File(bytes);
     if f.slice(0, 2)? != b"MZ" {
         return Err("missing MZ signature".into());
@@ -434,7 +445,8 @@ pub(crate) fn inspect_imports(bytes: &[u8]) -> Result<Vec<(String, Vec<String>)>
             if rva >= va && rva < va.saturating_add(vsize) {
                 let delta = rva - va;
                 if delta < raw_size {
-                    return Some((raw_ptr + delta) as usize);
+                    let off = raw_ptr.checked_add(delta)? as usize;
+                    return (off < bytes.len()).then_some(off);
                 }
             }
         }
@@ -450,7 +462,8 @@ pub(crate) fn inspect_imports(bytes: &[u8]) -> Result<Vec<(String, Vec<String>)>
     };
     let mut pos = rva_to_off(imp_rva).ok_or("import directory outside raw sections")?;
     let mut out = Vec::new();
-    while pos + 20 <= bytes.len() {
+    let end = pos.saturating_add(imp_size as usize).min(bytes.len());
+    while end.saturating_sub(pos) >= 20 {
         let lookup = f.u32(pos)?;
         let name_rva = f.u32(pos + 12)?;
         let iat = f.u32(pos + 16)?;
@@ -458,10 +471,15 @@ pub(crate) fn inspect_imports(bytes: &[u8]) -> Result<Vec<(String, Vec<String>)>
             break;
         }
         let dll = read_cstr(name_rva)?;
+        pos += 20;
+        if !symbols {
+            out.push((dll, Vec::new()));
+            continue;
+        }
         let mut thunk_rva = if lookup != 0 { lookup } else { iat };
         let mut syms = Vec::new();
         while let Some(off) = rva_to_off(thunk_rva) {
-            if off + 4 > bytes.len() {
+            if bytes.len() - off < 4 {
                 break;
             }
             let val = f.u32(off)?;
@@ -473,10 +491,11 @@ pub(crate) fn inspect_imports(bytes: &[u8]) -> Result<Vec<(String, Vec<String>)>
             } else {
                 syms.push(read_cstr(val + 2)?);
             }
-            thunk_rva += 4;
+            thunk_rva = thunk_rva
+                .checked_add(4)
+                .ok_or("import thunk RVA overflow")?;
         }
         out.push((dll, syms));
-        pos += 20;
     }
     Ok(out)
 }

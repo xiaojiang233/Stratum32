@@ -12,6 +12,12 @@ pub enum OverlayChange {
     DirCreated(String),
 }
 
+struct ReadWindow {
+    path: String,
+    offset: u32,
+    bytes: Vec<u8>,
+}
+
 pub struct Vfs {
     pub(crate) files: BTreeMap<String, Vec<u8>>,
     base: BTreeMap<String, Vec<u8>>,
@@ -20,6 +26,9 @@ pub struct Vfs {
     deferred: BTreeSet<String>,
     sizes: BTreeMap<String, u64>,
     requested: Option<String>,
+    range_reads: bool,
+    requested_range: Option<(u32, u32)>,
+    window: Option<ReadWindow>,
     pub(crate) changed: BTreeSet<String>,
     overlay: BTreeSet<String>,
     tombstones: BTreeSet<String>,
@@ -39,6 +48,9 @@ impl Default for Vfs {
             deferred: BTreeSet::new(),
             sizes: BTreeMap::new(),
             requested: None,
+            range_reads: false,
+            requested_range: None,
+            window: None,
             changed: BTreeSet::new(),
             overlay: BTreeSet::new(),
             tombstones: BTreeSet::new(),
@@ -99,6 +111,7 @@ impl Vfs {
         self.tombstones.remove(&key);
         if self.requested.as_ref() == Some(&key) {
             self.requested = None;
+            self.requested_range = None;
         }
         self.pending.remove(&key);
         self.files.insert(key, data);
@@ -218,6 +231,10 @@ impl Vfs {
             );
         }
         result.into_values().collect()
+    }
+
+    pub(crate) fn has_deferred(&self) -> bool {
+        !self.deferred.is_empty()
     }
 
     pub(crate) fn has_pending(&self, path: &str) -> bool {
@@ -501,12 +518,86 @@ impl Vfs {
 
     pub fn defer(&mut self, name: &str) {
         let key = normalize(name);
+        if self.window.as_ref().is_some_and(|w| w.path == key) {
+            self.window = None;
+        }
         if let Some(base_name) = raw_basename(name) {
             self.display_names.insert(key.clone(), base_name);
         }
         self.tombstones.remove(&key);
         self.sizes.remove(&key);
         self.deferred.insert(key);
+    }
+
+    /// Opt in only on hosts that can fulfill a request with a file slice.
+    pub fn enable_range_reads(&mut self) {
+        self.range_reads = true;
+    }
+
+    pub(crate) fn can_stream(&self, path: &str) -> bool {
+        self.range_reads
+            && self.deferred.contains(path)
+            && !self.files.contains_key(path)
+            && self
+                .file_size(path)
+                .is_some_and(|n| (64 << 20..=u32::MAX as u64).contains(&n))
+    }
+
+    pub fn requested_range(&self) -> Option<(u32, u32)> {
+        self.requested_range
+    }
+
+    pub fn supply_range(&mut self, path: &str, offset: u32, bytes: Vec<u8>) -> Result<(), String> {
+        if self.request() != Some(path)
+            || self.requested_range
+                != Some((
+                    offset,
+                    bytes.len().try_into().map_err(|_| "file slice too large")?,
+                ))
+            || !self.can_stream(path)
+        {
+            return Err("unexpected file slice".into());
+        }
+        self.window = Some(ReadWindow {
+            path: path.to_owned(),
+            offset,
+            bytes,
+        });
+        self.requested = None;
+        self.requested_range = None;
+        Ok(())
+    }
+
+    // One look-ahead window per VFS, shared across handles. Never move the
+    // file pointer or touch the guest destination before a retry succeeds.
+    pub(crate) fn request_read(&mut self, path: &str, offset: u32, count: u32) -> bool {
+        if !self.can_stream(path) {
+            return false;
+        }
+        let remaining = (self.file_size(path).unwrap() as u32).saturating_sub(offset);
+        let needed = count.min(remaining);
+        if needed == 0
+            || self
+                .read_at(path, offset)
+                .is_some_and(|b| b.len() >= needed as usize)
+        {
+            return false;
+        }
+        self.window = None;
+        self.requested = Some(path.to_owned());
+        self.requested_range = Some((offset, needed.max(2 << 20).min(remaining)));
+        true
+    }
+
+    pub(crate) fn read_at(&self, path: &str, offset: u32) -> Option<&[u8]> {
+        if let Some(file) = self.files.get(path) {
+            return Some(file.get(offset as usize..).unwrap_or_default());
+        }
+        if u64::from(offset) >= self.file_size(path)? {
+            return Some(&[]);
+        }
+        let w = self.window.as_ref().filter(|w| w.path == path)?;
+        w.bytes.get(offset.checked_sub(w.offset)? as usize..)
     }
 
     pub fn request(&self) -> Option<&str> {
@@ -518,6 +609,7 @@ impl Vfs {
         if self.tombstones.contains(&key) || !self.deferred.contains(&key) {
             return false;
         }
+        self.requested_range = None;
         self.requested = Some(key);
         true
     }

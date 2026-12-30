@@ -136,6 +136,19 @@ impl Emulator {
         let idx = self.vfs_owner();
         self.procs[idx].vfs.mount(path, bytes);
     }
+    pub fn enable_range_reads(&mut self) {
+        self.procs[self.fg].vfs.enable_range_reads();
+    }
+    pub fn requested_range(&self) -> Option<Vec<u32>> {
+        self.procs[self.vfs_owner()]
+            .vfs
+            .requested_range()
+            .map(|(offset, len)| vec![offset, len])
+    }
+    pub fn supply_range(&mut self, path: &str, offset: u32, bytes: Vec<u8>) -> Result<(), String> {
+        let idx = self.vfs_owner();
+        self.procs[idx].vfs.supply_range(path, offset, bytes)
+    }
     pub fn defer_file(&mut self, path: &str, size: f64) {
         let vfs = &mut self.procs[self.fg].vfs;
         vfs.defer(path);

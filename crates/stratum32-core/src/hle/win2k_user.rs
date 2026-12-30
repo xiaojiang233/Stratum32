@@ -11,6 +11,53 @@ use crate::{
     Machine, Result,
 };
 
+// US keyboard, set 1 make codes indexed by scan code.
+fn map_key(code: u32, mode: u32) -> u32 {
+    const KEYS: &[u8] = &[
+        0, 0x1b, 49, 50, 51, 52, 53, 54, 55, 56, 57, 48, 0xbd, 0xbb, 8, 9, b'Q', b'W', b'E', b'R',
+        b'T', b'Y', b'U', b'I', b'O', b'P', 0xdb, 0xdd, 13, 0xa2, b'A', b'S', b'D', b'F', b'G',
+        b'H', b'J', b'K', b'L', 0xba, 0xde, 0xc0, 0xa0, 0xdc, b'Z', b'X', b'C', b'V', b'B', b'N',
+        b'M', 0xbc, 0xbe, 0xbf, 0xa1, 0x6a, 0xa4, 32, 0x14, 0x70, 0x71, 0x72, 0x73, 0x74, 0x75,
+        0x76, 0x77, 0x78, 0x79, 0x90, 0x91, 0x24, 0x26, 0x21, 0x6d, 0x25, 0x0c, 0x27, 0x6b, 0x23,
+        0x28, 0x22, 0x2d, 0x2e, 0, 0, 0xe2, 0x7a, 0x7b, 0, 0, 0x5b, 0x5c, 0x5d,
+    ];
+    match mode {
+        0 => {
+            let key = match code {
+                0x10 => 0xa0,
+                0x11 | 0xa3 => 0xa2,
+                0x12 | 0xa5 => 0xa4,
+                0x60..=0x69 => {
+                    return [82, 79, 80, 81, 75, 76, 77, 71, 72, 73][(code - 0x60) as usize]
+                }
+                0x6e => return 0x53,
+                0x6f => return 0x35,
+                _ => code,
+            };
+            KEYS.iter().position(|&v| v as u32 == key).unwrap_or(0) as u32
+        }
+        1 | 3 => {
+            let vk = KEYS.get((code & 255) as usize).copied().unwrap_or(0);
+            match (mode, vk) {
+                (1, 0xa0 | 0xa1) => 0x10,
+                (1, 0xa2) => 0x11,
+                (1, 0xa4) => 0x12,
+                (3, 0xa2 | 0xa4) if code >> 8 == 0xe0 => vk as u32 + 1,
+                (_, 0xbf) if code >> 8 == 0xe0 => 0x6f,
+                _ => vk as u32,
+            }
+        }
+        2 => match code {
+            8 | 9 | 13 | 27 | 32 | 48..=57 | 65..=90 => code,
+            0x60..=0x69 => code - 0x60 + 48,
+            0xba..=0xc0 => b";=,-./`"[(code - 0xba) as usize] as u32,
+            0xdb..=0xde => b"[\\]'"[(code - 0xdb) as usize] as u32,
+            _ => 0,
+        },
+        _ => 0,
+    }
+}
+
 pub(super) fn argc(n: &str) -> Option<u32> {
     Some(match n {
         "GetMessagePos"
@@ -31,9 +78,12 @@ pub(super) fn argc(n: &str) -> Option<u32> {
         | "CloseWindow"
         | "FlashWindowEx"
         | "MessageBoxIndirectA" => 1,
-        "WaitForInputIdle" | "ValidateRect" | "WindowFromPoint" | "MapDialogRect"
-        | "ExitWindowsEx" => 2,
-        "EnumDisplaySettingsA" | "EnumDisplaySettingsW" => 3,
+        "EnumWindows" | "WaitForInputIdle" | "ValidateRect" | "WindowFromPoint"
+        | "MapDialogRect" | "ExitWindowsEx" => 2,
+        "EnumDisplaySettingsA"
+        | "EnumDisplaySettingsW"
+        | "MapVirtualKeyExA"
+        | "MapVirtualKeyExW" => 3,
         "EnumDisplaySettingsExA" | "EnumDisplaySettingsExW" => 4,
         "ChangeDisplaySettingsExA" | "ChangeDisplaySettingsExW" => 5,
         "GetUpdateRect" | "CharToOemBuffA" | "GetNextDlgTabItem" => 3,
@@ -102,6 +152,8 @@ pub(super) fn argc(n: &str) -> Option<u32> {
         | "FlashWindow"
         | "ChangeDisplaySettingsA"
         | "ChangeDisplaySettingsW"
+        | "LoadKeyboardLayoutA"
+        | "LoadKeyboardLayoutW"
         | "MapVirtualKeyA"
         | "MapVirtualKeyW" => 2,
         "CheckMenuItem"
@@ -299,6 +351,13 @@ pub(super) fn invoke(m: &mut Machine, name: &str, a: &[u32]) -> Result<Action> {
         "GetMessageTime" => (m.clock_us / 1000) as u32,
         "GetCapture" => m.gui.capture,
         "GetKeyboardLayout" => 0x0409_0409,
+        "LoadKeyboardLayoutA" | "LoadKeyboardLayoutW" => {
+            let layout = m.memory.string(a[0], wide)?;
+            if layout != "00000409" {
+                return crate::win::fail(m, 87, 0).map(Action::Return);
+            }
+            0x0409_0409
+        }
         "GetProcessDefaultLayout" => {
             if a[0] != 0 {
                 m.memory.write_u32(a[0], 0)?;
@@ -306,9 +365,11 @@ pub(super) fn invoke(m: &mut Machine, name: &str, a: &[u32]) -> Result<Action> {
             1
         }
         "SetProcessDefaultLayout" => 1,
-        "MapVirtualKeyA" | "MapVirtualKeyW" => a[0],
+        "MapVirtualKeyA" | "MapVirtualKeyW" | "MapVirtualKeyExA" | "MapVirtualKeyExW" => {
+            map_key(a[0], a[1])
+        }
         "GetKeyNameTextA" | "GetKeyNameTextW" => {
-            let vk = ((a[0] >> 16) & 0xff) as u8;
+            let vk = map_key((a[0] >> 16) & 0xff, 1) as u8;
             let name = match vk {
                 0x20 => "Space".to_string(),
                 0x1b => "Esc".to_string(),
@@ -1231,52 +1292,60 @@ pub(super) fn invoke(m: &mut Machine, name: &str, a: &[u32]) -> Result<Action> {
                     .map_or(0, |c| c.handle)
             }
         }
-        "EnumChildWindows" => {
-            let parent = a[0];
-            let lpfn = a[1];
-            let lparam = a[2];
+        "EnumWindows" | "EnumChildWindows" => {
+            let lpfn = a[a.len() - 2];
+            let lparam = a[a.len() - 1];
             if lpfn == 0 {
                 return Ok(Action::Return(0));
             }
-            let children: Vec<u32> = m
-                .classic
-                .controls
-                .iter()
-                .filter(|c| c.handle != 0 && (parent == 0 || c.parent == parent))
-                .map(|c| c.handle)
-                .collect();
-            if children.is_empty() {
+            let handles: Vec<u32> = if name == "EnumWindows" || a[0] == 0 {
+                m.gui
+                    .window
+                    .iter()
+                    .chain(m.gui.secondary.values())
+                    .filter(|w| !w.destroying && w.style & 0x4000_0000 == 0)
+                    .map(|w| w.hwnd)
+                    .collect()
+            } else {
+                m.classic
+                    .controls
+                    .iter()
+                    .filter(|c| c.handle != 0 && c.parent == a[0])
+                    .map(|c| c.handle)
+                    .collect()
+            };
+            let mut windows = handles.into_iter();
+            let Some(first) = windows.next() else {
                 return Ok(Action::Return(1));
-            }
-            fn next_child(
+            };
+            fn next_window(
                 m: &mut Machine,
                 call: &crate::bridge::Call,
                 result: u32,
             ) -> Result<crate::bridge::InvokeOutcome> {
-                if result == 0 {
-                    m.win.enum_child_queue.clear();
-                    return Ok(crate::bridge::InvokeOutcome::Done(0));
+                let key = (m.sched.active_tid, m.frames.len());
+                if result != 0 {
+                    if let Some(hwnd) = m.win.window_enums.get_mut(&key).and_then(Iterator::next) {
+                        let args = &call.args;
+                        return Ok(crate::bridge::InvokeOutcome::Next {
+                            addr: args[args.len() - 2],
+                            args: vec![hwnd, args[args.len() - 1]],
+                            abi: Abi::Stdcall,
+                        });
+                    }
                 }
-                if let Some(next_hwnd) = m.win.enum_child_queue.pop() {
-                    Ok(crate::bridge::InvokeOutcome::Next {
-                        addr: call.args[1],
-                        args: vec![next_hwnd, m.win.enum_child_param],
-                        abi: Abi::Stdcall,
-                    })
-                } else {
-                    Ok(crate::bridge::InvokeOutcome::Done(1))
-                }
+                m.win.window_enums.remove(&key);
+                Ok(crate::bridge::InvokeOutcome::Done(u32::from(result != 0)))
             }
-            let mut rev = children;
-            rev.reverse();
-            let first = rev.pop().unwrap();
-            m.win.enum_child_queue = rev;
-            m.win.enum_child_param = lparam;
+            // Callbacks can yield or enumerate more windows on the same thread.
+            m.win
+                .window_enums
+                .insert((m.sched.active_tid, m.frames.len()), windows);
             return Ok(Action::Invoke {
                 addr: lpfn,
                 args: vec![first, lparam],
                 abi: Abi::Stdcall,
-                finish: next_child,
+                finish: next_window,
             });
         }
         "BeginDeferWindowPos" => {

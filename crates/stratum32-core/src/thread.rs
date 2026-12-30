@@ -38,13 +38,37 @@ pub(crate) struct Thread {
     pub queue: VecDeque<Message>,
     pub wait: Option<PendingWait>,
     pub exited: Option<u32>,
+    pub suspend_count: u32,
     pub yield_state: Option<crate::Yield>,
+}
+
+impl Thread {
+    fn runnable(&self) -> bool {
+        self.exited.is_none() && self.wait.is_none() && self.suspend_count == 0
+    }
+}
+
+impl Scheduler {
+    pub(crate) fn active_blocked(&self) -> bool {
+        self.threads
+            .get(&self.active_tid)
+            .is_some_and(|t| !t.runnable())
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct ThreadPriority {
+    pub relative: i32,
+    pub disable_boost: bool,
 }
 
 pub(crate) struct Scheduler {
     pub active_tid: u32,
     pub next_tid: u32,
     pub threads: BTreeMap<u32, Thread>,
+    // The main thread may not have a saved context yet. Keep the requested
+    // priority by TID independently of cooperative scheduling.
+    pub priorities: BTreeMap<u32, ThreadPriority>,
     pub slice_steps: u64,
     pub dirty: bool,
     pub has_waiters: bool,
@@ -57,6 +81,7 @@ impl Default for Scheduler {
             active_tid: MAIN_TID,
             next_tid: MAIN_TID + 1,
             threads: BTreeMap::new(),
+            priorities: BTreeMap::new(),
             slice_steps: 0,
             dirty: false,
             has_waiters: false,
@@ -66,6 +91,23 @@ impl Default for Scheduler {
 }
 
 impl Machine {
+    pub(crate) fn ensure_main_thread(&mut self) {
+        self.sched
+            .threads
+            .entry(MAIN_TID)
+            .or_insert_with(|| Thread {
+                teb: TEB,
+                stack_base: self.memory.size() - crate::runtime::STACK_SIZE,
+                cpu: Cpu::default(),
+                frames: Vec::new(),
+                queue: VecDeque::new(),
+                wait: None,
+                exited: None,
+                suspend_count: 0,
+                yield_state: None,
+            });
+    }
+
     pub(crate) fn spawn_thread(&mut self, stack_req: u32, start: u32, param: u32) -> Result<u32> {
         if start < bridge::THUNK_BASE {
             self.memory.fetch(start)?;
@@ -103,6 +145,9 @@ impl Machine {
             ..Cpu::default()
         };
         cpu.regs[ESP] = sp;
+        // Both participants must be visible to preemption even if the
+        // main thread has never blocked or saved its first context.
+        self.ensure_main_thread();
         self.sched.threads.insert(
             tid,
             Thread {
@@ -113,6 +158,7 @@ impl Machine {
                 queue: VecDeque::new(),
                 wait: None,
                 exited: None,
+                suspend_count: 0,
                 yield_state: None,
             },
         );
@@ -320,21 +366,7 @@ impl Machine {
 
     pub(crate) fn block_current(&mut self, call: Call, kind: WaitKind) {
         let tid = self.sched.active_tid;
-        if tid == MAIN_TID {
-            self.sched
-                .threads
-                .entry(MAIN_TID)
-                .or_insert_with(|| Thread {
-                    teb: TEB,
-                    stack_base: self.memory.size() - crate::runtime::STACK_SIZE,
-                    cpu: Cpu::default(),
-                    frames: Vec::new(),
-                    queue: VecDeque::new(),
-                    wait: None,
-                    exited: None,
-                    yield_state: None,
-                });
-        }
+        self.ensure_main_thread();
         if let Some(t) = self.sched.threads.get_mut(&tid) {
             if let WaitKind::Objects {
                 deadline_us: Some(d),
@@ -392,21 +424,7 @@ impl Machine {
         }
         let mut cur_cpu = std::mem::take(&mut self.cpu);
         let mut cur_frames = std::mem::take(&mut self.frames);
-        let main_slot = self
-            .sched
-            .threads
-            .entry(MAIN_TID)
-            .or_insert_with(|| Thread {
-                teb: TEB,
-                stack_base: self.memory.size() - crate::runtime::STACK_SIZE,
-                cpu: Cpu::default(),
-                frames: Vec::new(),
-                queue: VecDeque::new(),
-                wait: None,
-                exited: None,
-                yield_state: None,
-            });
-        let _ = main_slot;
+        self.ensure_main_thread();
         if let Some(cur) = self.sched.threads.get_mut(&cur_tid) {
             cur.cpu = std::mem::take(&mut cur_cpu);
             cur.frames = std::mem::take(&mut cur_frames);
@@ -483,12 +501,10 @@ impl Machine {
     }
 
     pub(crate) fn has_runnable_worker(&self) -> bool {
-        self.sched.threads.iter().any(|(&tid, t)| {
-            tid != MAIN_TID
-                && tid != self.sched.active_tid
-                && t.exited.is_none()
-                && t.wait.is_none()
-        })
+        self.sched
+            .threads
+            .iter()
+            .any(|(&tid, t)| tid != MAIN_TID && tid != self.sched.active_tid && t.runnable())
     }
 
     pub(crate) fn maybe_preempt(&mut self) -> Result<()> {
@@ -516,18 +532,14 @@ impl Machine {
             .chain(tids.iter().copied().filter(|&t| t <= cur))
             .find(|&t| {
                 let th = &self.sched.threads[&t];
-                th.exited.is_none() && th.wait.is_none() && t != cur
+                th.runnable() && t != cur
             });
         if let Some(next) = pick {
             self.swap_to(next)?;
             return Ok(true);
         }
         // Stay on current if it is still runnable.
-        let cur_runnable = self
-            .sched
-            .threads
-            .get(&cur)
-            .is_none_or(|t| t.exited.is_none() && t.wait.is_none());
+        let cur_runnable = self.sched.threads.get(&cur).is_none_or(Thread::runnable);
         if !cur_runnable {
             if let Some(d) = self.sched.next_deadline_us {
                 if d > self.clock_us {
@@ -541,7 +553,7 @@ impl Machine {
                     .chain(tids.iter().copied().filter(|&t| t <= cur))
                     .find(|&t| {
                         let th = &self.sched.threads[&t];
-                        th.exited.is_none() && th.wait.is_none()
+                        th.runnable()
                     });
                 if let Some(next) = woken {
                     self.swap_to(next)?;
@@ -555,7 +567,7 @@ impl Machine {
                     .sched
                     .threads
                     .get(&MAIN_TID)
-                    .is_some_and(|t| t.wait.is_some());
+                    .is_some_and(|t| !t.runnable());
                 if main_blocked {
                     return Err("deadlock: main thread and all worker threads are blocked".into());
                 }
