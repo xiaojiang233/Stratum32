@@ -1092,3 +1092,64 @@ fn d3d9_cube_faces_volume_slices_and_view_locks() {
     assert_eq!(method(&mut m, volume, 2, &[]), 1);
     assert_eq!(method(&mut m, view, 2, &[]), 0);
 }
+
+#[test]
+fn shader9_streams_validate_offsets_and_intersect_vertex_bounds() {
+    let mut m = machine();
+    m.enable_gpu();
+    let p = page(&mut m);
+    let root = factory(&mut m, "d3d9.dll", "Direct3DCreate9", &[32]);
+    let out = p + 64;
+    let bad = 0x8876086c;
+    assert_eq!(method(&mut m, root, 16, &[0, 1, 0, 32, p, out]), 0);
+    let dev = m.memory.read_u32(out).unwrap();
+    let raw = [
+        0, 0, 0, 0, 2, 0, 0, 0, 15, 0, 0, 0, 4, 0, 10, 0, 255, 0, 0, 0, 17, 0, 0, 0,
+    ];
+    m.memory.write(p + 128, &raw).unwrap();
+    assert_eq!(method(&mut m, dev, 86, &[p + 128, out]), 0);
+    let decl = m.memory.read_u32(out).unwrap();
+    assert_eq!(method(&mut m, dev, 87, &[decl]), 0);
+    let code = [
+        0xfffe0300, 0x0200001f, 0x80000000, 0x900f0000, 0x0200001f, 0x8000000a, 0x900f0001,
+        0x0200001f, 0x80000000, 0xe00f0000, 0x0200001f, 0x8000000a, 0xe00f0001, 0x02000001,
+        0xe00f0000, 0x90e40000, 0x02000001, 0xe00f0001, 0x90e40001, 0xffff,
+    ];
+    for (i, v) in code.into_iter().enumerate() {
+        m.memory.write_u32(p + 128 + 4 * i as u32, v).unwrap();
+    }
+    assert_eq!(method(&mut m, dev, 91, &[p + 128, out]), 0);
+    let shader = m.memory.read_u32(out).unwrap();
+    assert_eq!(method(&mut m, dev, 92, &[shader]), 0);
+    assert_eq!(method(&mut m, dev, 26, &[48, 0, 0, 0, out, 0]), 0);
+    let pos = m.memory.read_u32(out).unwrap();
+    assert_eq!(method(&mut m, dev, 26, &[16, 0, 0, 0, out, 0]), 0);
+    let colors = m.memory.read_u32(out).unwrap();
+    assert_eq!(method(&mut m, colors, 11, &[0, 0, out, 0]), 0);
+    let bytes = m.memory.read_u32(out).unwrap();
+    m.memory.write_u32(bytes + 4, 0xff00ff00).unwrap();
+    m.memory.write_u32(bytes + 12, 0xffff0000).unwrap();
+    assert_eq!(method(&mut m, colors, 12, &[]), 0);
+    assert_eq!(method(&mut m, dev, 100, &[0, pos, 0, 12]), 0);
+    assert_eq!(method(&mut m, dev, 100, &[16, colors, 4, 4]), bad);
+    assert_eq!(method(&mut m, dev, 81, &[4, 0, 1]), bad);
+    assert_eq!(method(&mut m, dev, 100, &[15, colors, 4, 4]), 0);
+    assert_eq!(method(&mut m, dev, 101, &[15, out, out + 4, out + 8]), 0);
+    assert_eq!(m.memory.read_u32(out).unwrap(), colors);
+    assert_eq!(m.memory.read_u32(out + 4).unwrap(), 4);
+    assert_eq!(m.memory.read_u32(out + 8).unwrap(), 4);
+    assert_eq!(method(&mut m, colors, 2, &[]), 2);
+    m.take_gpu();
+    assert_eq!(method(&mut m, dev, 81, &[4, 1, 1]), bad); // last color would overrun
+    assert_eq!(method(&mut m, dev, 83, &[4, 1, p + 512, 12]), bad);
+    assert!(m.take_gpu().is_empty());
+    assert_eq!(method(&mut m, dev, 81, &[4, 0, 1]), 0);
+    let cmd = m.take_gpu();
+    let one = 1f32.to_bits();
+    assert_eq!(&cmd[..3], &[17, 0x204, 3]);
+    assert_eq!(&cmd[45..49], &[0, one, 0, one]);
+    assert_eq!(&cmd[61..65], &[one, 0, 0, one]);
+    assert_eq!(method(&mut m, dev, 16, &[p]), 0);
+    assert_eq!(method(&mut m, colors, 2, &[]), 0);
+    assert_eq!(method(&mut m, pos, 2, &[]), 0);
+}

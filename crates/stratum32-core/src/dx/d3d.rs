@@ -33,8 +33,7 @@ pub(crate) struct Render {
     pub(super) fvf: u32,
     pub(super) declarations: BTreeMap<u32, declaration::Declaration>,
     pub(super) declaration: u32,
-    pub(super) stream: (u32, u32),
-    pub(super) stream_offset: u32,
+    pub(super) streams: [Stream; 16],
     pub(super) creation: [u32; 4],
     pub(super) api9: bool,
     pub(super) shaders: shader::Shaders,
@@ -46,6 +45,12 @@ pub(crate) struct Render {
     pub(super) depth_stencil: u32,
     scene: bool,
     pub fullscreen: bool,
+}
+#[derive(Default, Clone, Copy)]
+pub(super) struct Stream {
+    pub id: u32,
+    pub offset: u32,
+    pub stride: u32,
 }
 impl Render {
     // Readback is a synchronization point. Submit earlier draws before
@@ -64,7 +69,6 @@ impl Render {
     fn bound_resources(&self) -> Vec<u32> {
         if self.api9 {
             let mut held = vec![
-                self.stream.0,
                 self.indices.0,
                 self.render_target,
                 self.depth_stencil,
@@ -72,6 +76,7 @@ impl Render {
                 self.shaders.bound[1],
                 self.declaration,
             ];
+            held.extend(self.streams.map(|s| s.id));
             held.extend(self.textures);
             held.extend(self.extra_targets);
             held
@@ -97,7 +102,7 @@ impl Machine {
         r.extra_targets = [0; 3];
         r.depth_stencil = 0;
         r.textures = [0; 20];
-        r.stream = (0, 0);
+        r.streams = Default::default();
         r.indices = (0, 0);
         r.width = 0;
         r.height = 0;
@@ -291,8 +296,7 @@ fn reset(m: &mut Machine, p: u32, nine: bool) -> Result<bool> {
     r.declaration = 0;
     r.api9 = nine;
     r.fvf = 0;
-    r.stream = (0, 0);
-    r.stream_offset = 0;
+    r.streams = Default::default();
     r.indices = (0, 0);
     r.scene = false;
     r.format = format;
@@ -467,7 +471,11 @@ pub(super) fn invoke(m: &mut Machine, kind: Interface, n: &str, a: &[u32]) -> Re
             if a[1] != 0 {
                 return Ok(INVALID);
             }
-            r.stream = (a[2], a[3]);
+            r.streams[0] = Stream {
+                id: a[2],
+                offset: 0,
+                stride: a[3],
+            };
         }
         (Device, "SetIndices") => r.indices = (a[1], a[2]),
         (
@@ -672,14 +680,15 @@ fn draw(m: &mut Machine, n: &str, a: &[u32]) -> Result<u32> {
         _ if r.api9 => return Ok(INVALID),
         _ => return Err(format!("unsupported topology {primitive}")),
     };
+    let stream = r.streams[0];
     let (addr, stride) = if up {
         (a[a.len() - 2], a[a.len() - 1])
     } else {
-        let b = m.resource(r.stream.0)?;
-        if r.stream_offset > b.size {
+        let b = m.resource(stream.id)?;
+        if stream.offset > b.size {
             return Ok(INVALID);
         }
-        (b.data + r.stream_offset, r.stream.1)
+        (b.data + stream.offset, stream.stride)
     };
     let tex = if sampled & 1 != 0 { r.textures[0] } else { 0 };
     let tex1 = if sampled & 2 != 0 { r.textures[1] } else { 0 };
@@ -703,10 +712,10 @@ fn draw(m: &mut Machine, n: &str, a: &[u32]) -> Result<u32> {
     if idx_size != 0 && idx.checked_add(idx_size * count).is_none() {
         return Ok(INVALID);
     }
-    let limit = if up {
+    let mut limit = if up {
         None
     } else {
-        Some((m.resource(r.stream.0)?.size - r.stream_offset) / stride.max(1))
+        Some((m.resource(stream.id)?.size - stream.offset) / stride.max(1))
     };
     let mut offset = if pre { 16 } else { 12 };
     if fvf & 0x10 != 0 {
@@ -750,6 +759,27 @@ fn draw(m: &mut Machine, n: &str, a: &[u32]) -> Result<u32> {
     } else {
         Vec::new()
     };
+    // Validate each participating stream before the first fetch. Limit
+    // indices by the shortest buffer, including per-stream byte offsets.
+    let mut streams = [(0, 0, 0); 16];
+    if let Some(decl) = r.declarations.get(&r.declaration) {
+        for (unit, &size) in decl.sizes.iter().enumerate().skip(1) {
+            if size == 0 {
+                continue;
+            }
+            let s = r.streams[unit];
+            if up || !programmable || s.id == 0 || s.stride < size {
+                return Ok(INVALID);
+            }
+            let b = m.resource(s.id)?;
+            if s.offset > b.size || b.size - s.offset < size {
+                return Ok(INVALID);
+            }
+            let count = (b.size - s.offset - size) / s.stride + 1;
+            limit = Some(limit.map_or(count, |v| v.min(count)));
+            streams[unit] = (b.data + s.offset, s.stride, size);
+        }
+    }
     // Units 0 and 1 travel in the legacy header. Remaining PS units and
     // vertex samplers are only uploaded when referenced by a shader.
     let extra: Vec<_> = r
@@ -830,7 +860,13 @@ fn draw(m: &mut Machine, n: &str, a: &[u32]) -> Result<u32> {
         let src = m.memory.bytes(v, stride as usize)?;
         if programmable {
             for element in &plan {
-                cmd.extend(element.read(src));
+                let bytes = if element.stream == 0 {
+                    src
+                } else {
+                    let (base, step, len) = streams[element.stream];
+                    m.memory.bytes(base + step * index, len as usize)?
+                };
+                cmd.extend(element.read(bytes));
             }
             continue;
         }
@@ -886,7 +922,7 @@ fn draw(m: &mut Machine, n: &str, a: &[u32]) -> Result<u32> {
     }
     // D3D9 must release the old binding before clearing the handle.
     if up && !r.api9 {
-        r.stream = (0, 0)
+        r.streams[0] = Stream::default()
     }
     Ok(0)
 }

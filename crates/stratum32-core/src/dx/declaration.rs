@@ -1,4 +1,4 @@
-//! Stream-zero D3DVERTEXELEMENT9 layouts decoded once at creation. Offsets
+//! D3DVERTEXELEMENT9 layouts decoded once at creation. Offsets
 //! address guest data only after the draw validates stride and buffer bounds.
 use super::*;
 
@@ -14,6 +14,7 @@ pub(super) struct Layout {
 
 pub(super) struct Declaration {
     pub layout: Layout,
+    pub sizes: [u32; 16],
     bytes: Vec<u8>,
 }
 
@@ -21,23 +22,29 @@ fn parse(m: &Machine, p: u32) -> Option<Declaration> {
     let mut layout = Layout::default();
     let mut seen = std::collections::BTreeSet::new();
     let mut position = false;
+    let mut sizes = [0; 16];
+    let mut last = 0usize;
     // D3DDECL_END is counted by GetDeclaration but is not a vertex element.
     for i in 0..=64 {
         let e = m.memory.bytes(p.checked_add(8 * i)?, 8).ok()?;
         if e == [255, 0, 0, 0, 17, 0, 0, 0] {
-            if !position {
+            if !position || sizes[0] == 0 || (layout.transformed && last != 0) {
                 return None;
             }
+            layout.size = sizes[0];
             return Some(Declaration {
                 layout,
+                sizes,
                 bytes: m.memory.bytes(p, (8 * (i + 1)) as usize).ok()?.to_vec(),
             });
         }
         let offset = u16::from_le_bytes([e[2], e[3]]) as u32;
-        if e[..2] != [0, 0]
+        let stream = u16::from_le_bytes([e[0], e[1]]) as usize;
+        if stream >= 16
+            || stream < last
             || e[5] != 0
             || offset & 3 != 0
-            || offset < layout.size
+            || offset < sizes[stream]
             || !seen.insert((e[6], e[7]))
         {
             return None;
@@ -65,8 +72,9 @@ fn parse(m: &Machine, p: u32) -> Option<Declaration> {
             (1..=8 | 10..=11, 0..=15, ty) => element_bytes(ty)?,
             _ => return None,
         };
-        layout.size = offset + size;
-        if layout.size > 4096 {
+        last = stream;
+        sizes[stream] = offset + size;
+        if sizes[stream] > 4096 {
             return None;
         }
     }
@@ -121,6 +129,7 @@ pub(super) fn invoke(m: &mut Machine, n: &str, a: &[u32]) -> Result<u32> {
 // FVF and declaration data are expanded to float4 like a D3D9 vertex fetch.
 #[derive(Clone, Copy, Default)]
 pub(super) struct Fetch {
+    pub stream: usize,
     offset: usize,
     format: u8,
 }
@@ -202,10 +211,11 @@ pub(super) fn fetch_plan(
     inputs: &shader::Signature,
 ) -> Option<Vec<Fetch>> {
     let mut elements = Vec::new();
-    let mut add = |usage, idx, format, offset: u32| {
+    let mut add = |stream: usize, usage, idx, format, offset: u32| {
         elements.push((
             (usage, idx),
             Fetch {
+                stream,
                 format,
                 offset: offset as usize,
             },
@@ -219,25 +229,31 @@ pub(super) fn fetch_plan(
             .iter()
             .take_while(|e| e[0] != 255)
         {
-            add(e[6], e[7], e[4], u16::from_le_bytes([e[2], e[3]]) as u32);
+            add(
+                e[0] as usize,
+                e[6],
+                e[7],
+                e[4],
+                u16::from_le_bytes([e[2], e[3]]) as u32,
+            );
         }
     } else {
-        add(0, 0, 2, 0);
+        add(0, 0, 0, 2, 0);
         if fvf & 0x10 != 0 {
-            add(3, 0, 2, 12)
+            add(0, 3, 0, 2, 12)
         }
         if fvf & 0x20 != 0 {
-            add(4, 0, 0, if fvf & 0x10 != 0 { 24 } else { 12 })
+            add(0, 4, 0, 0, if fvf & 0x10 != 0 { 24 } else { 12 })
         }
         if let Some(offset) = layout.color {
-            add(10, 0, 4, offset)
+            add(0, 10, 0, 4, offset)
         }
         if fvf & 0x80 != 0 {
-            add(10, 1, 4, layout.uv[0].unwrap_or(layout.size) - 4)
+            add(0, 10, 1, 4, layout.uv[0].unwrap_or(layout.size) - 4)
         }
         if let Some(base) = layout.uv[0] {
             for i in 0..(fvf >> 8) & 15 {
-                add(5, i as u8, 1, base + i * 8)
+                add(0, 5, i as u8, 1, base + i * 8)
             }
         }
     }
@@ -247,6 +263,7 @@ pub(super) fn fetch_plan(
         .map_or(1, |n| n + 1);
     let mut plan = vec![
         Fetch {
+            stream: 0,
             format: 255,
             offset: 0
         };
@@ -259,7 +276,8 @@ pub(super) fn fetch_plan(
         } else {
             elements.iter().find(|(k, _)| k == key)?
         };
-        if v.offset + element_bytes(v.format)? as usize > layout.size as usize {
+        let size = decl.map_or(layout.size, |d| d.sizes[v.stream]);
+        if v.offset + element_bytes(v.format)? as usize > size as usize {
             return None;
         }
         plan[i] = *v;

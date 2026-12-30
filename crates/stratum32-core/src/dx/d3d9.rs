@@ -136,6 +136,7 @@ pub(super) fn invoke(m: &mut Machine, kind: Interface, n: &str, a: &[u32]) -> Re
                 m.memory.write_u32(p + 60, 0x1e805)?; // 2D, cube, volume + mipmaps
                 words(m, p + 68, &[0x03030300, 0x03030300, 7, 7])?;
                 m.memory.write_u32(p + 96, 256)?;
+                words(m, p + 188, &[16, 4096])?;
                 words(m, p + 196, &[0xfffe0300, 256, 0xffff0300, 8f32.to_bits()])?;
                 m.memory.write_u32(p + 236, 0x3ff)?; // DeclTypes through FLOAT16_4
                 m.memory.write_u32(p + 240, 4)?;
@@ -243,7 +244,7 @@ pub(super) fn invoke(m: &mut Machine, kind: Interface, n: &str, a: &[u32]) -> Re
             return d3d::invoke(m, kind, method, &[h, unit, key, a[3]]);
         }
         (Device9, "SetStreamSource") => {
-            if a[1] != 0
+            if a[1] >= 16
                 || (a[2] != 0
                     && (!valid(m, a[2], Vertices9)
                         || a[3] > m.resource(a[2])?.size
@@ -251,17 +252,26 @@ pub(super) fn invoke(m: &mut Machine, kind: Interface, n: &str, a: &[u32]) -> Re
             {
                 return Ok(INVALID);
             }
-            bind(m, r.stream.0, a[2])?;
-            m.dx.render.stream_offset = a[3];
-            m.dx.render.stream = (a[2], a[4]);
+            let unit = a[1] as usize;
+            bind(m, r.streams[unit].id, a[2])?;
+            m.dx.render.streams[unit] = if a[2] == 0 {
+                d3d::Stream::default()
+            } else {
+                d3d::Stream {
+                    id: a[2],
+                    offset: a[3],
+                    stride: a[4],
+                }
+            };
         }
         (Device9, "GetStreamSource") => {
-            if a[1] != 0 || a[2..].contains(&0) {
+            if a[1] >= 16 || a[2..].contains(&0) {
                 return Ok(INVALID);
             }
-            m.memory.write_u32(a[3], r.stream_offset)?;
-            m.memory.write_u32(a[4], r.stream.1)?;
-            return give_ref(m, r.stream.0, a[2]);
+            let stream = r.streams[a[1] as usize];
+            m.memory.write_u32(a[3], stream.offset)?;
+            m.memory.write_u32(a[4], stream.stride)?;
+            return give_ref(m, stream.id, a[2]);
         }
         (Device9, "SetIndices") => {
             if a[1] != 0 && !valid(m, a[1], Indices9) {
@@ -375,7 +385,7 @@ pub(super) fn invoke(m: &mut Machine, kind: Interface, n: &str, a: &[u32]) -> Re
             m.dx.render.depth_stencil = a[1];
         }
         (Device9, "DrawIndexedPrimitive" | "DrawPrimitive") => {
-            if r.stream.0 == 0 {
+            if r.streams[0].id == 0 {
                 return Ok(INVALID);
             }
             if n == "DrawIndexedPrimitive" {
