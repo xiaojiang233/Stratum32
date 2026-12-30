@@ -19,11 +19,13 @@ pub(crate) fn page_access(protection: u32) -> Option<u8> {
     })
 }
 
-// First fit over allocated ranges. Freed gaps naturally coalesce.
+// Address-ordered first fit. Scanning every live allocation on each HeapAlloc
+// makes loading large object graphs quadratic even on an unfragmented heap.
 pub(crate) struct Arena {
     start: u32,
     end: u32,
     blocks: BTreeMap<u32, u32>,
+    gaps: BTreeMap<u32, u32>, // free intervals [start, end), always coalesced
     reservations: BTreeMap<u32, u32>, // allocation base -> initial protection
 }
 impl Arena {
@@ -32,32 +34,43 @@ impl Arena {
             start,
             end,
             blocks: BTreeMap::new(),
+            gaps: BTreeMap::from([(start, end)]),
             reservations: BTreeMap::new(),
         }
     }
 
     fn reserve(&mut self, at: u32, size: u32, unit: u32) -> Option<u32> {
         let size = align(size.max(1), unit).ok()?;
-        let mut ptr = if at == 0 { self.start } else { at };
-        if ptr < self.start || !ptr.is_multiple_of(unit) {
+        let (&lo, &hi) = if at == 0 {
+            self.gaps.iter().find(|&(&a, &b)| b - a >= size)?
+        } else {
+            self.gaps.range(..=at).next_back()?
+        };
+        let ptr = if at == 0 { lo } else { at };
+        let end = ptr.checked_add(size)?;
+        if !ptr.is_multiple_of(unit) || end > hi {
             return None;
         }
-        for (&base, &len) in &self.blocks {
-            if ptr.checked_add(size)? <= base {
-                break;
-            }
-            if base + len > ptr {
-                if at != 0 {
-                    return None;
-                }
-                ptr = base + len;
-            }
+        self.gaps.remove(&lo);
+        if lo < ptr {
+            self.gaps.insert(lo, ptr);
         }
-        if ptr.checked_add(size)? > self.end {
-            return None;
+        if end < hi {
+            self.gaps.insert(end, hi);
         }
         self.blocks.insert(ptr, size);
         Some(ptr)
+    }
+
+    fn release_range(&mut self, lo: u32, hi: u32) {
+        let end = self.gaps.remove(&hi).unwrap_or(hi);
+        if let Some((_, prev_end)) = self.gaps.range_mut(..lo).next_back() {
+            if *prev_end == lo {
+                *prev_end = end;
+                return;
+            }
+        }
+        self.gaps.insert(lo, end);
     }
 
     pub fn alloc(&mut self, mem: &mut Memory, size: u32, zero: bool) -> Result<u32> {
@@ -70,7 +83,11 @@ impl Arena {
         Ok(ptr)
     }
     pub fn free(&mut self, ptr: u32) -> bool {
-        self.blocks.remove(&ptr).is_some()
+        let Some(len) = self.blocks.remove(&ptr) else {
+            return false;
+        };
+        self.release_range(ptr, ptr + len);
+        true
     }
     pub fn size(&self, ptr: u32) -> Option<u32> {
         self.blocks.get(&ptr).copied()
@@ -97,6 +114,14 @@ impl Arena {
         if new_len <= limit - ptr {
             if zero && size > old {
                 mem.bytes_mut(ptr + old, (size - old) as usize)?.fill(0);
+            }
+            if new_len < old {
+                self.release_range(ptr + new_len, ptr + old);
+            } else if new_len > old {
+                self.gaps.remove(&(ptr + old));
+                if ptr + new_len < limit {
+                    self.gaps.insert(ptr + new_len, limit);
+                }
             }
             self.blocks.insert(ptr, new_len);
             return Ok(ptr);
@@ -181,8 +206,7 @@ impl Arena {
         flags: u32,
     ) -> Result<bool> {
         let len = match flags {
-            0x8000 if size == 0 => self.blocks.remove(&ptr),
-            0x4000 if size == 0 => self.blocks.get(&ptr).copied(),
+            0x8000 | 0x4000 if size == 0 => self.blocks.get(&ptr).copied(),
             0x4000 if ptr.is_multiple_of(PAGE) => align(size, PAGE)
                 .ok()
                 .filter(|&len| self.contains(ptr, len)),
@@ -193,8 +217,63 @@ impl Arena {
         mem.bytes_mut(ptr, len as usize)?.fill(0);
         mem.protect(ptr, len, 0)?;
         if flags == 0x8000 {
+            self.free(ptr);
             self.reservations.remove(&ptr);
         }
         Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gaps_preserve_first_fit_after_shrink_growth_move_and_release() {
+        let mut mem = Memory::new(8 * PAGE as usize).unwrap();
+        mem.protect(PAGE, PAGE, RW).unwrap();
+        let mut heap = Arena::new(PAGE, 2 * PAGE);
+        let a = heap.alloc(&mut mem, 32, true).unwrap();
+        let b = heap.alloc(&mut mem, 16, true).unwrap();
+        let c = heap.alloc(&mut mem, 8, true).unwrap();
+        assert!(heap.free(b));
+        assert!(!heap.free(b));
+        assert_eq!(heap.realloc(&mut mem, a, 8, false, true).unwrap(), a);
+        assert_eq!(heap.realloc(&mut mem, a, 40, true, true).unwrap(), a);
+        assert_eq!(heap.realloc(&mut mem, a, 49, true, true).unwrap(), 0);
+        assert_eq!(heap.alloc(&mut mem, 7, false).unwrap(), a + 40);
+        mem.write_u32(a, 1234).unwrap();
+        let d = heap.realloc(&mut mem, a, 49, true, false).unwrap();
+        assert_eq!(d, c + 8);
+        assert_eq!(mem.read_u32(d).unwrap(), 1234);
+        assert_eq!(heap.alloc(&mut mem, 40, false).unwrap(), a);
+        for ptr in [a, c, d, a + 40] {
+            assert!(heap.free(ptr));
+        }
+        assert_eq!(heap.alloc(&mut mem, PAGE, false).unwrap(), PAGE);
+        assert_eq!(heap.alloc(&mut mem, 1, false).unwrap(), 0);
+
+        let mut vm = Arena::new(2 * PAGE, 8 * PAGE);
+        let mid = 4 * PAGE;
+        assert_eq!(
+            vm.virtual_alloc(&mut mem, mid, PAGE, 0x3000, 4).unwrap(),
+            mid
+        );
+        assert_eq!(
+            vm.virtual_alloc(&mut mem, mid - PAGE, 2 * PAGE, 0x3000, 4)
+                .unwrap(),
+            0
+        );
+        assert!(vm.virtual_free(&mut mem, mid, 0, 0x4000).unwrap());
+        assert_eq!(
+            vm.virtual_alloc(&mut mem, 0, 3 * PAGE, 0x3000, 4).unwrap(),
+            5 * PAGE
+        );
+        assert!(vm.virtual_free(&mut mem, mid, 0, 0x8000).unwrap());
+        assert!(vm.virtual_free(&mut mem, 5 * PAGE, 0, 0x8000).unwrap());
+        assert_eq!(
+            vm.virtual_alloc(&mut mem, 0, 6 * PAGE, 0x3000, 4).unwrap(),
+            2 * PAGE
+        );
     }
 }

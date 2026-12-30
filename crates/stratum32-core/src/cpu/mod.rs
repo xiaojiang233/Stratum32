@@ -453,6 +453,10 @@ impl Cpu {
                     self.write(mem, i, 0, v)?;
                 }
             }
+            Bswap if width(i, 0)? == 4 => {
+                let value = self.read(mem, i, 0)?;
+                self.write(mem, i, 0, value.swap_bytes())?;
+            }
             Xchg => {
                 let a = self.read(mem, i, 0)?;
                 let b = self.read(mem, i, 1)?;
@@ -657,15 +661,16 @@ impl Cpu {
             | Addpd | Subpd | Mulpd | Divpd | Sqrtpd | Minpd | Maxpd | Xorps | Xorpd | Andps
             | Andpd | Andnps | Andnpd | Orps | Orpd | Comiss | Ucomiss | Comisd | Ucomisd
             | Cmpss | Cmpsd | Cmpps | Cmppd | Cvtsi2ss | Cvtsi2sd | Cvtss2si | Cvttss2si
-            | Cvtsd2si | Cvttsd2si | Cvtss2sd | Cvtsd2ss | Cvtps2pd | Cvtpd2ps | Shufps
-            | Shufpd | Unpcklps | Unpckhps | Unpcklpd | Unpckhpd | Pshufd | Pshuflw | Pshufhw
-            | Pmovmskb | Stmxcsr | Ldmxcsr => self.sse(mem, i)?,
-            Movq | Movd | Emms | Pand | Pandn | Por | Pxor | Paddb | Psubb | Paddsb | Psubsb
-            | Paddusb | Psubusb | Paddw | Psubw | Paddsw | Psubsw | Paddusw | Psubusw | Paddd
-            | Psubd | Pmullw | Pmulhw | Pmulhuw | Pmaddwd | Pavgb | Pavgw | Pcmpeqb | Pcmpeqw
-            | Pcmpeqd | Pcmpgtb | Pcmpgtw | Pcmpgtd | Psllq | Psrlq | Psraw | Psrad | Psllw
-            | Pslld | Psrlw | Psrld | Packsswb | Packssdw | Packuswb | Punpcklbw | Punpckhbw
-            | Punpckhwd | Punpcklwd | Punpckhdq | Punpckldq => {
+            | Cvtsd2si | Cvttsd2si | Cvtss2sd | Cvtsd2ss | Cvtps2pd | Cvtpd2ps | Cvtdq2pd
+            | Cvtdq2ps | Cvtpd2dq | Cvttpd2dq | Cvtps2dq | Cvttps2dq | Shufps | Shufpd
+            | Unpcklps | Unpckhps | Unpcklpd | Unpckhpd | Pshufd | Pshuflw | Pshufhw | Pmovmskb
+            | Stmxcsr | Ldmxcsr | Pslldq | Psrldq | Punpcklqdq | Punpckhqdq => self.sse(mem, i)?,
+            Movq | Movd | Emms | Pextrw | Pinsrw | Pand | Pandn | Por | Pxor | Paddb | Psubb
+            | Paddsb | Psubsb | Paddusb | Psubusb | Paddw | Psubw | Paddsw | Psubsw | Paddusw
+            | Psubusw | Paddd | Psubd | Paddq | Psubq | Pmullw | Pmulhw | Pmulhuw | Pmaddwd
+            | Pavgb | Pavgw | Pcmpeqb | Pcmpeqw | Pcmpeqd | Pcmpgtb | Pcmpgtw | Pcmpgtd | Psllq
+            | Psrlq | Psraw | Psrad | Psllw | Pslld | Psrlw | Psrld | Packsswb | Packssdw
+            | Packuswb | Punpcklbw | Punpckhbw | Punpckhwd | Punpcklwd | Punpckhdq | Punpckldq => {
                 if Self::has_xmm(i) {
                     self.sse(mem, i)?
                 } else {

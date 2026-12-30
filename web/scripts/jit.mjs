@@ -741,6 +741,16 @@ function repeatedMoves() {
 }
 
 function differential() {
+  // Leave a hot counted loop for scalar and packed instructions. Surface the
+  // XMM result in EAX so a matching instruction count alone cannot pass.
+  const packed = [
+    ...counted, 0xb8, ...le32(0x89abcdef), 0x0f, 0xc8, // BSWAP
+    0x66, 0x0f, 0x6e, 0xc0, // MOVD xmm0,eax
+    0xf3, 0x0f, 0xe6, 0xc0, 0x66, 0x0f, 0xe6, 0xc0, // CVTDQ2PD, CVTTPD2DQ
+    0x66, 0x0f, 0x73, 0xf0, 32, 0x66, 0x0f, 0x73, 0xd0, 44, // PSLLQ, PSRLQ
+    0x66, 0x0f, 0xc5, 0xc0, 0, // PEXTRW
+  ];
+  assert.equal(compare(packed, [1, 190, 3, 2, 2, 2, 1]).regs[0], 0xfcda);
   demandPaging();
   repeatedMoves();
   regionFaults();

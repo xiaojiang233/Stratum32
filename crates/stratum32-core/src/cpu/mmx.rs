@@ -5,7 +5,7 @@ fn lanes(bits: u32, op: impl Fn(u32) -> u64) -> u64 {
     let mask = (1u64 << bits) - 1;
     (0..64 / bits).fold(0, |v, i| v | ((op(i) & mask) << (i * bits)))
 }
-fn packed(op: Mnemonic, a: u64, b: u64) -> Result<u64> {
+pub(super) fn packed(op: Mnemonic, a: u64, b: u64) -> Result<u64> {
     let ub = |x: u64, i: u32| ((x >> (8 * i)) & 0xff) as i32;
     let sb = |x: u64, i: u32| (x >> (8 * i)) as i8 as i32;
     let uw = |x: u64, i: u32| ((x >> (16 * i)) & 0xffff) as i32;
@@ -29,10 +29,12 @@ fn packed(op: Mnemonic, a: u64, b: u64) -> Result<u64> {
         Paddusw => lanes(16, |i| (uw(a, i) + uw(b, i)).min(65535) as u64),
         Psubusw => lanes(16, |i| (uw(a, i) - uw(b, i)).max(0) as u64),
         Paddd => lanes(32, |i| d(a, i).wrapping_add(d(b, i)) as u64),
+        Paddq => a.wrapping_add(b),
+        Psubq => a.wrapping_sub(b),
         Psubd => lanes(32, |i| d(a, i).wrapping_sub(d(b, i)) as u64),
         Pmullw => lanes(16, |i| (w(a, i) * w(b, i)) as u64),
         Pmulhw => lanes(16, |i| ((w(a, i) * w(b, i)) >> 16) as u64),
-        Pmulhuw => lanes(16, |i| ((uw(a, i) * uw(b, i)) >> 16) as u64),
+        Pmulhuw => lanes(16, |i| ((uw(a, i) as u64) * (uw(b, i) as u64)) >> 16),
         Pmaddwd => lanes(32, |i| {
             let mul = |j| w(a, j) * w(b, j);
             mul(2 * i).wrapping_add(mul(2 * i + 1)) as u64
@@ -121,12 +123,18 @@ impl Cpu {
         if mm(i.op0_register()) {
             let reg = &mut self.fpu.slots[i.op0_register().number()];
             *reg = f64::from_bits(match op {
+                Pinsrw => {
+                    let shift = 16 * (i.immediate8() & 3);
+                    (reg.to_bits() & !(0xffffu64 << shift)) | ((b as u16 as u64) << shift)
+                }
                 Movq => b,
                 Movd => b as u32 as u64,
                 _ => packed(op, reg.to_bits(), b)?,
             });
         } else if op == Movq && i.op0_kind() == OpKind::Memory {
             m.write(self.address(i, 0)?, &b.to_le_bytes())?
+        } else if op == Pextrw {
+            self.write(m, i, 0, (b >> (16 * (i.immediate8() & 3))) as u16 as u32)?
         } else if op == Movd {
             self.write(m, i, 0, b as u32)?
         } else {
