@@ -32,6 +32,11 @@ impl Shaders {
             .filter_map(|id| self.objects.get(id))
             .fold(0, |x, s| x | s.samplers)
     }
+    pub(super) fn legacy_pixel(&self) -> bool {
+        self.objects
+            .get(&self.bound[1])
+            .is_some_and(|s| s.tokens[0] >> 8 == 0xffff01)
+    }
     pub(super) fn dimensions(&self, stage: usize) -> u32 {
         self.objects
             .get(&self.bound[stage])

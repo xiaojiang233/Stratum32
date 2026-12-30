@@ -1,5 +1,6 @@
 //! Checked D3D token decoder and GLSL ES emitter. Only numeric operands and
 //! fixed templates enter the output. Comments and debug metadata stay opaque.
+mod legacy;
 use super::*;
 use std::fmt::Write;
 
@@ -94,6 +95,7 @@ struct Inst<'a> {
     ctl: u32,
     pred: bool,
     args: &'a [u32],
+    pair: Option<(u32, &'a [u32])>,
 }
 
 fn words(m: &Machine, p: u32, v: Version) -> Option<Vec<u32>> {
@@ -150,6 +152,7 @@ struct Translator {
     blocks: Vec<Block>,
     expanded: usize,
     relative: bool,
+    pads: Vec<(u32, u32)>,
     written_inputs: [bool; 16],
 }
 
@@ -172,6 +175,7 @@ pub(super) fn translate(m: &Machine, p: u32, stage: usize) -> Option<Shader> {
         blocks: vec![],
         expanded: 0,
         relative: false,
+        pads: Vec::new(),
         written_inputs: [false; 16],
     };
     let mut sections = BTreeMap::<u32, Vec<Inst>>::new();
@@ -199,11 +203,24 @@ pub(super) fn translate(m: &Machine, p: u32, stage: usize) -> Option<Shader> {
             ctl: (tkn >> 16) & 255,
             pred: tkn & (1 << 28) != 0,
             args,
+            pair: None,
         };
-        if tkn & 0x4000_0000 != 0
-            || (inst.pred && v.major == 1)
-            || (matches!(op, 28 | 30) && (inst.pred || inst.ctl != 0))
-        {
+        if tkn & 0x4000_0000 != 0 {
+            // Both parts of a PS1 co-issued instruction read the old registers.
+            let last = sections.get_mut(&section)?.last_mut()?;
+            if !v.pixel
+                || v.major != 1
+                || inst.pred
+                || inst.ctl != 0
+                || last.pair.is_some()
+                || !legacy::paired(last.op, last.args, op, args)
+            {
+                return None;
+            }
+            last.pair = Some((op, args));
+            continue;
+        }
+        if (inst.pred && v.major == 1) || (matches!(op, 28 | 30) && (inst.pred || inst.ctl != 0)) {
             return None;
         }
         if op == 30 && args.len() == 1 && ended {
@@ -235,7 +252,7 @@ pub(super) fn translate(m: &Machine, p: u32, stage: usize) -> Option<Shader> {
         }
     }
     t.section(&sections, MAIN, 0)?;
-    if !t.blocks.is_empty() {
+    if !t.blocks.is_empty() || !t.pads.is_empty() {
         return None;
     }
     if v.major == 1 && v.pixel && t.output != 0 {
@@ -589,6 +606,7 @@ impl Translator {
             ctl,
             pred,
             mut args,
+            pair,
         } in sections.get(&id)?
         {
             self.expanded += 1;
@@ -698,7 +716,21 @@ impl Translator {
                     .ok()?;
                 }
                 0xfffd if self.v.pixel && self.v.major == 1 && self.v.minor == 4 => {}
-                _ => self.calculate(op, ctl, pred, &mut args)?,
+                71 | 73 | 84 | 87 if self.v.pixel && self.v.major == 1 => {
+                    self.pad_or_depth(op, &mut args)?
+                }
+                _ => {
+                    let (target, mask, expr) = self.calculate(op, ctl, pred, &mut args)?;
+                    if let Some((op2, mut rest)) = pair {
+                        let (second, other, rhs) = self.calculate(op2, 0, false, &mut rest)?;
+                        if !rest.is_empty() {
+                            return None;
+                        }
+                        writeln!(self.code,"{{ vec4 tmpA={expr}; vec4 tmpB={rhs}; {target}.{mask}=tmpA.{mask}; {second}.{other}=tmpB.{other}; }}").ok()?;
+                    } else {
+                        writeln!(self.code, "{target}.{mask}=({expr}).{mask};").ok()?;
+                    }
+                }
             }
             if !args.is_empty() {
                 return None;
@@ -707,7 +739,13 @@ impl Translator {
         (self.blocks.len() == start).then_some(())
     }
 
-    fn calculate(&mut self, op: u32, ctl: u32, pred: bool, a: &mut &[u32]) -> Option<()> {
+    fn calculate(
+        &mut self,
+        op: u32,
+        ctl: u32,
+        pred: bool,
+        a: &mut &[u32],
+    ) -> Option<(String, String, String)> {
         let dst = take(a)?;
         let mask = (dst >> 16) & 15;
         let name = self.dest(dst, a)?;
@@ -721,38 +759,8 @@ impl Translator {
         };
         let old_pixel = self.v.major == 1 && self.v.pixel;
         let mut expr = match op {
-            64 | 66 if old_pixel && self.v.minor < 4 => {
-                let (3, n @ 0..=3) = reg(dst) else {
-                    return None;
-                };
-                if op == 64 {
-                    format!("clamp(stageIO[{n}],0.,1.)")
-                } else {
-                    let s = self.sampler(n)?;
-                    format!("texture({s},stageIO[{n}].xy)")
-                }
-            }
-            64 if old_pixel => self.source(a)?,
-            66 if old_pixel => {
-                let coord = self.source(a)?;
-                let s = self.sampler(reg(dst).1)?;
-                format!("texture({s},{coord}.xy)")
-            }
-            69 | 70 | 82 | 83 | 85 if old_pixel => {
-                let x = self.source(a)?;
-                let n = reg(dst).1;
-                if n >= 6 {
-                    return None;
-                }
-                let s = self.sampler(n)?;
-                match op {
-                    69 => format!("texture({s},{x}.wx)"),
-                    70 => format!("texture({s},{x}.yz)"),
-                    82 => format!("texture({s},{x}.xy)"),
-                    83 => format!("texture({s},vec2(dot(stageIO[{n}].xyz,{x}.xyz),0.))"),
-                    85 => format!("vec4(dot(stageIO[{n}].xyz,{x}.xyz))"),
-                    _ => return None,
-                }
+            64..=70 | 72 | 74 | 76 | 77 | 82 | 83 | 85 | 86 | 89 if old_pixel => {
+                self.legacy_texture(op, dst, a)?
             }
             66 | 93 | 95 if (self.v.pixel || op == 95) && self.v.major >= 2 => {
                 let x = self.source(a)?;
@@ -924,8 +932,7 @@ impl Translator {
             expr = format!("mix({name},({expr}),notEqual({p},vec4(0.)))")
         }
         let mask = lanes(mask);
-        writeln!(self.code, "{name}.{mask}=({expr}).{mask};").ok()?;
-        Some(())
+        Some((name, mask, expr))
     }
 }
 fn take(a: &mut &[u32]) -> Option<u32> {

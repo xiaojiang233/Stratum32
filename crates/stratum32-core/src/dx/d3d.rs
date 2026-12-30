@@ -482,6 +482,10 @@ pub(super) fn invoke(m: &mut Machine, kind: Interface, n: &str, a: &[u32]) -> Re
             .memory
             .write_u32(a[2], *r.states.get(&a[1]).unwrap_or(&0))?,
         (Device, "SetTextureStageState") => {
+            if nine && a[1] < 8 && matches!(a[2], 7..=10 | 22 | 23) && r.enabled {
+                r.batch = None;
+                r.commands.extend([21, a[1], a[2], a[3]]);
+            }
             r.stages.insert((a[1], a[2]), a[3]);
         }
         (Device, "GetTextureStageState") => m
@@ -596,6 +600,7 @@ fn draw(m: &mut Machine, n: &str, a: &[u32]) -> Result<u32> {
         }
     };
     let sampled = r.shaders.samplers() | if r.shaders.bound[1] == 0 { 3 } else { 0 };
+    let mut implicit = r.shaders.legacy_pixel().then_some(0u32);
     if r.api9 {
         let dims = (r.shaders.dimensions(1) as u64) | ((r.shaders.dimensions(0) as u64) << 32);
         for (unit, &id) in r.textures.iter().enumerate() {
@@ -608,6 +613,12 @@ fn draw(m: &mut Machine, n: &str, a: &[u32]) -> Result<u32> {
                 Some(VolumeTexture9) => 2,
                 _ => return Ok(INVALID),
             };
+            if let Some(ref mut bits) = implicit {
+                if unit < 16 {
+                    *bits |= (dimension as u32) << (2 * unit);
+                    continue;
+                }
+            }
             if ((dims >> (2 * unit)) & 3) != dimension {
                 return Ok(INVALID);
             }
@@ -855,6 +866,10 @@ fn draw(m: &mut Machine, n: &str, a: &[u32]) -> Result<u32> {
     }
     let r = &mut m.dx.render;
     if r.enabled {
+        if let Some(bits) = implicit {
+            r.batch = None;
+            r.commands.extend([22, bits]);
+        }
         for (unit, id) in extra {
             let state = |k| r.stages.get(&(unit, k)).copied().unwrap_or(0) & 255;
             r.commands.extend([

@@ -158,7 +158,7 @@ function shaders() {
 // different register numbers in the two stages. Only IF + two REP iterations
 // can turn the red vertices yellow using c223. SM1 uses implicit lengths.
 function shaderPipeline(profile) {
-  const legacy = profile === 'sm1';
+  const legacy = profile === 'sm1' || profile === 'pair';
   return program({kernel32: ['Sleep','ExitProcess'], d3d9: ['Direct3DCreate9']},
     ({emit,call,method,buf}) => {
       const root=data+64, dev=data+68, vs=data+72, ps=data+76;
@@ -182,7 +182,12 @@ function shaderPipeline(profile) {
         0x04000002,0xe00f0000,0x90e40000,0xa0e42000,0xb0000000,
         0x02000001,0xe00f0001,0x90e40001,0xffff,
       ]);
-      words(240,profile === 'flow' ? [
+      words(240,profile === 'pair' ? [
+        0xffff0103,1,0x800f0000,0x90e40000, // r0 is red
+        1,0x80070000,0x90c60000, // mov r0.rgb,v0.bgra
+        0x40000001,0x80080000,0x80000000, // +mov r0.a,r0.r
+        1,0x80070000,0x80ff0000,0xffff, // r0.rgb gets old red from alpha
+      ] : profile === 'flow' ? [
         0xffff0300,
         0x02000001,0x800f0000,0xa0e40000, // mov r0,c0
         0x01000019,0xa0e41000, // call l0
@@ -276,20 +281,29 @@ function shaderTargets() {
 
 // Only +Z of the cube and slice one of the volume have the expected color.
 // Use the final vertex sampler for the third variant.
-function layeredTexture(cube, vertex = false) {
+function layeredTexture(cube, vertex = false, matrix = false) {
   return program({kernel32:['Sleep','ExitProcess'],d3d9:['Direct3DCreate9']},({call,method,emit,buf})=>{
     const root=data+64,dev=data+68,tex=data+72,lock=data+76,shader=data+88;
     const words=(off,list)=>list.forEach((v,i)=>buf.writeUInt32LE(v,off+4*i));
     words(0,[320,240,0,1,0,0,1,0,1]);
     const one=0x3f800000;
     for (let i=0;i<4;++i) {
-      buf.writeFloatLE(vertex ? 2*(i&1)-1 : (i&1)*320-0.5,96+i*16);
-      buf.writeFloatLE(vertex ? 1-2*(i>>1) : (i>>1)*240-0.5,100+i*16);
+      buf.writeFloatLE(vertex || matrix ? 2*(i&1)-1 : (i&1)*320-0.5,96+i*16);
+      buf.writeFloatLE(vertex || matrix ? 1-2*(i>>1) : (i>>1)*240-0.5,100+i*16);
       words(104+i*16,[0,one]);
     }
     const dcl=[0x0200001f,cube ? 0x98000000 : 0xa0000000,0xa00f0803,
       0x05000051,0xa00f0000,0,0,cube ? one : 0x3f400000,0];
-    words(176,vertex ? [
+    if (matrix) words(272,[
+      0xfffe0101,81,0xa00f0000,0,0,one,0,81,0xa00f0001,0,0,0,0,
+      1,0xc00f0000,0x90e40000,1,0xe00f0000,0xa0e40000,1,0xe00f0001,0xa0e40001,
+      1,0xe00f0002,0xa0e40001,1,0xe00f0003,0xa0e40000,0xffff,
+    ]);
+    words(176,matrix ? [
+      0xffff0103,64,0xb00f0000,
+      73,0xb00f0001,0xb0e40000,73,0xb00f0002,0xb0e40000,
+      74,0xb00f0003,0xb0e40000,1,0x800f0000,0xb0e40003,0xffff,
+    ] : vertex ? [
       0xfffe0300,0x0200001f,0x80000000,0x900f0000,
       0x0200001f,0x80000000,0xe00f0000,0x0200001f,0x8000000a,0xe00f0001,
       ...dcl,0x02000001,0xe00f0000,0x90e40000,
@@ -316,10 +330,14 @@ function layeredTexture(cube, vertex = false) {
       emit(0xa1,...bytes(lock+8),0xc7,0,...bytes(0xffff0000),0xc7,0x40,4,...bytes(0xff00ff00));
       method(tex,20,0);
     }
+    if (matrix) {
+      method(dev,91,data+272,shader);
+      method(dev,92,mem(shader));
+    }
     method(dev,vertex ? 91 : 106,data+176,shader);
     method(dev,vertex ? 92 : 107,mem(shader));
     method(dev,65,vertex ? 260 : 3,mem(tex));
-    method(dev,89,vertex ? 2 : 4);
+    method(dev,89,vertex || matrix ? 2 : 4);
     method(dev,41);
     method(dev,83,5,2,data+96,16);
     method(dev,42);
@@ -531,6 +549,7 @@ try {
   for (const [profile, expected, title] of [
     ['sm3', [255,255,0,255], 'SM3 relative address, varying, IF, REP, i15/b15 and c223'],
     ['sm1', [0,0,255,255], 'VS 1.1 + PS 1.4'],
+    ['pair', [255,255,255,255], 'PS 1.3 co-issued color/alpha reads'],
     ['flow', [0,255,0,255], 'SM3 CALL, LOOP, SETP and predicated ADD'],
   ]) {
     await load(profile + '.exe',shaderPipeline(profile));
@@ -552,15 +571,15 @@ try {
   }),[[0,255,0,255],[64,0,255,255],[192,0,255,255]]);
   await wait('Exited (0)');
   console.log('D3D9 MRT oC1 sampled via s15 and TEXLDL passed.');
-  for (const [name,cube,vertex] of [['cube',true,false],['volume',false,false],['vertex-cube',true,true]]) {
-    await load(name+'.exe',layeredTexture(cube,vertex));
+  for (const [name,cube,vertex] of [['cube',true,false],['volume',false,false],['vertex-cube',true,true],['matrix',true,false]]) {
+    await load(name+'.exe',layeredTexture(cube,vertex,name==='matrix'));
     await page.click('#run');
     await wait('Sleeping');
     assert.deepEqual(await page.locator('canvas').evaluate(c =>
       [...c.getContext('2d').getImageData(160,120,1,1).data]),
       cube ? [0,0,255,255] : [0,255,0,255],name);
     await wait('Exited (0)');
-    console.log('D3D9 '+name+' '+(vertex ? 'vertex TEXLDL' : 'DSX/DSY and TEXLDD')+' passed.');
+    console.log('D3D9 '+name+' '+(vertex ? 'vertex TEXLDL' : name==='matrix' ? 'PS 1.3 TEXM3X3' : 'DSX/DSY and TEXLDD')+' passed.');
   }
   await load('readback.exe', readRenderTarget());
   await page.click('#run');

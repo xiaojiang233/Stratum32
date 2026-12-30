@@ -2,7 +2,10 @@
 const samplerDecl = (start: number, count: number, dimensions: number) =>
   Array.from({length: count}, (_, i) => {
     const kind = ['2D', 'Cube', '3D'][(dimensions >>> (2*i)) & 3];
-    return 'uniform highp sampler' + kind + ' img' + (i+start) + ';';
+    const decl = 'uniform highp sampler' + kind + ' img' + (i+start) + ';';
+    if (start !== 0 || i >= 6) return decl;
+    const coord = kind === '2D' ? 'xy' : 'xyz';
+    return decl + '\n#define legacy' + i + '(p) texture(img' + i + ',(p).' + coord + ')';
   }).join('\n');
 const registers = (stage: number) => `
 layout(std140) uniform Bank${stage} {
@@ -67,6 +70,8 @@ uniform bool inverted;
 ${body ? registers(1) : ''}
 ${samplerDecl(0,body ? 16 : 2,dimensions)}
 
+uniform vec4 bump[8];
+uniform vec2 lum[8];
 uniform bool textured;
 uniform bool textured1;
 uniform vec4 factor;
@@ -105,6 +110,7 @@ void main(){
   ${body ? `
   ${locals}
   vec4 tc[6], depthOut=vec4(0.);
+  vec2 smRows=vec2(0.);
   ${body}
   vec4 c=result;
   ` : `
@@ -147,6 +153,8 @@ export class DirectX {
   private programs = new Map<string, WebGLProgram>();
   private shaders = ['', ''];
   private dimensions = [0, 0];
+  private bump = new Float32Array(32);
+  private luminance = new Float32Array(16);
   // std140: 256/224 float4, 16 int4, 16 BOOLs packed into four ivec4.
   // Preserve bits for signed integers, NaNs and boolean values.
   private constants = [256,224].map(n => new Uint32Array(n * 4 + 80));
@@ -370,6 +378,8 @@ export class DirectX {
         gl.bindBuffer(gl.UNIFORM_BUFFER, this.banks[i]);
         gl.bufferSubData(gl.UNIFORM_BUFFER, 0, this.constants[i]);
       }
+      gl.uniform4fv(u('bump[0]'), this.bump);
+      gl.uniform2fv(u('lum[0]'), this.luminance);
       this.dirtyConstants = false;
     }
     const d = data.subarray(i, i + 41);
@@ -509,6 +519,9 @@ export class DirectX {
         }
         this.mirror=false;
         this.inverted=false;
+        this.bump.fill(0);
+        this.luminance.fill(0);
+        this.dirtyConstants = true;
         this.multisample(0);
         this.raster = undefined;
         gl.disable(gl.SCISSOR_TEST);
@@ -562,6 +575,18 @@ export class DirectX {
         gl.texSubImage2D(gl.TEXTURE_2D, level, x, y, w, h, gl.RGBA, gl.UNSIGNED_BYTE,
           new Uint8Array(data.buffer, data.byteOffset + 4 * i, 4 * w * h));
         i += w * h;
+      } else if (op === 21) {
+        const unit = data[i++], key = data[i++];
+        const value = new Float32Array(data.buffer, data.byteOffset + 4*i++, 1)[0];
+        if (key <= 10) this.bump[4*unit + key - 7] = value;
+        else this.luminance[2*unit + key - 22] = value;
+        this.dirtyConstants = true;
+      } else if (op === 22) {
+        const dimensions = data[i++];
+        if (dimensions !== this.dimensions[1]) {
+          this.dimensions[1] = dimensions;
+          this.dirtyShaders = true;
+        }
       } else if (op === 20) {
         const [id, kind, level, w, h, planes] = data.subarray(i, i+6);
         i += 6;
