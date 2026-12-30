@@ -1,6 +1,24 @@
 # JIT 基准记录 · 2026-12-30
 
-## 最新构建的实测结果
+## 目录默认容量 512 MiB 回归
+
+使用 [113f563](https://github.com/xiaojiang233/Stratum32/commit/113f563b642939d906249021380a7bfb772069b1) 的 release WASM 和无头 Chromium 158.0.8127.0，按下文的输入序列运行《东方红魔乡》体验版 0.13。两个基准各跑一轮，均先跑 BlockInterpreter。测量区间为第 655 至 1210 帧。此处只记录一次回归检查，不能据此推断容量调整对帧率的因果影响。
+
+| 后端 | 不含 WebGL 提交的耗时 | 每帧耗时 | 完整页面耗时 | 完整页面 FPS |
+| --- | ---: | ---: | ---: | ---: |
+| BlockInterpreter | 4576.0 ms | 8.25 ms | 18108.2 ms | 30.65 |
+| JIT | 3853.7 ms | 6.94 ms | 17465.8 ms | 31.78 |
+
+脱离页面的基准在第 180、515、655、855、985、1210 帧比较寄存器、步数、累计图形命令字数和单帧命令校验值，两后端全部一致。测量区间客体共执行 416,899,457 条指令。页面基准通过 Open folder 加载，包含 WebGL2、浏览器调度和限帧。
+
+```sh
+cd web
+npm run build
+GAME_DIR="/path/to/th06-trial" MEMORY_MIB=512 ROUNDS=1 npm run bench:th06
+GAME_DIR="/path/to/th06-trial" ROUNDS=1 npm run bench:th06:fps
+```
+
+## 128 MiB 历史基线
 
 在 Linux x64 比较 [68c0f05](https://github.com/xiaojiang233/Stratum32/commit/68c0f057ff90fbac6fdc95875aa632beea7ed6f7) 和上一版 [86edb04](https://github.com/xiaojiang233/Stratum32/commit/86edb04a6eb6ed0af5942033c6b14c36b1a1c0b6)。以下测试串行执行，使用 release 绑定。《东方红魔乡》测的是体验版 0.13，文件哈希和输入序列见下文。游戏文件没有加入仓库。
 

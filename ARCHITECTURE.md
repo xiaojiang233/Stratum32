@@ -42,6 +42,8 @@ Vite → WASM ──┘       │
 
 Config.memory_size、Config.image_base 可覆盖默认值。映像必须位于进程结构之后。堆起点为映像末尾向上对齐 64 KiB，堆与虚拟分配区的分界在堆起点和栈保护页之间的中点，向上按页对齐。栈固定在内存末端。
 
+CLI 和网页用同一个 `guest_memory_size` 校验 64–1024 MiB 的选择。单文件默认 64 MiB，目录模式 512 MiB。网页在加载 EXE 或 Reset 时重新分配后备内存。子进程继承容量，每个进程独立分配。单次申请仍受所在分配区和碎片限制。`GlobalMemoryStatus` 和 `GlobalMemoryStatusEx` 读客体内存总量与两个分配区的空闲量，虚拟区保留的地址在释放前计为占用。
+
 [进程初始化](crates/stratum32-core/src/runtime.rs) 设置 FS:[0] 为 SEH 链尾 0xFFFFFFFF，FS:[0x18] 指向 TEB，FS:[0x30] 指向 PEB，FS:[0x34] 存放 LastError。PEB+0x08 为映像基址，+0x0C 指向 Ldr（+0x0C 是双向循环链表头），+0x10 指向进程参数（+0x40 是命令行 UNICODE_STRING），+0x18 为进程堆。
 
 ## 执行和调试
@@ -119,16 +121,18 @@ Config.memory_size、Config.image_base 可覆盖默认值。映像必须位于�
 - **DirectDraw 7 → 软件帧缓冲**（[dx/ddraw.rs](crates/stratum32-core/src/dx/ddraw.rs)）：支持 8/16/24/32 bpp 表面、`DDSCAPS_COMPLEX | DDSCAPS_FLIP` 后备缓冲、`Blt`/`BltFast`（填充、色键透明与缩放）、`Flip` 与 `GetDC`/`ReleaseDC` 互通，直接输出到 `graphics.front`。
 - **Direct3D 8 → WebGL2**（[dx/d3d.rs](crates/stratum32-core/src/dx/d3d.rs)、[dx/resources.rs](crates/stratum32-core/src/dx/resources.rs)、[web/src/directx.ts](web/src/directx.ts)）：支持 DXT1/DXT3/DXT5 软解压、双纹理阶段（`op=7` 41 字 header + 9 字/顶点含 `uv1`）、离屏 RenderTarget FBO（`op=8`）、矩阵/UV 变换（保留 `D3DFVF_XYZRHW`）、6 字段 `D3DVIEWPORT8`（`gl.depthRange(minZ, maxZ)`）与相邻 quad 批处理。
 - **Direct3D 9** 的[适配层](crates/stratum32-core/src/dx/d3d9.rs)使用独立的 32 位 COM 虚表和 IID，按 56 字节的 D3DPRESENT_PARAMETERS 和 D3D9 表面描述处理参数。将 FVF、采样状态、流偏移及带符号的 BaseVertexIndex 转入共用固定管线。绑定资源由设备持有引用，解绑、Reset 或销毁时释放。[D3D9Ex](crates/stratum32-core/src/dx/ex.rs) 与基础接口共用虚表前缀，仅 Ex 对象支持扩展 IID 和新增槽位。4× MSAA 主缓冲使用 RGB8 和 DEPTH_COMPONENT16 多采样缓冲，Present 时通过 blit 解析到无 alpha 画布。未覆盖的 HRESULT 方法返回 D3DERR_NOTAVAILABLE。[浏览器测试](web/scripts/apis.mjs)从内存构造 PE，经 IAT、虚表和 WebGL2 绘制三角形，回读前景和背景像素。
+- **D3D9 顶点与贴图** 的[顶点声明](crates/stratum32-core/src/dx/declaration.rs)按流 0 解析 POSITION 或 POSITIONT、D3DCOLOR 和两组 FLOAT2 纹理坐标。声明保留原始元素用于 GetDeclaration，绘制前检查偏移、步幅和缓冲区范围。[纹理资源](crates/stratum32-core/src/dx/resources.rs)按宽高逐级减半至 1×1，Levels 为 0 表示完整链。每级独立计算行距和字节范围，DXT1/3/5 按 4×4 块计算。表面与纹理按所有者和级别共享锁。第 0 级沿用旧上传命令，命令 13 上传其余级别。WebGL2 按纹理阶段绑定采样器，使用客体写入的各级数据。测试用黑色基级和绿色次级验证缩小采样。当前渲染目标只支持第 0 级，暂不自动生成 mip 数据。
 - **DirectSound + MMIO 流式 BGM**（[dx/sound.rs](crates/stratum32-core/src/dx/sound.rs)、[hle/winmm.rs](crates/stratum32-core/src/hle/winmm.rs)、[web/src/game.ts](web/src/game.ts)）：`winmm.dll` 从 VFS 直接提供 128 KiB 客体 `MMIO_ALLOCBUF` 窗口并支持按需延迟读取，同时为缺失的手柄和波形设备返回无设备状态；`IDirectSoundNotify` 按 `audio_us` 真实音频游标触发播放偏移事件及 `DSBPN_OFFSETSTOP`，唤醒工作线程续填缓冲。`Unlock` 在播放中的流式缓冲上发送增量 PCM 补丁（`op=2`），`SetVolume`/`SetPan` 实时更新增益与声像。浏览器端对一次性音效使用 `AudioBufferSourceNode`，对流式 BGM 使用内联 `AudioWorkletNode`（6 秒立体声环形缓冲 + 线性插值重采样）。
-- **可编程管线** 由[受限翻译器](crates/stratum32-core/src/dx/shader.rs)读取最多 1,024 个 DWORD 的 VS/PS 2.0 标记，拒绝不支持的操作码、寄存器和寻址模式。固定模板生成 GLSL，注释和客体字符串不会成为源码。绑定、常量和重置分别使用图形命令 10、11、12。WebGL2 最多缓存 32 种着色器组合。当前实现只覆盖固定 FVF 输入的直线程序，设备能力表保守地不宣称完整 SM2 支持。
+- **可编程管线** 由[受限翻译器](crates/stratum32-core/src/dx/shader.rs)读取最多 1,024 个 DWORD 的 VS/PS 2.0 标记，拒绝不支持的操作码、寄存器和寻址模式。固定模板生成 GLSL，注释和客体字符串不会成为源码。绑定、常量和重置分别使用图形命令 10、11、12。WebGL2 最多缓存 32 种着色器组合。当前实现只覆盖固定输入语义的直线程序，设备能力表保守地不宣称完整 SM2 支持。
 - **WinMM MIDI 输出** 通过[虚拟端口](crates/stratum32-core/src/hle/winmm/midi.rs)排队短消息、重置和双声道音量。浏览器的[合成器](web/src/midi.ts)响应 16 通道、32 复音、音符开关、力度、通道及复音压力、弯音、延音、音量、表情、声像和程序切换。支持无回调、窗口消息和 stdcall 函数回调。长消息只识别 GM 系统重置类 SysEx，其他消息返回不支持。无外部音色库或硬件端口，CLI 默认无设备。
 - **SEH 与硬件异常**（[bridge/seh.rs](crates/stratum32-core/src/bridge/seh.rs)）：支持按当前线程 `FS:[0]` 异常链派发 `RaiseException` 以及 `#DE`（除零/商溢出）和访问违例（AV）硬件异常（无处理器时保持显式报错），并应用客体修改后的 `CONTEXT`。
-- **WinINet** 由[兼容层](crates/stratum32-core/src/hle/wininet.rs)维护每进程会话、连接、请求和读取游标。同步 GET 挂起时保留原 thunk、ESP 和活动进程。宿主交付一次结果，重试同一调用完成返回。HTTP 错误状态仍可读取响应体，传输错误写入线程的 LastError。[浏览器](web/src/internet.ts)逐次验证用户指定的单一 HTTPS 源，拒绝非默认端口、URL 凭据、IP 字面量和重定向。请求遵循 CORS，省略 Cookie 与 referrer。超时 15 秒，每进程至多 64 个句柄、8 MiB 已缓冲响应体。CLI 的 WinINet 保留离线行为。
-- **[原生 WinSock](crates/stratum32-core/src/hle/wsock/native.rs)** 按进程维护分协议的 IPv4 对端列表。连接及 sendto 逐次核对 IP 与端口。UDP 使用已连接套接字筛选响应来源。主机套接字仅通过客体句柄引用，接收前校验整个目标缓冲区，接收时不让宿主持有越过调用的客体指针。最终 WSACleanup 关闭该进程所有套接字。WSAGetLastError 与 GetLastError 读取相同的线程 TEB 字段。
+- **WinINet** 由[兼容层](crates/stratum32-core/src/hle/wininet.rs)维护每进程会话、连接、请求和读取游标。同步操作挂起时保留原 thunk、ESP 和活动进程。收到传输结果后重试同一调用，HTTP 错误状态仍可读取响应体，传输错误写入线程的 LastError。[浏览器](web/src/internet.ts)默认离线。单站模式逐次检查 HTTPS 源，只允许无自定义头和请求体的 GET，拒绝重定向。用户手动开启完全访问后，当前程序和子进程可以访问任意 HTTP(S) 站点，包括本机和局域网，允许常用请求方法、受限请求头、二进制上传和重定向。两种模式都遵循浏览器跨域限制，不携带 Cookie、Authorization 或 referrer。请求超时 15 秒，单次上传上限 8 MiB，每进程最多 64 个句柄、8 MiB 已缓冲响应体。撤销时中止在途传输，已发送的数据无法收回。重置、换程序或增加挂载均清除授权。CLI 的 WinINet 仍离线。
+- **[原生 WinSock](crates/stratum32-core/src/hle/wsock/native.rs)** 按进程维护分协议的 IPv4 对端列表。受限模式的 connect 和 sendto 逐次核对 IP 和端口，UDP 由操作系统筛选响应来源。显式启用 `--network-full` 才开放系统 DNS、UDP bind、多对端收发和广播选项。`gethostbyname` 的 hostent 存放在线程专用客体缓冲区。UDP 及已连接 TCP 支持 FIONBIO。TCP_NODELAY 和 SO_BROADCAST 可在连接或绑定前配置。MSG_PEEK 通过宿主套接字查看数据，不消耗接收队列。接收前校验完整输出缓冲区，不跨调用保留客体指针。权限切换或最终 WSACleanup 关闭进程所有套接字。WSAGetLastError 与 GetLastError 共用线程的 TEB 字段。
 - **INI 配置** 的[兼容层](crates/stratum32-core/src/hle/win2k/profile.rs)将 Profile 系列指向虚拟 `C:\WINDOWS\win.ini`，PrivateProfile 系列使用调用者指定的虚拟路径。A/W 接口共用解析、大小写无关的 ASCII 键匹配和 VFS 写入层。文件有 UTF-16LE BOM 时保留原编码，其他文件按 CP932 处理。部分缓冲区读取和整节枚举分别保留一个、两个终止符。已登记但未挂载的文件先交由宿主加载，再用原参数重试读写。
-- **延迟 VFS 与存档**（[vfs.rs](crates/stratum32-core/src/vfs.rs)、[web/src/game.ts](web/src/game.ts)）：用户选择的本地目录只登记路径不预读全部数据；`CreateFileA/W`、`mmioOpenA` 或 `CreateProcessA/W` 命中未加载文件时暂停当前切片并向宿主请求字节，加载完成后继续执行。运行时修改的小型配置文件（`.cfg`/`.ini`/`.sav`/`.save`/`.dat`，≤ 256 KiB）按目录名通过 `localStorage` 持久化。
+- **延迟 VFS 与存档** 由[虚拟文件系统](crates/stratum32-core/src/vfs.rs)保存规范路径、原始文件名和宿主提供的 64 位长度。目录查询只遍历匹配的有序键范围，合并显式和隐式子目录。GetFileAttributesEx 与 FindFirstFileEx 可直接读取长度，实际文件内容优先于挂载信息。SetFilePointerEx 接收两个 DWORD 组成的有符号位移，超出当前 32 位文件偏移范围时失败并保留原位置。[浏览器](web/src/game.ts)预加载选中的 EXE 和同目录 DLL。打开延迟文件或加载尚未读取的 DLL 时挂起当前调用，请求文件后重试。小型配置与存档文件（`.cfg`、`.ini`、`.sav`、`.save`、`.dat`，≤ 256 KiB）按目录名通过 localStorage 持久化。
+- **[DLL 加载](crates/stratum32-core/src/loader.rs)** 保留显式相对路径中的目录，在当前目录下解析。无目录的名称依次查找 EXE 目录、当前目录、系统目录和根目录。首个匹配项为延迟挂载文件时优先等它就绪。静态导入生成的 thunk 与真实模块分开处理，加载后 GetModuleHandle 优先返回客体模块基址。
 - **多进程派生与共享 IPC**（[lib.rs](crates/stratum32-core/src/lib.rs)、[stratum32-wasm](crates/stratum32-wasm/src/lib.rs)）：`CreateProcessA/W` 设置 `pending_spawn` 后立即中断 `run_slice`，由宿主（CLI 或 WASM）加载子 EXE 并调用 `spawn_pending()` 创建共享 `Ipc` 与 VFS 的子进程；`WaitForSingleObject` 等待子进程句柄时交还宿主调度。
 
 ## 后续扩展
 
-D3D9 多级贴图、独立顶点声明、更多着色器指令、硬件 MIDI、OpenGL、DirectShow、异步 WinSock 及 WASM 热点块的间接跳转优化。
+D3D9 多流顶点输入、自动生成 mip 链、更多着色器指令、硬件 MIDI、OpenGL、DirectShow、异步 WinSock 及 WASM 热点块的间接跳转优化。

@@ -52,14 +52,17 @@ cargo run --release -- --game-dir --limit 50000000 --dump-frame out.ppm /path/to
 ```sh
 cargo run -- --allow-tcp 127.0.0.1:8080 client.exe
 cargo run -- --allow-udp 127.0.0.1:8080 client.exe
+# 仅用于可信程序。允许访问外网、局域网和本机服务
+cargo run --release -- --game-dir --memory-mib 1024 --network-full /path/to/client.exe
 ```
 
-TCP 和 UDP 分别授权，每个参数都能重复使用。只给可信程序授权，它可以向获准对端发送挂载文件中的数据。每个进程最多 32 个套接字，阻塞连接、收发超时为 3 秒。没有授权的目标不会收到数据。仅支持客户端，不提供 DNS 解析、监听、非阻塞套接字或通用 `select`。网页联网仍使用 WinINet，和这些 CLI 参数独立。
+TCP 和 UDP 分别授权，每个参数都能重复使用。只想连接固定服务器时，优先使用这些参数。加上 `--network-full` 会放开当前进程的 IPv4 目标限制，允许系统 DNS 解析、TCP 出站连接、UDP 绑定端口和多对端收发。程序可以向外发送挂载数据，绑定 UDP 端口后也可以接收其他主机的数据。每个进程最多 32 个套接字，阻塞连接和收发超时为 3 秒。支持 UDP 和已连接 TCP 的 `FIONBIO`。暂不支持 TCP 监听、非阻塞连接或通用 `select`。网页联网使用单独的 WinINet 授权。
 
 常用参数：
 
 - `--mount guest=local`：可重复指定，仅将指定文件读入内存 VFS，运行时改写不落盘。
-- `--game-dir`：将目标程序所在目录按需延迟挂载到 `C:\game\` 并使用 128 MiB 客户内存（支持多进程子程序启动与共享 IPC）。
+- `--game-dir` 将目标程序所在目录延迟挂载到 `C:\game\`，默认分配 512 MiB 客体内存。单文件默认 64 MiB。
+- `--memory-mib N` 可以覆盖默认容量，接受 64 到 1024 之间的整数。该容量包含 PE 映像、栈、堆和虚拟分配区。单次 `VirtualAlloc` 还受虚拟分配区的连续空闲空间限制。
 - `--imports [--json]`：静态扫描 PE32 导入表与 HLE 覆盖率。
 - `--dump-frame PATH.ppm`：导出当前帧缓冲为 PPM 图像。
 - `--gui-test`：针对内置 GUI 示例注入空格、点击与 `WM_CLOSE` 并校验像素变化与退出。
@@ -89,11 +92,21 @@ npm run dev
 - **Open folder** / 拖入目录：按需延迟只读挂载整个目录到 `C:\`。根目录仅含一个 `.exe` 时自动运行；含多个 `.exe` 时打开只读文件管理器供选择。
 - **Files**：打开只读 `C:\` 文件管理器，支持目录浏览、文本/图片/音频/十六进制预览及直接运行其中任意 `.exe`。
 - **分辨率切换器**：`Auto` 保留紧凑窗口。9 档固定分辨率从 640×480 到 1920×1080，切换时更新客体桌面、显示模式和全屏缓冲区。窗口化 D3D8/9 程序仍可指定自己的后备缓冲尺寸。
-- **联网** 默认离线。加载程序后点击文件名，在 WinINet 输入框填入一个 HTTPS 源，如 `https://registry.npmjs.org`，按回车后运行。仅允许该程序及其子进程向这个站点发 GET，目标需允许浏览器跨域访问。客体可以把挂载数据放入 URL，请只授权可信程序。清空输入框立即撤销，重置或换程序会清除授权。
+- **启动设置** 点击文件名，在 **Guest memory** 选择 Auto 或 64 MiB 到 1 GiB 的固定容量。在 **Launch arguments** 填启动参数，点 **Reset** 重新创建进程。Auto 按单文件 64 MiB、目录 512 MiB 分配。子进程使用相同容量，浏览器还需要为文件、图形和运行时留出空间。
+- **联网** 默认离线。点击文件名，可输入单个 HTTPS 源（例如 `https://registry.npmjs.org`）并按回车，仅允许该站点的 GET。也可勾选 **Full network access**，允许当前程序和子进程向任意 HTTP(S) 地址发请求、上传数据和跟随重定向，包括局域网和本机地址。网页仍受 CORS、混合内容、端口和本地网络策略约束，无法直接使用 TCP/UDP 套接字。
+- **撤销授权** 清空站点或取消勾选即可断网。重置、切换程序和新增挂载也会清除授权。程序可能把挂载数据写进 URL 或请求体，请只给可信程序授权。
 - **实验性 WASM JIT** 顶栏的 **JIT** 开关可在运行中切换后端，保留程序进度。首次默认关闭，使用 `BlockInterpreter`。浏览器会记住手动选择。打开链接时，`?jit=1` 或 `?jit=0` 优先于已保存的设置。热点循环支持跨块直连和常用 x87 浮点指令。稀疏访问每页先暂存 64 字节，密集访问可升级为 512 字节或整页，连续扫描会预取受检窗口。跨页操作数、写代码页等访问由解释器检查。
 - **控制与调试**：**Run** (`F5`)、**Pause** (`F6`)、**Step** (`F10`)、**Reset** (`Shift+F5`)、**API Trace** 开关、**HEX/DEC** 寄存器进制切换、全屏切换。挂载目录时自动关闭 `API Trace` 以提高吞吐，并将不超过 256 KiB 的 `.cfg`/`.ini`/`.sav`/`.save`/`.dat` 运行时修改按目录名存入 `localStorage`。
 
 `npm run dev` 和 `npm run build` 都会先运行 `npm run wasm`，将绑定与 WASM 输出到 git 忽略的 `web/src/pkg/`。`web/scripts/wasm.mjs` 会优先使用项目内 `.tools/bin` 与 `.tools/node_modules/wasm-pack/binary`，再回退到 `PATH`。
+
+### 测试带资源目录的 32 位程序
+
+1. 先点当前文件名，取消 **Run after opening a folder EXE**。使用 **Open folder** 选择包含 EXE、DLL 和资源子目录的完整目录。
+2. 多个 EXE 时从 **Files** 选目标程序。确认容量，按需填写参数。例如测试原版 Half-Life 时可尝试 `hl.exe` 和 `-game valve -windowed`。点 **Reset** 应用。
+3. 需要联网时，在重置后选择授权，再点 **Run**。出现故障时先保留日志中的首个未实现 API、模块名和 EIP。可用 CLI 的 `--imports` 查看静态导入，运行时动态加载的库需要另外检查。
+
+上述流程用于兼容性排查。尚未验证 Half-Life 系列，OpenGL、完整 D3D9 着色器和网页 WinSock 联机仍有缺口。
 
 ## 构建与测试
 
@@ -110,6 +123,8 @@ cd web
 npm run build
 npm run test:jit
 npm run test:apis
+# 可选，目录启动、惰性元数据查询、512 MiB 和 1 GiB 的实际分配及末端读写
+npm run test:apis -- --large-memory
 # 本机回环测试，运行上面编译的 CLI，并分别验证允许访问和默认拒绝
 npm run test:winsock
 # 可选，真实访问 npm 公共注册表，逐字节比较 PE 读到的 JSON
@@ -117,6 +132,8 @@ npm run test:apis:live
 npm run bench:jit
 # 可选，使用解压后的官方 0.13 体验版。可加 BASELINE_PKG 指向旧版生成的 web/src/pkg
 GAME_DIR="/path/to/th06-trial" ROUNDS=3 npm run bench:th06
+# 脱离页面的对比默认沿用历史基线 128 MiB。也可以测当前目录默认值
+GAME_DIR="/path/to/th06-trial" MEMORY_MIB=512 ROUNDS=3 npm run bench:th06
 # 完整页面，包括 WebGL2 与浏览器调度，可选 BASELINE_DIST 指向旧版 web/dist
 GAME_DIR="/path/to/th06-trial" ROUNDS=2 npm run bench:th06:fps
 npm run bench:pe
@@ -165,17 +182,17 @@ i686-w64-mingw32-clang -Os -mno-sse -nostdlib -fno-stack-protector fixtures/hell
 | CPU | 整数运算、位/移位、控制流、串指令、平坦模式段寄存器、x87 浮点、MMX1、`CPUID`/`RDTSC` 与常用 SSE/SSE2（默认 `BlockInterpreter` 基本块微指令后端） |
 | 进程与调度 | 协作式多线程（独立 256 KiB 栈/TEB/消息队列）、多进程派生（`CreateProcessA/W` + 共享 IPC）、`FS:[0]` SEH 异常链与 `#DE`/AV 硬件异常派发、确定性虚拟时钟与独立音频时钟 |
 | [ntdll](crates/stratum32-core/src/hle/ntdll.rs) | i386 用户态 `Nt*` / `Zw*` 入口，支持当前进程虚拟内存、进程与线程基本信息、系统基本信息、计时和关闭句柄，另含 `Rtl*` 堆、版本和线程错误码操作 |
-| [kernel32 / win2k](crates/stratum32-core/src/hle/win2k.rs) | 模块加载与释放、内存、同步文件 I/O、内存映射、INI 键值与整节读写（含延迟挂载、CP932 和带 BOM 的 UTF-16LE）、英日日期时间格式（A/W）、闰日校验、通配搜索、延迟 VFS、事件/线程/互斥量/`WaitFor*`、`Interlocked*`、环境与错误码 |
+| [kernel32 / win2k](crates/stratum32-core/src/hle/win2k.rs) | 模块加载与释放、内存、同步文件 I/O、内存映射、INI 键值与整节读写（含延迟挂载、CP932 和带 BOM 的 UTF-16LE）、英日日期时间格式（A/W）、闰日校验、子目录与通配搜索、延迟 VFS 文件大小、`GetFileAttributesExA/W`、`FindFirstFileExA/W`、`GetFileSizeEx`、`SetFilePointerEx`（当前文件内容偏移限 32 位）、事件/线程/互斥量/`WaitFor*`、`Interlocked*`、环境与错误码 |
 | [user32 / win2k_user / controls](crates/stratum32-core/src/hle/user32.rs) | 多顶层窗口与 Z 序、模态/非模态与 `WS_CHILD` 透明对话框（含 `DWL_DLGPROC`）、子控件子类化与更新矩形（`InvalidateRect`/`GetUpdateRect`/`ValidateRect`/`BeginPaint`/`UpdateWindow`）、`WM_ACTIVATEAPP`/`WM_ACTIVATE`/`WM_DRAWITEM`、菜单、定时器、剪贴板、常见标准与通用控件 |
 | [gdi32](crates/stratum32-core/src/hle/gdi32.rs) | 软件 DC（主窗口与次级表面）、画笔/画刷/调色板、文本（含宿主 Canvas 字体回退）、矩形/椭圆/线条、兼容位图、1–32 位 DIB、`BitBlt`/`StretchBlt`/`PatBlt` 常用光栅操作 |
 | [comctl32 / comdlg32 / shell32 / ole32 / oleaut32 / version / shlwapi / imm32](crates/stratum32-core/src/hle/mod.rs) | 常用通用控件初始化、文件/颜色对话框、Shell 辅助函数、最小 COM/OLE、版本查询、盘符、UNC、路径合并与规范化、文件扩展名和命令行参数（ANSI 按 CP932、宽字符按 UTF-16 计算地址）与 IME 兼容存根 |
 | [msvcrt](crates/stratum32-core/src/hle/msvcrt.rs) | Win2000 常用 `cdecl` CRT 子集：堆分配、`mem*`/`str*`/`wcs*`/`is*`/`to*`、变参 `printf`/`scanf`、stdio `FILE*`、数学、`rand`/`srand`、启动与退出回调 |
 | [winmm / advapi32](crates/stratum32-core/src/hle/winmm.rs) | `timeGetTime`、`mmio*`（128 KiB 客体缓冲 + 延迟加载）、浏览器 WinMM MIDI 输出（基础波形、16 通道、32 复音、无外置音色库），手柄与 waveOut 无设备回退、进程私有注册表 |
-| [WinSock](crates/stratum32-core/src/hle/wsock.rs) | IPv4 数字地址 A/W 转换、端口字节序、线程错误码和启动引用计数。原生 CLI 支持经授权的 TCP 和 UDP 客户端，网页保留离线行为 |
+| [WinSock](crates/stratum32-core/src/hle/wsock.rs) | IPv4 地址转换、字节序、线程错误码、启动引用计数。原生端支持按对端授权或显式完全访问、`gethostbyname`、TCP 客户端、UDP、`MSG_PEEK`、`FIONBIO` 和常用套接字选项。网页端保留离线行为 |
 | DirectX 7/8/9 ([dx](crates/stratum32-core/src/dx/mod.rs)) | `ddraw.dll`（DirectDraw 7 主/后备表面、调色板、裁剪器、脏矩形局部刷新、RGB565 快路径、`Blt`/`BltFast`、`Flip`、`GetDC`/`ReleaseDC`）、`d3d8.dll`（固定管线、双纹理、DXT1/3/5 解压、RenderTarget FBO → WebGL2）、`dinput8.dll`（键盘与手柄空枚举）、`dsound.dll`（含 `IDirectSoundNotify` 与 `AudioWorklet` 流式 PCM） |
-| Direct3D 9 | `Direct3DCreate9`、单适配器模式枚举、窗口与全屏设备、Reset、FVF、变换、纹理与表面、顶点和索引缓冲、UP 和索引绘制、Present。支持单设备、单主交换链、第 0 级贴图和主缓冲区的 4× MSAA。D3D9Ex 支持模式枚举、设备创建、PresentEx 和 ResetEx。 |
-| [D3D9 着色器](crates/stratum32-core/src/dx/shader.rs) | VS/PS 2.0 直线程序子集，支持 FVF 顶点输入、浮点常量、算术、点积、矩阵乘法、两路 2D 采样及写掩码。暂不支持分支、相对寻址、独立顶点声明、SM3 或共享资源。 |
-| [WinINet](crates/stratum32-core/src/hle/wininet.rs) | Web 端接受 `InternetOpenUrlA/W` 和 `InternetConnect` → `HttpOpenRequest` → `HttpSendRequest` 两种同步 GET 路径，支持状态码、类型、长度查询、分段读取和定位。禁用凭据、自定义请求头、重定向与上传。无通用 TCP/UDP。 |
+| Direct3D 9 | 单适配器、窗口与全屏、Reset、FVF、独立顶点声明（流 0）、变换、纹理与表面、顶点和索引缓冲、UP 和索引绘制、Present。支持完整或部分 2D mip 链、逐级锁定、`UpdateTexture`、逐级采样和主缓冲区 4× MSAA。单设备、单主交换链、渲染目标限第 0 级。D3D9Ex 支持模式枚举、设备创建、PresentEx 和 ResetEx。 |
+| [D3D9 着色器](crates/stratum32-core/src/dx/shader.rs) | VS/PS 2.0 直线程序子集，支持固定语义的顶点输入、浮点常量、算术、点积、矩阵乘法、两路 2D 采样及写掩码。暂不支持分支、相对寻址、多流输入、SM3 或共享资源。 |
+| [WinINet](crates/stratum32-core/src/hle/wininet.rs) | 网页支持 `InternetOpenUrlA/W` 和 `InternetConnect` → `HttpOpenRequest` → `HttpSendRequest`，可查询状态码、类型和长度，分段读取或定位。完全访问可用 GET、HEAD、POST、PUT、PATCH、DELETE、OPTIONS 及受限自定义请求头。单次上传及每进程缓存响应体上限各 8 MiB，超时 15 秒，不带浏览器凭据。 |
 | 边界 | 暂未实现硬件 MIDI/CD 音轨合成、物理手柄与未注册 DLL（如 OpenGL/DirectShow） |
 
 未知指令会报告 EIP 和指令字节，未知导入在调用时报告 EIP 与 `DLL!函数名`。请仅运行可信的自编译或本地自有程序。许可证采用 [MIT](LICENSE)。
