@@ -150,7 +150,7 @@ impl Machine {
 }
 pub(super) fn words(m: &mut Machine, p: u32, x: &[u32]) -> Result<()> {
     let out = m.memory.bytes_mut(p, x.len() * 4)?;
-    for (src, dst) in x.iter().zip(out.chunks_exact_mut(4)) {
+    for (src, dst) in x.iter().zip(out.as_chunks_mut::<4>().0.iter_mut()) {
         dst.copy_from_slice(&src.to_le_bytes());
     }
     Ok(())

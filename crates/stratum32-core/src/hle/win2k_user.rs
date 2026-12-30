@@ -767,7 +767,9 @@ pub(super) fn invoke(m: &mut Machine, name: &str, a: &[u32]) -> Result<Action> {
                 let units = m
                     .memory
                     .bytes(a[1], len as usize * 2)?
-                    .chunks_exact(2)
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
                     .map(|s| u16::from_le_bytes([s[0], s[1]]))
                     .collect::<Vec<_>>();
                 String::from_utf16_lossy(&units)
@@ -1339,7 +1341,9 @@ pub(super) fn invoke(m: &mut Machine, name: &str, a: &[u32]) -> Result<Action> {
             } else if fmt == 1 {
                 if let Some(u16_bytes) = m.win.clipboard.formats.get(&13) {
                     let units: Vec<u16> = u16_bytes
-                        .chunks_exact(2)
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
                         .map(|c| u16::from_le_bytes([c[0], c[1]]))
                         .take_while(|&u| u != 0)
                         .collect();

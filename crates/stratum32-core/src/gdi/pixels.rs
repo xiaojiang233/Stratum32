@@ -25,11 +25,12 @@ impl Rect {
     }
     pub fn write(self, mem: &mut Memory, addr: u32) -> Result<()> {
         let bytes = mem.bytes_mut(addr, 16)?;
-        for (dst, v) in
-            bytes
-                .chunks_exact_mut(4)
-                .zip([self.left, self.top, self.right, self.bottom])
-        {
+        for (dst, v) in bytes.as_chunks_mut::<4>().0.iter_mut().zip([
+            self.left,
+            self.top,
+            self.right,
+            self.bottom,
+        ]) {
             dst.copy_from_slice(&v.to_le_bytes());
         }
         Ok(())

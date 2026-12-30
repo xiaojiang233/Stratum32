@@ -30,7 +30,7 @@ fn json_escape(s: &str) -> String {
 fn dump_ppm(path: &str, w: u32, h: u32, rgba: &[u8]) -> Result<()> {
     let mut buf = format!("P6\n{w} {h}\n255\n").into_bytes();
     buf.reserve((w * h * 3) as usize);
-    for px in rgba.chunks_exact(4) {
+    for px in rgba.as_chunks::<4>().0.iter() {
         buf.extend_from_slice(&px[..3]);
     }
     fs::write(path, buf).map_err(|e| format!("{path}: {e}"))
@@ -74,8 +74,10 @@ impl GuiCheck {
         } else {
             let changed = self
                 .previous
-                .chunks_exact(4)
-                .zip(rgba.chunks_exact(4))
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(rgba.as_chunks::<4>().0.iter())
                 .filter(|(a, b)| a != b)
                 .count();
             let label = if self.stage == 1 { "Space" } else { "Click" };

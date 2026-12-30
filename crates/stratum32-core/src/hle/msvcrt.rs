@@ -1381,7 +1381,7 @@ pub(crate) fn invoke(m: &mut Machine, n: &str, a: &[u32]) -> Result<Action> {
                 if n < item_bytes as usize {
                     f.eof = true;
                 }
-                return Ok(Action::Return(if a[1] == 0 { 0 } else { n as u32 / a[1] }));
+                return Ok(Action::Return((n as u32).checked_div(a[1]).unwrap_or(0)));
             }
             if !f.readable || f.std_fd.is_some() {
                 return Ok(Action::Return(0));
@@ -1400,11 +1400,7 @@ pub(crate) fn invoke(m: &mut Machine, n: &str, a: &[u32]) -> Result<Action> {
             if n < item_bytes as usize {
                 f.eof = true;
             }
-            if a[1] == 0 {
-                0
-            } else {
-                n as u32 / a[1]
-            }
+            (n as u32).checked_div(a[1]).unwrap_or(0)
         }
         "fwrite" => {
             let Some(item_bytes) = a[1].checked_mul(a[2]) else {
@@ -1412,11 +1408,7 @@ pub(crate) fn invoke(m: &mut Machine, n: &str, a: &[u32]) -> Result<Action> {
             };
             let data = m.memory.bytes(a[0], item_bytes as usize)?.to_vec();
             let written = write_to_file(m, a[3], &data)?;
-            if a[1] == 0 {
-                0
-            } else {
-                written as u32 / a[1]
-            }
+            (written as u32).checked_div(a[1]).unwrap_or(0)
         }
         "fseek" => {
             let Some(f) = m.win.crt.files.get_mut(&a[0]) else {

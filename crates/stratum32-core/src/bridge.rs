@@ -175,7 +175,7 @@ impl Machine {
             .ok_or("guest callback stack overflow")?;
         let stack = self.memory.bytes_mut(start, size as usize)?;
         stack[..4].copy_from_slice(&GUEST_RETURN.to_le_bytes());
-        for (slot, arg) in stack[4..].chunks_exact_mut(4).zip(args) {
+        for (slot, arg) in stack[4..].as_chunks_mut::<4>().0.iter_mut().zip(args) {
             slot.copy_from_slice(&arg.to_le_bytes());
         }
         self.frames.push(Frame {

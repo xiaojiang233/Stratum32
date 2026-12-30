@@ -425,11 +425,15 @@ fn receive(m: &mut Machine, a: &[u32], peek: bool) -> Result<Action> {
         }
         let [hwnd, id, wp, lp] = msg.fields;
         let bytes = m.memory.bytes_mut(a[0], 28)?;
-        for (slot, v) in
-            bytes
-                .chunks_exact_mut(4)
-                .zip([hwnd, id, wp, lp, msg.time, msg.point[0], msg.point[1]])
-        {
+        for (slot, v) in bytes.as_chunks_mut::<4>().0.iter_mut().zip([
+            hwnd,
+            id,
+            wp,
+            lp,
+            msg.time,
+            msg.point[0],
+            msg.point[1],
+        ]) {
             slot.copy_from_slice(&v.to_le_bytes());
         }
         return Ok(Action::Return((peek || id != WM_QUIT) as u32));
@@ -451,11 +455,15 @@ fn receive(m: &mut Machine, a: &[u32], peek: bool) -> Result<Action> {
     let msg = m.gui.queue[i];
     let [hwnd, id, wp, lp] = msg.fields;
     let bytes = m.memory.bytes_mut(a[0], 28)?;
-    for (slot, v) in
-        bytes
-            .chunks_exact_mut(4)
-            .zip([hwnd, id, wp, lp, msg.time, msg.point[0], msg.point[1]])
-    {
+    for (slot, v) in bytes.as_chunks_mut::<4>().0.iter_mut().zip([
+        hwnd,
+        id,
+        wp,
+        lp,
+        msg.time,
+        msg.point[0],
+        msg.point[1],
+    ]) {
         slot.copy_from_slice(&v.to_le_bytes());
     }
     if !peek || a[4] & 1 != 0 {

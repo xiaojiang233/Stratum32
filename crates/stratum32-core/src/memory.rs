@@ -88,8 +88,11 @@ impl Memory {
                 )
             })?;
         if start != end && access != 0 {
-            for page in start >> 12..=(end - 1) >> 12 {
-                if self.pages[page] & access != access {
+            let first = start >> 12;
+            let last = (end - 1) >> 12;
+            for (offset, flags) in self.pages[first..=last].iter().enumerate() {
+                if flags & access != access {
+                    let page = first + offset;
                     return Err(format!(
                         "access violation at {:#010x}, page {page:#x}, required {access:#x}",
                         addr.max((page as u32) << 12)
@@ -190,13 +193,13 @@ impl Memory {
             1 => slice.fill(val as u8),
             2 => {
                 let pat = (val as u16).to_le_bytes();
-                for chunk in slice.chunks_exact_mut(2) {
+                for chunk in slice.as_chunks_mut::<2>().0.iter_mut() {
                     chunk.copy_from_slice(&pat);
                 }
             }
             4 => {
                 let pat = val.to_le_bytes();
-                for chunk in slice.chunks_exact_mut(4) {
+                for chunk in slice.as_chunks_mut::<4>().0.iter_mut() {
                     chunk.copy_from_slice(&pat);
                 }
             }

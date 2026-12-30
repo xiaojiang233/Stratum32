@@ -87,7 +87,7 @@ pub(super) fn invoke(m: &mut Machine, name: &str, a: &[u32]) -> Result<u32> {
     match name {
         "CreateFontA" | "CreateFontW" => {
             let mut font = [0; 60];
-            for (dst, value) in font[..20].chunks_exact_mut(4).zip(a) {
+            for (dst, value) in font[..20].as_chunks_mut::<4>().0.iter_mut().zip(a) {
                 dst.copy_from_slice(&value.to_le_bytes());
             }
             for (dst, value) in font[20..28].iter_mut().zip(&a[5..13]) {
@@ -362,7 +362,9 @@ pub(super) fn invoke(m: &mut Machine, name: &str, a: &[u32]) -> Result<u32> {
                 let units = m
                     .memory
                     .bytes(a[5], len * 2)?
-                    .chunks_exact(2)
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
                     .map(|s| u16::from_le_bytes([s[0], s[1]]))
                     .collect::<Vec<_>>();
                 let text = String::from_utf16_lossy(&units);
@@ -510,7 +512,9 @@ pub(super) fn invoke(m: &mut Machine, name: &str, a: &[u32]) -> Result<u32> {
                 let units = m
                     .memory
                     .bytes(a[3], len * 2)?
-                    .chunks_exact(2)
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
                     .map(|s| u16::from_le_bytes([s[0], s[1]]))
                     .collect::<Vec<_>>();
                 String::from_utf16_lossy(&units)

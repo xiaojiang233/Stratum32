@@ -188,7 +188,7 @@ impl Translator {
             15 => format!("vec4(log2(abs({a}.x)))"),
             18 => format!("mix({c},{b},{a})"),
             19 => format!("fract({a})"),
-            20 if !self.pixel && args[2] & 0xff_ff_f800 == 0xa0e4_0000 => {
+            20 if !self.pixel && args[2] & 0xffff_f800 == 0xa0e4_0000 => {
                 let n = reg(args[2]).1;
                 let rows = (n..n + 4)
                     .map(|i| Some(format!("dot({a},{})", self.constant(i)?)))
@@ -284,7 +284,11 @@ pub(super) fn invoke(m: &mut Machine, kind: Interface, n: &str, a: &[u32]) -> Re
                 return Ok(INVALID);
             }
             let dst = m.memory.bytes_mut(a[1], needed as usize)?;
-            for (word, chunk) in shader.tokens.iter().zip(dst.chunks_exact_mut(4)) {
+            for (word, chunk) in shader
+                .tokens
+                .iter()
+                .zip(dst.as_chunks_mut::<4>().0.iter_mut())
+            {
                 chunk.copy_from_slice(&word.to_le_bytes());
             }
         }
@@ -349,13 +353,13 @@ pub(super) fn invoke(m: &mut Machine, kind: Interface, n: &str, a: &[u32]) -> Re
             let values = &mut bank[a[1] as usize * 4..end * 4];
             if n.starts_with("Get") {
                 let dst = m.memory.bytes_mut(a[2], values.len() * 4)?;
-                for (word, chunk) in values.iter().zip(dst.chunks_exact_mut(4)) {
+                for (word, chunk) in values.iter().zip(dst.as_chunks_mut::<4>().0.iter_mut()) {
                     chunk.copy_from_slice(&word.to_le_bytes());
                 }
             } else {
                 let src = m.memory.bytes(a[2], values.len() * 4)?;
-                for (word, chunk) in values.iter_mut().zip(src.chunks_exact(4)) {
-                    *word = u32::from_le_bytes(chunk.try_into().unwrap());
+                for (word, chunk) in values.iter_mut().zip(src.as_chunks::<4>().0.iter()) {
+                    *word = u32::from_le_bytes(*chunk);
                 }
                 if r.enabled {
                     r.batch = None;
