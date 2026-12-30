@@ -92,6 +92,40 @@ function midiOutput() {
   });
 }
 
+function uploader() {
+  return program({
+    kernel32: ['ExitProcess','GetLastError'],
+    wininet: ['InternetOpenA','InternetConnectA','HttpOpenRequestA','HttpSendRequestA','InternetReadFile'],
+  }, ({call,emit,buf}) => {
+    const h=data+128;
+    buf.write('upload.example.org',0);
+    buf.write('POST',32);
+    buf.write('/save',48);
+    buf.write('Content-Type: text/plain\r\n',64);
+    buf.set([0xff,0,1],112);
+    call('InternetOpenA',0,1,0,0,0);
+    emit(...store(h));
+    call('InternetConnectA',mem(h),data,8443,0,0,3,0,0);
+    emit(...store(h));
+    call('HttpOpenRequestA',mem(h),data+32,data+48,0,0,0,0x800000,0);
+    emit(...store(h));
+    call('HttpSendRequestA',mem(h),data+64,-1,data+112,3);
+    emit(0x85,0xc0,0x75,13);
+    call('GetLastError');
+    call('ExitProcess',[0x50]);
+    call('InternetReadFile',mem(h),h+12,1,h+8);
+    call('ExitProcess',mem(h+12));
+  });
+}
+
+function argsProbe() {
+  return program({kernel32:['GetCommandLineA','lstrlenA','ExitProcess']}, ({call}) => {
+    call('GetCommandLineA');
+    call('lstrlenA',[0x50]);
+    call('ExitProcess',[0x50]);
+  });
+}
+
 const liveURL = 'https://registry.npmjs.org/is-number/latest';
 function downloader(url = liveURL) {
   return program({
@@ -246,10 +280,47 @@ try {
   assert.deepEqual(seen, ['/redirect','/large']);
   await page.unroute(fixture + '/**');
   console.log('WinINet rejected a redirect and an oversized response in local fixtures.');
+  const toggleFull = async on => {
+    await page.click('#current');
+    await page.setChecked('#internet-full',on);
+    assert.equal(await page.isVisible('#net-badge'),on);
+    assert.equal(await page.isDisabled('#internet-origin'),on);
+    await page.keyboard.press('Escape');
+  };
+  await load('args.exe',argsProbe());
+  await toggleFull(true);
+  await page.click('#current');
+  await page.fill('#launch-args','-game valve -windowed');
+  await page.click('#apply-args');
+  await wait('Ready');
+  assert.equal(await page.isChecked('#internet-full'),false);
+  await page.click('#run');
+  await wait('Exited (' + '"C:\\args.exe" -game valve -windowed'.length + ')');
+  const dst='https://upload.example.org:8443/save';
+  const uploads=[];
+  await page.route(dst,async route => {
+    const req=route.request();
+    uploads.push([req.method(),req.postDataBuffer(),req.headers()['content-type']]);
+    await route.fulfill({status:201,headers:{'Access-Control-Allow-Origin':'*'},body:'A'});
+  });
+  await load('upload.exe',uploader());
+  assert.equal(await page.inputValue('#launch-args'),'');
+  await toggleFull(true);
+  await page.click('#run');
+  await wait('Exited (65)');
+  assert.deepEqual(uploads,[['POST',Buffer.from([255,0,1]),'text/plain']]);
+  await load('disable.exe',downloader());
+  assert.equal(await page.isChecked('#internet-full'),false);
+  await toggleFull(true);
+  await toggleFull(false);
+  await page.click('#run');
+  await wait('Exited (12029)');
+  assert.equal(requests.length,0);
+  console.log('Launch arguments, full network POST, revoke and reset passed.');
   if (process.argv.includes('--live')) {
     await load('internet.exe', downloader());
     assert.equal(await page.inputValue('#internet-origin'), '');
-    await allow(new URL(liveURL).origin);
+    await toggleFull(true);
     await page.click('#run');
     await wait('Exited (0)');
     assert.equal(requests.length, 1);

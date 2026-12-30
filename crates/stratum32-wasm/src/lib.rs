@@ -123,6 +123,25 @@ impl Emulator {
             proc.set_internet_enabled(enabled);
         }
     }
+    pub fn set_internet_access(&mut self, enabled: bool, full: bool) {
+        for proc in &mut self.procs {
+            proc.set_internet_access(enabled, full);
+        }
+    }
+    pub fn internet_method(&self) -> Option<String> {
+        self.procs[self.active].internet_method().map(str::to_owned)
+    }
+    pub fn internet_headers(&self) -> Option<String> {
+        self.procs[self.active]
+            .internet_headers()
+            .map(str::to_owned)
+    }
+    pub fn internet_upload(&self) -> Vec<u8> {
+        self.procs[self.active]
+            .internet_upload()
+            .unwrap_or_default()
+            .to_vec()
+    }
     pub fn internet_request(&self) -> Option<String> {
         self.procs[self.active]
             .internet_request()
@@ -237,7 +256,7 @@ impl Emulator {
     }
 
     fn handle_post_step(&mut self) -> Result<(), String> {
-        // Preserve ownership of the pending thunk across an asynchronous GET.
+        // Preserve ownership of the pending thunk across an asynchronous request.
         if self.procs[self.active].internet_request().is_some() {
             return Ok(());
         }
@@ -251,7 +270,10 @@ impl Emulator {
             if let Some(mut child) = self.procs[self.active].spawn_pending()? {
                 child.enable_gpu();
                 child.enable_midi();
-                child.set_internet_enabled(self.procs[self.active].internet_enabled());
+                child.set_internet_access(
+                    self.procs[self.active].internet_enabled(),
+                    self.procs[self.active].internet_full(),
+                );
                 #[cfg(target_arch = "wasm32")]
                 {
                     child.set_font_renderer(rasterize);

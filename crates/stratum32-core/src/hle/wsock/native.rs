@@ -1,10 +1,10 @@
-//! Explicitly granted, outbound IPv4 peers. The guest never receives a host
-//! descriptor and may not nominate a hostname, listener or local bind address.
+//! Isolated guest handles. Fixed peers are the default policy. Only an
+//! explicit full grant enables DNS, arbitrary IPv4 destinations and UDP bind.
 use crate::{memory::Memory, Machine};
 use std::{
     collections::{BTreeMap, BTreeSet},
     io::{Error, ErrorKind as Kind, Read, Write},
-    net::{Ipv4Addr, Shutdown, SocketAddr, SocketAddrV4, TcpStream, UdpSocket},
+    net::{Ipv4Addr, Shutdown, SocketAddr, SocketAddrV4, TcpStream, ToSocketAddrs, UdpSocket},
     time::Duration,
 };
 
@@ -24,6 +24,10 @@ pub(crate) struct Sockets {
     udp: BTreeSet<SocketAddrV4>,
     handles: BTreeMap<u32, Socket>,
     seq: u32,
+    full: bool,
+    nonblocking: BTreeSet<u32>,
+    // gethostbyname returns thread-local guest pointers, valid until the next lookup.
+    hostents: BTreeMap<u32, u32>,
 }
 
 enum Socket {
@@ -32,6 +36,16 @@ enum Socket {
 }
 
 impl Machine {
+    /// Opt this machine into unrestricted destination selection. Invalidate
+    /// all open sockets on a change so a revoked peer cannot remain usable.
+    pub fn set_network_full(&mut self, enabled: bool) {
+        let sockets = &mut self.win.sockets;
+        if sockets.full != enabled {
+            sockets.clear();
+            sockets.full = enabled;
+        }
+    }
+
     /// Grant one literal remote address to this VM only. Called by the host.
     pub fn allow_tcp(&mut self, peer: SocketAddrV4) -> crate::Result<()> {
         grant(&mut self.win.sockets.tcp, peer)
@@ -99,21 +113,21 @@ fn put_address(mem: &mut Memory, p: u32, lp: u32, peer: SocketAddr) -> Wsa<()> {
     mem.write_u32(lp, 16).map_err(|_| FAULT)
 }
 
-fn datagram(peer: SocketAddrV4) -> Wsa<UdpSocket> {
-    let s = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).map_err(wsa)?;
+fn datagram(local: SocketAddrV4, nonblocking: bool) -> Wsa<UdpSocket> {
+    let s = UdpSocket::bind(local).map_err(wsa)?;
+    s.set_nonblocking(nonblocking).map_err(wsa)?;
     s.set_read_timeout(Some(TIMEOUT)).map_err(wsa)?;
     s.set_write_timeout(Some(TIMEOUT)).map_err(wsa)?;
-    // Connecting the OS socket filters incoming datagrams by the approved peer.
-    s.connect(peer).map_err(wsa)?;
     Ok(s)
 }
 
 impl Sockets {
     pub fn enabled(&self) -> bool {
-        !self.tcp.is_empty() || !self.udp.is_empty()
+        self.full || !self.tcp.is_empty() || !self.udp.is_empty()
     }
     pub fn clear(&mut self) {
         self.handles.clear();
+        self.nonblocking.clear();
     }
 
     fn open(&mut self, a: &[u32]) -> Wsa<u32> {
@@ -127,8 +141,8 @@ impl Sockets {
             return Err(10024);
         }
         let s = match (a[1], a[2]) {
-            (1, 0 | 6) if !self.tcp.is_empty() => Socket::Stream(None),
-            (2, 0 | 17) if !self.udp.is_empty() => Socket::Datagram(None),
+            (1, 0 | 6) if self.full || !self.tcp.is_empty() => Socket::Stream(None),
+            (2, 0 | 17) if self.full || !self.udp.is_empty() => Socket::Datagram(None),
             (1, 0 | 6) | (2, 0 | 17) => return Err(DENIED),
             _ => return Err(10043),
         };
@@ -148,18 +162,55 @@ impl Sockets {
         }
         if n == "closesocket" {
             self.handles.remove(&a[0]).ok_or(NO_SOCKET)?;
+            self.nonblocking.remove(&a[0]);
             return Ok(0);
         }
         if n == "select" {
             return Err(UNSUPPORTED);
         }
         let s = self.handles.get_mut(&a[0]).ok_or(NO_SOCKET)?;
+        let nonblocking = self.nonblocking.contains(&a[0]);
+        let ephemeral = SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0);
+        let io_error = |err: Error| {
+            if nonblocking && err.kind() == Kind::WouldBlock {
+                super::WSAEWOULDBLOCK
+            } else {
+                wsa(err)
+            }
+        };
         match n {
+            "ioctlsocket" if a[1] == 0x8004667e => {
+                // FIONBIO
+                if a[2] == 0 {
+                    return Err(FAULT);
+                }
+                let on = mem.read_u32(a[2]).map_err(|_| FAULT)? != 0;
+                match &*s {
+                    Socket::Datagram(Some(sock)) => sock.set_nonblocking(on).map_err(wsa)?,
+                    Socket::Stream(Some(sock)) => sock.set_nonblocking(on).map_err(wsa)?,
+                    Socket::Stream(None) if on => return Err(UNSUPPORTED),
+                    _ => {}
+                }
+                if on {
+                    self.nonblocking.insert(a[0]);
+                } else {
+                    self.nonblocking.remove(&a[0]);
+                }
+            }
+            "bind" if self.full => {
+                let Socket::Datagram(slot) = s else {
+                    return Err(UNSUPPORTED);
+                };
+                if slot.is_some() {
+                    return Err(INVALID);
+                }
+                *slot = Some(datagram(address(mem, a[1], a[2])?, nonblocking)?);
+            }
             "connect" => {
                 let peer = address(mem, a[1], a[2])?;
                 match s {
                     Socket::Stream(slot) => {
-                        if !self.tcp.contains(&peer) {
+                        if !self.full && !self.tcp.contains(&peer) {
                             return Err(DENIED);
                         }
                         if slot.is_some() {
@@ -172,10 +223,20 @@ impl Sockets {
                         *slot = Some(socket);
                     }
                     Socket::Datagram(slot) => {
-                        if !self.udp.contains(&peer) {
+                        if !self.full && !self.udp.contains(&peer) {
                             return Err(DENIED);
                         }
-                        *slot = Some(datagram(peer)?);
+                        if self.full {
+                            if slot.is_none() {
+                                *slot = Some(datagram(ephemeral, nonblocking)?);
+                            }
+                            slot.as_ref().unwrap().connect(peer).map_err(wsa)?;
+                        } else {
+                            // An OS-connected socket only receives from the authorized peer.
+                            let sock = datagram(ephemeral, nonblocking)?;
+                            sock.connect(peer).map_err(wsa)?;
+                            *slot = Some(sock);
+                        }
                     }
                 }
             }
@@ -231,17 +292,30 @@ impl Sockets {
                     let data = mem.bytes(a[1], len).map_err(|_| FAULT)?;
                     if n == "sendto" && a[4] != 0 {
                         let peer = address(mem, a[4], a[5])?;
-                        if !self.udp.contains(&peer) {
+                        if !self.full && !self.udp.contains(&peer) {
                             return Err(DENIED);
                         }
                         let Socket::Datagram(slot) = s else {
                             return Err(UNSUPPORTED);
                         };
+                        if self.full {
+                            if slot.is_none() {
+                                *slot = Some(datagram(ephemeral, nonblocking)?);
+                            }
+                            return slot
+                                .as_ref()
+                                .unwrap()
+                                .send_to(data, peer)
+                                .map(|n| n as u32)
+                                .map_err(io_error);
+                        }
                         if !slot
                             .as_ref()
                             .is_some_and(|udp| udp.peer_addr().ok() == Some(peer.into()))
                         {
-                            *slot = Some(datagram(peer)?);
+                            let sock = datagram(ephemeral, nonblocking)?;
+                            sock.connect(peer).map_err(wsa)?;
+                            *slot = Some(sock);
                         }
                     }
                     return match s {
@@ -250,7 +324,7 @@ impl Sockets {
                         _ => return Err(NOT_CONNECTED),
                     }
                     .map(|v| v as u32)
-                    .map_err(wsa);
+                    .map_err(io_error);
                 }
                 let from = n == "recvfrom" && a[4] != 0;
                 if from {
@@ -262,13 +336,13 @@ impl Sockets {
                     if from {
                         return Err(UNSUPPORTED);
                     }
-                    return sock.read(dst).map(|v| v as u32).map_err(wsa);
+                    return sock.read(dst).map(|v| v as u32).map_err(io_error);
                 }
                 let Socket::Datagram(Some(sock)) = s else {
                     return Err(NOT_CONNECTED);
                 };
                 let mut buffer = vec![0; len.saturating_add(1).min(65536)];
-                let (count, peer) = sock.recv_from(&mut buffer).map_err(wsa)?;
+                let (count, peer) = sock.recv_from(&mut buffer).map_err(io_error)?;
                 let copy = count.min(len);
                 dst[..copy].copy_from_slice(&buffer[..copy]);
                 if from {
@@ -285,7 +359,74 @@ impl Sockets {
     }
 }
 
+fn lookup(m: &mut Machine, ptr: u32) -> Wsa<u32> {
+    if m.win.wsa_started == 0 {
+        return Err(super::WSANOTINITIALISED);
+    }
+    if ptr == 0 {
+        return Err(FAULT);
+    }
+    let name = m.memory.string(ptr, false).map_err(|_| FAULT)?;
+    if name.is_empty()
+        || name.len() > 253
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+    {
+        return Err(super::WSAHOST_NOT_FOUND);
+    }
+    let addresses: Vec<_> = (name.as_str(), 0)
+        .to_socket_addrs()
+        .map_err(|_| super::WSAHOST_NOT_FOUND)?
+        .filter_map(|a| {
+            if let SocketAddr::V4(a) = a {
+                Some(a.ip().octets())
+            } else {
+                None
+            }
+        })
+        .take(16)
+        .collect();
+    if addresses.is_empty() {
+        return Err(super::WSAHOST_NOT_FOUND);
+    }
+    // 16-byte hostent, empty alias list, 17 address pointers, 16 IPv4s, name.
+    const SIZE: u32 = 416;
+    let slot = m.win.sockets.hostents.entry(m.cpu.fs_base).or_default();
+    if m.heap.size(*slot).is_none_or(|n| n < SIZE) {
+        *slot = m
+            .heap
+            .alloc(&mut m.memory, SIZE, true)
+            .map_err(|_| 10055u32)?;
+        if *slot == 0 {
+            return Err(10055);
+        }
+    }
+    let base = *slot;
+    let buf = m.memory.bytes_mut(base, SIZE as usize).map_err(|_| FAULT)?;
+    buf.fill(0);
+    for (i, n) in [base + 152, base + 16, 0x00040002, base + 20]
+        .into_iter()
+        .enumerate()
+    {
+        buf[i * 4..][..4].copy_from_slice(&n.to_le_bytes());
+    }
+    for (i, addr) in addresses.iter().enumerate() {
+        let at = 88 + i * 4;
+        buf[20 + i * 4..][..4].copy_from_slice(&(base + at as u32).to_le_bytes());
+        buf[at..][..4].copy_from_slice(addr);
+    }
+    buf[152..][..name.len()].copy_from_slice(name.as_bytes());
+    Ok(base)
+}
+
 pub(super) fn invoke(m: &mut Machine, n: &str, a: &[u32]) -> Option<crate::Result<u32>> {
+    if n == "gethostbyname" && m.win.sockets.full {
+        return Some(match lookup(m, a[0]) {
+            Ok(address) => Ok(address),
+            Err(e) => crate::win::fail(m, e, 0),
+        });
+    }
     if !m.win.sockets.enabled()
         || !matches!(
             n,

@@ -1,4 +1,4 @@
-//! Synchronous WinINet over an asynchronous host GET. Nothing in this module
+//! Synchronous WinINet over an asynchronous host request. Nothing in this module
 //! opens a socket. The host must opt in and independently authorize each URL.
 use crate::{bridge::Action, win::fail, Machine, Result};
 use std::collections::BTreeMap;
@@ -19,9 +19,10 @@ struct Response {
 }
 enum Kind {
     Session,
-    Connection(String),
+    Connection(String, u16),
     Request {
         url: String,
+        method: String,
         reply: Option<Response>,
     },
 }
@@ -32,11 +33,15 @@ struct Handle {
 struct Transfer {
     handle: u32,
     url: String,
+    method: String,
+    headers: String,
+    data: Vec<u8>,
     result: Option<std::result::Result<Response, u32>>,
 }
 #[derive(Default)]
 pub(crate) struct Internet {
     enabled: bool,
+    full: bool,
     next: u32,
     handles: BTreeMap<u32, Handle>,
     pending: Option<Transfer>,
@@ -67,10 +72,32 @@ impl Internet {
 }
 impl Machine {
     pub fn set_internet_enabled(&mut self, enabled: bool) {
-        self.internet.enabled = enabled;
-        if !enabled {
-            self.internet.pending = None;
+        self.set_internet_access(enabled, false);
+    }
+
+    /// Only the host can grant access. Revoking while a thunk is suspended
+    /// must not reissue its upload after another grant.
+    pub fn set_internet_access(&mut self, enabled: bool, full: bool) {
+        let net = &mut self.internet;
+        if let Some(pending) = net.pending.as_mut() {
+            pending.result = Some(Err(12017));
         }
+        net.enabled = enabled;
+        net.full = enabled && full;
+    }
+
+    pub fn internet_full(&self) -> bool {
+        self.internet.full
+    }
+
+    pub fn internet_method(&self) -> Option<&str> {
+        self.internet.pending.as_ref().map(|p| p.method.as_str())
+    }
+    pub fn internet_headers(&self) -> Option<&str> {
+        self.internet.pending.as_ref().map(|p| p.headers.as_str())
+    }
+    pub fn internet_upload(&self) -> Option<&[u8]> {
+        self.internet.pending.as_ref().map(|p| p.data.as_slice())
     }
 
     pub fn internet_enabled(&self) -> bool {
@@ -145,28 +172,132 @@ fn error(m: &mut Machine, e: u32) -> Result<Action> {
     fail(m, e, 0).map(Action::Return)
 }
 
-fn get(m: &mut Machine, id: u32, url: String, open: bool) -> Result<Action> {
-    if !m.internet.enabled {
-        return error(m, 12029);
+const MAX_HEADERS: usize = 16384;
+
+fn headers(m: &Machine, ptr: u32, len: u32, wide: bool) -> Option<String> {
+    if len == 0 || ptr == 0 {
+        return Some(String::new());
     }
-    if url.len() > 4096 || url.contains(['\r', '\n', '\\']) {
-        return error(m, 12005);
+    let raw = if len == u32::MAX {
+        m.memory.string(ptr, wide).ok()?
+    } else {
+        if len as usize > MAX_HEADERS {
+            return None;
+        }
+        let bytes = m
+            .memory
+            .bytes(ptr, len as usize * (1 + usize::from(wide)))
+            .ok()?;
+        if wide {
+            String::from_utf16(
+                &bytes
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|x| u16::from_le_bytes(*x))
+                    .collect::<Vec<_>>(),
+            )
+            .ok()?
+        } else {
+            bytes.iter().copied().map(char::from).collect()
+        }
+    };
+    if raw.len() > MAX_HEADERS {
+        return None;
     }
-    if !url
-        .get(..8)
-        .is_some_and(|s| s.eq_ignore_ascii_case("https://"))
-    {
-        return error(m, 12006);
+    let mut lines = Vec::new();
+    for line in raw.lines().filter(|s| !s.is_empty()) {
+        let (key, value) = line.split_once(':')?;
+        if key.is_empty()
+            || !key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            || value.chars().any(|c| c.is_control() && c != '\t')
+        {
+            return None;
+        }
+        let k = key.to_ascii_lowercase();
+        if matches!(
+            k.as_str(),
+            "cookie"
+                | "cookie2"
+                | "host"
+                | "content-length"
+                | "origin"
+                | "referer"
+                | "authorization"
+                | "connection"
+                | "transfer-encoding"
+        ) || k.starts_with("proxy-")
+            || k.starts_with("sec-")
+        {
+            return None;
+        }
+        lines.push(line);
     }
+    Some(lines.join("\r\n"))
+}
+
+fn transfer(
+    m: &mut Machine,
+    url: String,
+    method: String,
+    a: &[u32],
+    open: bool,
+    wide: bool,
+) -> Result<Action> {
+    let id = a[0];
     let Some(p) = m.internet.pending.as_mut() else {
+        if !m.internet.enabled {
+            return error(m, 12029);
+        }
+        if url.len() > 4096 || url.contains(['\r', '\n', '\\']) {
+            return error(m, 12005);
+        }
+        let https = url
+            .get(..8)
+            .is_some_and(|s| s.eq_ignore_ascii_case("https://"));
+        let http = url
+            .get(..7)
+            .is_some_and(|s| s.eq_ignore_ascii_case("http://"));
+        if !(https || m.internet.full && http) {
+            return error(m, 12006);
+        }
+        let (head, len, ptr, size) = if open {
+            (a[2], a[3], 0, 0)
+        } else {
+            (a[1], a[2], a[3], a[4] as usize)
+        };
+        // Re-check on every send, including handles created before a downgrade.
+        if !m.internet.full && (method != "GET" || head != 0 && len != 0 || size != 0) {
+            return error(m, UNSUPPORTED);
+        }
+        if size > MAX_BODY {
+            return error(m, 8);
+        }
+        if size != 0 && (ptr == 0 || matches!(method.as_str(), "GET" | "HEAD")) {
+            return error(m, INVALID);
+        }
+        let Some(headers) = headers(m, head, len, wide) else {
+            return error(m, INVALID);
+        };
+        let data = if size == 0 {
+            Vec::new()
+        } else {
+            let Ok(data) = m.memory.bytes(ptr, size) else {
+                return error(m, 998);
+            };
+            data.to_vec()
+        };
         m.internet.pending = Some(Transfer {
             handle: id,
             url,
+            method,
+            headers,
+            data,
             result: None,
         });
         return Ok(Action::Wait);
     };
-    if p.handle != id || p.url != url {
+    if p.handle != id || p.url != url || p.method != method {
         return error(m, WRONG_STATE);
     }
     let Some(result) = p.result.take() else {
@@ -179,7 +310,7 @@ fn get(m: &mut Machine, id: u32, url: String, open: bool) -> Result<Action> {
     };
     if open {
         Ok(Action::Return(
-            m.internet.insert(id, Kind::Request { url, reply }),
+            m.internet.insert(id, Kind::Request { url, method, reply }),
         ))
     } else {
         let Some(Handle {
@@ -289,17 +420,19 @@ pub(super) fn invoke(m: &mut Machine, n: &str, a: &[u32]) -> Result<Action> {
             if !matches!(handle.kind, Kind::Session) {
                 return error(m, WRONG_TYPE);
             }
-            if a[2] != 0 && a[3] != 0 {
-                return error(m, UNSUPPORTED);
-            }
             let url = m.memory.string(a[1], wide)?;
-            return get(m, id, url, true);
+            return transfer(m, url, "GET".into(), a, true, wide);
         }
         "InternetConnectA" | "InternetConnectW" => {
             if !matches!(handle.kind, Kind::Session) {
                 return error(m, WRONG_TYPE);
             }
-            if a[3] != 0 || a[4] != 0 || a[5] != 3 || !matches!(a[2], 0 | 443) {
+            if a[3] != 0
+                || a[4] != 0
+                || a[5] != 3
+                || a[2] > 65535
+                || (!m.internet.full && !matches!(a[2], 0 | 443))
+            {
                 return error(m, UNSUPPORTED);
             }
             let host = m.memory.string(a[1], wide)?;
@@ -311,14 +444,23 @@ pub(super) fn invoke(m: &mut Machine, n: &str, a: &[u32]) -> Result<Action> {
             {
                 return error(m, 12005);
             }
-            m.internet.insert(id, Kind::Connection(host))
+            m.internet.insert(id, Kind::Connection(host, a[2] as u16))
         }
         "HttpOpenRequestA" | "HttpOpenRequestW" => {
-            let Kind::Connection(host) = &handle.kind else {
+            let Kind::Connection(host, port) = &handle.kind else {
                 return error(m, WRONG_TYPE);
             };
-            if a[6] & 0x0080_0000 == 0
-                || (a[1] != 0 && !m.memory.string(a[1], wide)?.eq_ignore_ascii_case("GET"))
+            let secure = a[6] & 0x0080_0000 != 0;
+            let method = if a[1] == 0 {
+                "GET".into()
+            } else {
+                m.memory.string(a[1], wide)?.to_ascii_uppercase()
+            };
+            if (!m.internet.full && (!secure || method != "GET"))
+                || !matches!(
+                    method.as_str(),
+                    "GET" | "HEAD" | "POST" | "PUT" | "PATCH" | "DELETE" | "OPTIONS"
+                )
             {
                 return error(m, UNSUPPORTED);
             }
@@ -330,19 +472,30 @@ pub(super) fn invoke(m: &mut Machine, n: &str, a: &[u32]) -> Result<Action> {
             if !path.starts_with('/') || path.len() > 4096 {
                 return error(m, 12005);
             }
-            let url = format!("https://{host}{path}");
-            m.internet.insert(id, Kind::Request { url, reply: None })
+            let scheme = if secure { "https" } else { "http" };
+            let port = if *port == 0 || *port == if secure { 443 } else { 80 } {
+                String::new()
+            } else {
+                format!(":{port}")
+            };
+            let url = format!("{scheme}://{host}{port}{path}");
+            m.internet.insert(
+                id,
+                Kind::Request {
+                    url,
+                    method,
+                    reply: None,
+                },
+            )
         }
         "HttpSendRequestA" | "HttpSendRequestW" => {
-            let Kind::Request { url, reply } = &mut handle.kind else {
+            let Kind::Request { url, method, reply } = &mut handle.kind else {
                 return error(m, WRONG_TYPE);
             };
-            if (a[1] != 0 && a[2] != 0) || a[4] != 0 {
-                return error(m, UNSUPPORTED);
-            }
             *reply = None;
             let url = url.clone();
-            return get(m, id, url, false);
+            let method = method.clone();
+            return transfer(m, url, method, a, false, wide);
         }
         "HttpQueryInfoA" | "HttpQueryInfoW" => return info(m, a, wide).map(Action::Return),
         "InternetQueryDataAvailable" | "InternetReadFile" | "InternetSetFilePointer" => {

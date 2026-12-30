@@ -135,3 +135,57 @@ fn wininet_wide_request_errors_and_http_status_are_distinct() {
     assert_eq!(net(&mut m, "InternetCloseHandle", &[c]), 1);
     assert_eq!(net(&mut m, "InternetCloseHandle", &[req]), 0);
 }
+
+#[test]
+fn full_http_carries_binary_upload_and_revoke_never_replays() {
+    let mut m = machine();
+    let p = 0x16000;
+    m.set_internet_access(true, true);
+    let session = net(&mut m, "InternetOpenA", &[0; 5]);
+    m.memory.write(p, b"localhost\0").unwrap();
+    m.memory.write(p + 32, b"POST\0").unwrap();
+    m.memory.write(p + 48, b"/save\0").unwrap();
+    let conn = net(
+        &mut m,
+        "InternetConnectA",
+        &[session, p, 8080, 0, 0, 3, 0, 0],
+    );
+    let req = net(
+        &mut m,
+        "HttpOpenRequestA",
+        &[conn, p + 32, p + 48, 0, 0, 0, 0, 0],
+    );
+    assert_ne!(req, 0);
+    m.memory.write(p + 64, b"Cookie: forbidden\r\n\0").unwrap();
+    let send = [req, p + 64, u32::MAX, p + 128, 3];
+    assert_eq!(net(&mut m, "HttpSendRequestA", &send), 0);
+    m.memory
+        .write(p + 64, b"Content-Type: application/octet-stream\r\n\0")
+        .unwrap();
+    m.memory.write(p + 128, &[255, 0, 1]).unwrap();
+    for cancel in [false, true] {
+        let sp = enter(&mut m, "HttpSendRequestA", &send);
+        m.step().unwrap();
+        assert_eq!(m.internet_request(), Some("http://localhost:8080/save"));
+        assert_eq!(m.internet_method(), Some("POST"));
+        assert_eq!(m.internet_upload(), Some([255, 0, 1].as_slice()));
+        assert_eq!(
+            m.internet_headers(),
+            Some("Content-Type: application/octet-stream")
+        );
+        if cancel {
+            m.set_internet_enabled(false);
+            m.set_internet_access(true, true);
+            assert!(m.internet_request().is_none());
+            assert!(!m.complete_internet(200, "", &[], 0));
+            assert_eq!(finish(&mut m, sp), 0);
+            assert_eq!(call(&mut m, "GetLastError", &[]), 12017);
+        } else {
+            assert!(m.complete_internet(201, "text/plain", b"saved", 0));
+            assert_eq!(finish(&mut m, sp), 1);
+        }
+    }
+    m.set_internet_enabled(true);
+    assert_eq!(net(&mut m, "HttpSendRequestA", &send), 0);
+    assert!(m.internet_request().is_none());
+}

@@ -97,21 +97,40 @@ let lastPerf = 0,
 let nextPresent = 0;
 let loading = false;
 const internet = el('internet-origin') as HTMLInputElement;
+const fullAccess = el('internet-full') as HTMLInputElement;
+const launchArgs = el('launch-args') as HTMLInputElement;
+const autoRunFolder = el('auto-run') as HTMLInputElement;
 let origin = '';
+let full = false;
 let transfer: AbortController | undefined;
 function configureInternet() {
   transfer?.abort();
   origin = '';
+  full = fullAccess.checked;
+  el('net-badge').hidden = !full;
+  internet.disabled = full;
+  if (full) {
+    internet.value = '';
+    el('net-policy').textContent = 'Full HTTP(S) access for this program. Uncheck to disconnect.';
+    vm?.set_internet_access(true, true);
+    return;
+  }
   try {
     origin = allowedOrigin(internet.value);
     el('net-policy').textContent = origin
       ? 'Allowed for this program. URLs can expose mounted data. Clear to revoke.'
-      : 'Offline. Only grant access to trusted programs.';
+      : 'Offline.';
   } catch {
     el('net-policy').textContent = 'Offline. Enter a public HTTPS origin without a path.';
   }
   vm?.set_internet_enabled(!!origin);
 }
+function revokeNetwork() {
+  fullAccess.checked = false;
+  internet.value = '';
+  configureInternet();
+}
+fullAccess.onchange = configureInternet;
 internet.oninput = () => {
   // Revoke immediately when edited, grant only on change/Enter.
   transfer?.abort();
@@ -185,7 +204,7 @@ function controls() {
   button('run').disabled = locked || running || finished;
   button('step').disabled = locked || running || finished || loading;
   button('pause').disabled = !running;
-  button('reset').disabled = locked;
+  button('reset').disabled = button('apply-args').disabled = locked;
   button('open').disabled = button('current').disabled = busy || !ready;
   button('folder').disabled = button('explorer-btn').disabled = busy || !ready;
 }
@@ -313,14 +332,16 @@ async function fetchGuest(target: Emulator, url: string) {
   const request = new AbortController();
   transfer = request;
   loading = true;
-  status('Reading HTTPS');
+  const method = target.internet_method() ?? 'GET';
+  status('WinINet ' + method);
   try {
-    const reply = await getInternet(url, origin, request);
-    if (vm !== target) return;
-    target.complete_internet(reply.status, reply.type, reply.body, reply.error);
+    const reply = await getInternet(url, origin, full, request, method,
+      target.internet_headers() ?? '', target.internet_upload());
+    if (vm !== target || transfer !== request) return;
+    if (!target.complete_internet(reply.status, reply.type, reply.body, reply.error)) return;
     message(reply.error ? 'stderr' : 'info', reply.error
-      ? 'WinINet GET failed · ' + reply.error
-      : 'WinINet GET · HTTP ' + reply.status + ' · ' + reply.body.length + ' bytes');
+      ? 'WinINet ' + method + ' failed · ' + reply.error
+      : 'WinINet ' + method + ' · HTTP ' + reply.status + ' · ' + reply.body.length + ' bytes');
     if (!running) status('Paused');
   } catch (e) {
     if (vm === target) {
@@ -537,7 +558,7 @@ async function runFromExplorer(item: ExplorerItem) {
   });
   if (success) {
     explorer.close();
-    button('run').click();
+    if (autoRunFolder.checked) button('run').click();
   }
 }
 
@@ -546,9 +567,9 @@ function openExplorer(resetDir = false) {
   explorer.open(items, label, resetDir);
 }
 
-function load(file: Resource, mounts: Map<string, Resource>, folder?: MountedFolder, relKey?: string) {
+function load(file: Resource, mounts: Map<string, Resource>, folder?: MountedFolder, relKey?: string, args = '') {
   const guestRel = relKey ? relKey.replace(/\//g, '\\') : file.name;
-  const next = new Emulator(file.bytes, 'C:\\' + guestRel, '', !!folder);
+  const next = new Emulator(file.bytes, 'C:\\' + guestRel, args, !!folder);
   try {
     if (folder) {
       mountFolder(next, folder);
@@ -580,8 +601,8 @@ function load(file: Resource, mounts: Map<string, Resource>, folder?: MountedFol
   standby();
   idleSince = 0;
   vm = next;
-  internet.value = '';
-  configureInternet();
+  launchArgs.value = args;
+  revokeNetwork();
   program = file;
   resources = mounts;
   wakeAt = 0;
@@ -643,6 +664,7 @@ function openFiles(files: File[]) {
     for (const file of files)
       if (file !== programs[0]) mounts.set(file.name.toLowerCase(), await data(file));
     if (!programs.length && vm) {
+      revokeNetwork();
       for (const file of files) {
         const resource = mounts.get(file.name.toLowerCase())!;
         vm.mount(resource.name, resource.bytes);
@@ -667,7 +689,15 @@ button('run').onclick = () => {
 button('pause').onclick = pause;
 button('step').onclick = () => advance(true);
 button('reset').onclick = () =>
-  changeFiles(async () => load(program!, resources, mountedFolder, programKey));
+  changeFiles(async () => load(program!, resources, mountedFolder, programKey, launchArgs.value));
+button('apply-args').onclick = () => {
+  el('files').hidePopover();
+  button('reset').click();
+};
+launchArgs.onkeydown = e => {
+  e.stopPropagation();
+  if (e.key === 'Enter') button('apply-args').click();
+};
 button('clear').onclick = () => log.replaceChildren();
 trace.onchange = () => vm?.set_trace(trace.checked);
 jit.onchange = () => {
@@ -724,6 +754,7 @@ button('showcase').onclick = () => {
 };
 el('files').addEventListener('beforetoggle', () => {
   const pos = el('current').getBoundingClientRect();
+  el('files').style.setProperty('--space', window.innerHeight - pos.bottom - 16 + 'px');
   el('files').style.top = pos.bottom + 8 + 'px';
   el('files').style.left = Math.max(8, Math.min(pos.left, window.innerWidth - 345)) + 'px';
 });
@@ -750,8 +781,9 @@ async function launchFolder(getFolder: () => Promise<MountedFolder>) {
         preload.set(key, { name: key, bytes: new Uint8Array(await f.arrayBuffer()) });
       }
       load({ name: baseName, bytes: new Uint8Array(await exe.arrayBuffer()) }, preload, folder, relKey);
-      autoRun = true;
+      autoRun = autoRunFolder.checked;
     } else {
+      revokeNetwork();
       mountedFolder = folder;
       renderFiles(program);
       message(

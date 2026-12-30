@@ -33,16 +33,26 @@
             <i data-lucide="hard-drive"></i>Files
           </button>
           <button class="plain" id="current" popovertarget="files" title="Program and mounted resources">
-            <i data-lucide="file-code"></i><span id="filename">No program</span> <span id="size"></span
+            <i data-lucide="file-code"></i><span id="filename">No program</span><span id="net-badge" hidden>Full network</span> <span id="size"></span
             ><i data-lucide="chevron-down"></i>
           </button>
           <div id="files" popover>
-            <h3>Virtual drive · C:\</h3>
-            <ul id="filelist"></ul>
+            <h3>Program settings</h3>
+            <label class="net-label" for="launch-args">Launch arguments · apply with Reset</label>
+            <div class="launch-row">
+              <input id="launch-args" type="text" placeholder="-game valve -windowed" maxlength="2048"
+                autocomplete="off" autocapitalize="none" spellcheck="false" />
+              <button id="apply-args" type="button">Reset</button>
+            </div>
+            <label class="net-choice"><input type="checkbox" id="auto-run" checked /> Run after opening a folder EXE</label>
             <label class="net-label" for="internet-origin">WinINet · Allow HTTPS GET from</label>
             <input id="internet-origin" type="url" placeholder="Offline · https://example.org"
               autocomplete="off" autocapitalize="none" spellcheck="false" />
-            <small id="net-policy">Offline. Only grant access to trusted programs.</small>
+            <label class="net-choice"><input type="checkbox" autocomplete="off" id="internet-full" aria-describedby="net-warning" /> Full network access</label>
+            <small id="net-warning">Only for trusted programs. Allows HTTP(S) to any host, including LAN and uploads of mounted files. Browser rules still apply.</small>
+            <small id="net-policy" role="status">Offline.</small>
+            <h3>Virtual drive · C:\</h3>
+            <ul id="filelist"></ul>
             <button id="explorer-pop"><i data-lucide="hard-drive"></i>Browse C:\ (Read-only)</button>
             <button id="showcase"><i data-lucide="monitor"></i>Controls Showcase · GUI</button>
             <button id="sample"><i data-lucide="terminal"></i>Hello · Console</button>
@@ -162,7 +172,7 @@
         </p>
         <p>
           点击文件名可切换 GUI 和控制台示例。将一个 PE32 程序和资源拖入页面，或用 Open files
-          选择，然后点击 Run。默认离线。点击文件名，输入一个 HTTPS 站点并按回车，可允许当前程序向该站点发送 GET。程序能把已挂载的数据写进 URL，请只给可信程序授权。清空输入框即可关闭。Reset 会清除授权并重新载入原始文件。
+          选择，然后点击 Run。默认离线。点击文件名，输入一个 HTTPS 站点并按回车，可允许当前程序向该站点发送 GET。勾选 Full network access 后，程序及子进程可向任意 HTTP(S) 站点发送请求，包括局域网地址和文件上传，仍受浏览器限制。只给可信程序授权。清空站点或关闭全访问即可断网。Reset 会应用启动参数并清除授权。若需提前设置，打开目录前取消 Run after opening a folder EXE。
         </p>
         <p>
           顶栏的 JIT 开关可在运行中切换 CPU 后端，保留程序进度。开启后会尝试将热点循环编译为

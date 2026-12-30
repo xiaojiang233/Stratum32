@@ -60,7 +60,9 @@ for (const proto of ['tcp','udp']) {
     assert.deepEqual(seen,['Q']);
     await assert.rejects(() => exec(cli,[path],{timeout:8000}), e => e.code === 1);
     assert.deepEqual(seen,['Q']);
-    console.log(proto, 'PE32 loopback round trip and default denial passed.');
+    await exec(cli,['--network-full',path],{timeout:8000});
+    assert.deepEqual(seen,['Q','Q']);
+    console.log(proto, 'PE32 fixed peer, full access and default denial passed.');
   } finally {
     server.close();
     rmSync(dir,{recursive:true,force:true});

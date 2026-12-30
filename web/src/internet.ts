@@ -15,7 +15,10 @@ export function allowedOrigin(value: string): string {
   return u.origin;
 }
 
-export async function getInternet(raw: string, allowed: string, cancel: AbortController) {
+export async function getInternet(
+  raw: string, allowed: string, full: boolean, cancel: AbortController,
+  method: string, rawHeaders: string, upload: Uint8Array,
+) {
   const fail = (error: number) => ({ status: 0, type: '', body: new Uint8Array(), error });
   let url: URL;
   try {
@@ -23,13 +26,22 @@ export async function getInternet(raw: string, allowed: string, cancel: AbortCon
   } catch {
     return fail(12005);
   }
-  if (!allowed || url.protocol !== 'https:' || url.origin !== allowed || url.username || url.password)
-    return fail(5);
+  if (url.username || url.password || !['http:', 'https:'].includes(url.protocol)) return fail(5);
+  if (!full && (!allowed || url.protocol !== 'https:' || url.origin !== allowed ||
+    method !== 'GET' || rawHeaders || upload.length)) return fail(5);
+  if (upload.length > limit) return fail(8);
   const timer = window.setTimeout(() => cancel.abort(), timeout);
   try {
+    const headers = new Headers();
+    for (const line of rawHeaders.split('\r\n')) {
+      if (!line) continue;
+      const colon = line.indexOf(':');
+      if (colon < 1) return fail(87);
+      headers.append(line.slice(0, colon), line.slice(colon + 1).trim());
+    }
     const response = await fetch(url, {
-      method: 'GET', mode: 'cors', credentials: 'omit', referrerPolicy: 'no-referrer',
-      redirect: 'error', cache: 'no-store', signal: cancel.signal,
+      method, headers, body: upload.length ? upload.slice() : undefined, mode: 'cors', credentials: 'omit', referrerPolicy: 'no-referrer',
+      redirect: full ? 'follow' : 'error', cache: 'no-store', signal: cancel.signal,
     });
     const reader = response.body?.getReader();
     const chunks: Uint8Array[] = [];

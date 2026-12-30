@@ -172,3 +172,58 @@ fn numeric_winsock_conversions_work_without_network_grants() {
         assert_eq!(m.memory.bytes(dst, bytes.len()).unwrap(), bytes);
     }
 }
+
+#[test]
+fn full_mode_dns_and_udp_keep_the_bound_client_port() {
+    let mut m = machine();
+    m.memory.write(BUFFER, b"localhost\0").unwrap();
+    assert_eq!(ws(&mut m, "WSAStartup", &[0x202, HOST]), 0);
+    assert_eq!(ws(&mut m, "#52", &[BUFFER]), 0);
+    m.set_network_full(true);
+    let ent = ws(&mut m, "#52", &[BUFFER]);
+    assert_ne!(ent, 0);
+    assert_eq!(m.memory.read_u32(ent + 8).unwrap(), 0x40002);
+    let list = m.memory.read_u32(ent + 12).unwrap();
+    let addr = m.memory.read_u32(list).unwrap();
+    assert_eq!(m.memory.bytes(addr, 4).unwrap(), [127, 0, 0, 1]);
+    assert_eq!(ws(&mut m, "#52", &[BUFFER]), ent);
+    let h = ws(&mut m, "socket", &[2, 2, 17]);
+    assert_ne!(h, ERROR);
+    target(&mut m, "127.0.0.1:0".parse().unwrap());
+    assert_eq!(ws(&mut m, "bind", &[h, ADDR, 16]), 0);
+    m.memory.write_u32(BUFFER, 16).unwrap();
+    assert_eq!(ws(&mut m, "getsockname", &[h, ADDR, BUFFER]), 0);
+    let port = m.memory.read_u16(ADDR + 2).unwrap().to_be();
+    assert_ne!(port, 0);
+    m.memory.write_u32(BUFFER, 1).unwrap();
+    assert_eq!(ws(&mut m, "ioctlsocket", &[h, 0x8004667e, BUFFER]), 0);
+    assert_eq!(ws(&mut m, "recvfrom", &[h, BUFFER, 8, 0, 0, 0]), ERROR);
+    assert_eq!(ws(&mut m, "WSAGetLastError", &[]), 10035);
+    for _ in 0..2 {
+        let remote = UdpSocket::bind("127.0.0.1:0").unwrap();
+        remote
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let peer = target(&mut m, remote.local_addr().unwrap());
+        m.memory.write(BUFFER, b"ping").unwrap();
+        assert_eq!(ws(&mut m, "sendto", &[h, BUFFER, 4, 0, ADDR, 16]), 4);
+        let mut b = [0; 4];
+        let (_, client) = remote.recv_from(&mut b).unwrap();
+        assert_eq!(b, *b"ping");
+        assert_eq!(client.port(), port);
+        remote.send_to(b"pong", client).unwrap();
+        m.memory.write_u32(BUFFER + 8, 16).unwrap();
+        m.memory.write_u32(BUFFER + 16, 0).unwrap();
+        assert_eq!(ws(&mut m, "ioctlsocket", &[h, 0x8004667e, BUFFER + 16]), 0);
+        assert_eq!(
+            ws(&mut m, "recvfrom", &[h, BUFFER, 4, 0, ADDR, BUFFER + 8]),
+            4
+        );
+        assert_eq!(m.memory.bytes(BUFFER, 4).unwrap(), b"pong");
+        assert_eq!(m.memory.read_u16(ADDR + 2).unwrap().to_be(), peer.port());
+    }
+    m.set_network_full(false);
+    m.set_network_full(true);
+    assert_eq!(ws(&mut m, "closesocket", &[h]), ERROR);
+    assert_eq!(ws(&mut m, "WSAGetLastError", &[]), 10038);
+}

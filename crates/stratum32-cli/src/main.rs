@@ -7,7 +7,7 @@ use std::{
 use stratum32_core::{gui::*, Config, Machine, Output, Result, State, Yield};
 
 const HELP: &str =
-    "stratum32-cli [--imports [--json]] [--dump-frame PATH.ppm] [--trace | --trace-all] [--regs] [--gui-test] [--game-dir] [--limit N] [--frames N] [--close-at N] [--break HEX] [--trace-from N] [--key frame:vk:scan:duration] [--mount guest=local] [--allow-tcp IPv4:PORT] [--allow-udp IPv4:PORT] program.exe [arguments...]";
+    "stratum32-cli [--imports [--json]] [--dump-frame PATH.ppm] [--trace | --trace-all] [--regs] [--gui-test] [--game-dir] [--limit N] [--frames N] [--close-at N] [--break HEX] [--trace-from N] [--key frame:vk:scan:duration] [--mount guest=local] [--allow-tcp IPv4:PORT] [--allow-udp IPv4:PORT] [--network-full] program.exe [arguments...]";
 
 fn json_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
@@ -132,6 +132,7 @@ fn run() -> Result<u32> {
     let mut profile = false;
     let mut scan_imports = false;
     let mut peers = Vec::new();
+    let mut network_full = false;
     let mut json_out = false;
     let mut dump_frame = None::<String>;
     let mut samples = std::collections::BTreeMap::<u32, u64>::new();
@@ -178,6 +179,7 @@ fn run() -> Result<u32> {
                 )
             }
             "--limit" => limit = Some(args.next().ok_or(HELP)?.parse().map_err(|_| HELP)?),
+            "--network-full" => network_full = true,
             "--allow-tcp" | "--allow-udp" => {
                 let peer = args
                     .next()
@@ -282,8 +284,13 @@ fn run() -> Result<u32> {
     };
     let mut machine = Machine::load(&read(&file)?, config)?;
     #[cfg(target_arch = "wasm32")]
-    if !peers.is_empty() {
+    if network_full || !peers.is_empty() {
         return Err("raw sockets require a native CLI".into());
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    if network_full {
+        eprintln!("Full network access enabled for this guest (including DNS, local services and UDP bind).");
+        machine.set_network_full(true);
     }
     #[cfg(not(target_arch = "wasm32"))]
     for (tcp, peer) in peers {
