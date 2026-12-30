@@ -47,6 +47,15 @@ cargo run -- --trace --regs --limit 2000000 --mount "C:\game\data.bin=./data.bin
 cargo run --release -- --game-dir --limit 50000000 --dump-frame out.ppm /path/to/app.exe
 ```
 
+原生 WinSock 默认离线。确实需要联网时，可以给当前进程单独授权一个或多个 IPv4 对端。例如本机服务监听 8080 端口时，可以运行以下命令。
+
+```sh
+cargo run -- --allow-tcp 127.0.0.1:8080 client.exe
+cargo run -- --allow-udp 127.0.0.1:8080 client.exe
+```
+
+TCP 和 UDP 分别授权，每个参数都能重复使用。只给可信程序授权，它可以向获准对端发送挂载文件中的数据。每个进程最多 32 个套接字，阻塞连接、收发超时为 3 秒。没有授权的目标不会收到数据。仅支持客户端，不提供 DNS 解析、监听、非阻塞套接字或通用 `select`。网页联网仍使用 WinINet，和这些 CLI 参数独立。
+
 常用参数：
 
 - `--mount guest=local`：可重复指定，仅将指定文件读入内存 VFS，运行时改写不落盘。
@@ -92,6 +101,7 @@ npm run dev
 # Rust 检查与测试
 cargo fmt --all -- --check
 cargo test --locked --workspace
+cargo build --locked -p stratum32-cli
 cargo clippy --locked --workspace --all-targets -- -D warnings
 cargo check --locked --workspace --target wasm32-unknown-unknown
 
@@ -100,6 +110,8 @@ cd web
 npm run build
 npm run test:jit
 npm run test:apis
+# 本机回环测试，运行上面编译的 CLI，并分别验证允许访问和默认拒绝
+npm run test:winsock
 # 可选，真实访问 npm 公共注册表，逐字节比较 PE 读到的 JSON
 npm run test:apis:live
 npm run bench:jit
@@ -158,10 +170,12 @@ i686-w64-mingw32-clang -Os -mno-sse -nostdlib -fno-stack-protector fixtures/hell
 | [gdi32](crates/stratum32-core/src/hle/gdi32.rs) | 软件 DC（主窗口与次级表面）、画笔/画刷/调色板、文本（含宿主 Canvas 字体回退）、矩形/椭圆/线条、兼容位图、1–32 位 DIB、`BitBlt`/`StretchBlt`/`PatBlt` 常用光栅操作 |
 | [comctl32 / comdlg32 / shell32 / ole32 / oleaut32 / version / shlwapi / imm32](crates/stratum32-core/src/hle/mod.rs) | 常用通用控件初始化、文件/颜色对话框、Shell 辅助函数、最小 COM/OLE、版本查询、盘符、UNC、路径合并与规范化、文件扩展名和命令行参数（ANSI 按 CP932、宽字符按 UTF-16 计算地址）与 IME 兼容存根 |
 | [msvcrt](crates/stratum32-core/src/hle/msvcrt.rs) | Win2000 常用 `cdecl` CRT 子集：堆分配、`mem*`/`str*`/`wcs*`/`is*`/`to*`、变参 `printf`/`scanf`、stdio `FILE*`、数学、`rand`/`srand`、启动与退出回调 |
-| [winmm / advapi32 / wsock](crates/stratum32-core/src/hle/winmm.rs) | `timeGetTime`、`mmio*`（128 KiB 客体缓冲 + 延迟加载）、浏览器 WinMM MIDI 输出（基础波形、16 通道、32 复音、无外置音色库），手柄与 waveOut 无设备回退、进程私有注册表及离线 Winsock 存根 |
+| [winmm / advapi32](crates/stratum32-core/src/hle/winmm.rs) | `timeGetTime`、`mmio*`（128 KiB 客体缓冲 + 延迟加载）、浏览器 WinMM MIDI 输出（基础波形、16 通道、32 复音、无外置音色库），手柄与 waveOut 无设备回退、进程私有注册表 |
+| [WinSock](crates/stratum32-core/src/hle/wsock.rs) | IPv4 数字地址 A/W 转换、端口字节序、线程错误码和启动引用计数。原生 CLI 支持经授权的 TCP 和 UDP 客户端，网页保留离线行为 |
 | DirectX 7/8/9 ([dx](crates/stratum32-core/src/dx/mod.rs)) | `ddraw.dll`（DirectDraw 7 主/后备表面、调色板、裁剪器、脏矩形局部刷新、RGB565 快路径、`Blt`/`BltFast`、`Flip`、`GetDC`/`ReleaseDC`）、`d3d8.dll`（固定管线、双纹理、DXT1/3/5 解压、RenderTarget FBO → WebGL2）、`dinput8.dll`（键盘与手柄空枚举）、`dsound.dll`（含 `IDirectSoundNotify` 与 `AudioWorklet` 流式 PCM） |
-| Direct3D 9 | `Direct3DCreate9`、单适配器模式枚举、窗口与全屏设备、Reset、FVF、变换、纹理与表面、顶点和索引缓冲、UP 和索引绘制、Present。复用 WebGL2 固定管线。仅单设备、单主交换链和第 0 级贴图，不支持 MSAA、共享资源、D3D9Ex 或着色器字节码。 |
+| Direct3D 9 | `Direct3DCreate9`、单适配器模式枚举、窗口与全屏设备、Reset、FVF、变换、纹理与表面、顶点和索引缓冲、UP 和索引绘制、Present。支持单设备、单主交换链、第 0 级贴图和主缓冲区的 4× MSAA。D3D9Ex 支持模式枚举、设备创建、PresentEx 和 ResetEx。 |
+| [D3D9 着色器](crates/stratum32-core/src/dx/shader.rs) | VS/PS 2.0 直线程序子集，支持 FVF 顶点输入、浮点常量、算术、点积、矩阵乘法、两路 2D 采样及写掩码。暂不支持分支、相对寻址、独立顶点声明、SM3 或共享资源。 |
 | [WinINet](crates/stratum32-core/src/hle/wininet.rs) | Web 端接受 `InternetOpenUrlA/W` 和 `InternetConnect` → `HttpOpenRequest` → `HttpSendRequest` 两种同步 GET 路径，支持状态码、类型、长度查询、分段读取和定位。禁用凭据、自定义请求头、重定向与上传。无通用 TCP/UDP。 |
-| 边界 | 暂未实现可编程着色器、硬件 MIDI/CD 音轨合成、物理手柄与未注册 DLL（如 OpenGL/DirectShow） |
+| 边界 | 暂未实现硬件 MIDI/CD 音轨合成、物理手柄与未注册 DLL（如 OpenGL/DirectShow） |
 
 未知指令会报告 EIP 和指令字节，未知导入在调用时报告 EIP 与 `DLL!函数名`。请仅运行可信的自编译或本地自有程序。许可证采用 [MIT](LICENSE)。

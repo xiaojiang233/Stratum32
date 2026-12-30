@@ -12,7 +12,7 @@ Vite → WASM ──┘       │
                              └─ 返回哨兵 → 恢复回调上下文 / 下一条 TLS 回调 / 入口 / 退出
 ```
 
-[Machine](crates/stratum32-core/src/lib.rs) 持有进程的所有可变状态。宿主负责选择文件、等待和呈现输出。模拟程序通过虚拟地址访问内存，核心库不调用宿主 Win32、Wine、文件系统或网络。
+[Machine](crates/stratum32-core/src/lib.rs) 持有进程的所有可变状态。宿主负责选择文件、等待和呈现输出。模拟程序通过虚拟地址访问内存，核心库不依赖宿主 Win32、Wine 或文件系统。网络默认关闭，原生宿主可以授权特定 TCP 或 UDP 对端，浏览器可以授权一个 HTTPS 源。
 
 [加载器](crates/stratum32-core/src/pe.rs) 校验 MZ、PE 签名、i386、PE32 可选头及目录范围。先按 RVA 将头和各节复制到初始为零的内存，按实际基址差处理 HIGHLOW，跳过 ABSOLUTE 填充。Import Directory 优先读 OriginalFirstThunk，缺失时读 FirstThunk。按名称或 #序号绑定后写回 IAT，最后按节设置 R/W/X。TLS 回调数组包含重定位后的 VA，入口前按顺序调用 callback(base, DLL_PROCESS_ATTACH, NULL)。
 
@@ -56,15 +56,17 @@ Config.memory_size、Config.image_base 可覆盖默认值。映像必须位于�
 
 ### 编译与直连
 
-[代码生成器](crates/stratum32-core/src/cpu/block/jit/emit.rs) 复用 BlockInterpreter 的 Op 和指令地址表。支持 8/16/32 位 MOV、ADD、SUB、CMP、AND、OR、XOR、TEST、INC、DEC，寄存器 NOT，扩展到 32 位寄存器的 MOVZX/MOVSX，LEA、PUSH 寄存器或立即数、POP 寄存器、无 REP 的 LODS/STOS、NOP、直接 JMP 和全部 16 个条件的直接 Jcc。[x87 路径](crates/stratum32-core/src/cpu/block/jit/emit/x87.rs) 使用与解释器相同的 f64 环形栈、有效位和状态字，支持常见浮点加载、存储、算术、比较、交换、释放和取状态字。栈条件或操作数不满足要求时在该条指令前退出。高 8 位寄存器等未支持的形式保留在解释路径。
+[代码生成器](crates/stratum32-core/src/cpu/block/jit/emit.rs) 复用 BlockInterpreter 的 Op 和指令地址表。支持 8/16/32 位 MOV、ADD、SUB、CMP、AND、OR、XOR、TEST、INC、DEC，寄存器 NOT，扩展到 32 位寄存器的 MOVZX/MOVSX，LEA、PUSH 寄存器或立即数、POP 寄存器、无 REP 的 LODS/STOS、XLAT、CLC/STC、NOP、直接 JMP、全部 16 个条件的直接 Jcc，以及使用 ECX 的 LOOP、LOOPE、LOOPNE、JECXZ。[x87 路径](crates/stratum32-core/src/cpu/block/jit/emit/x87.rs) 使用与解释器相同的 f64 环形栈、有效位和状态字，支持常见浮点加载、存储、算术、比较、交换、释放和取状态字。栈条件或操作数不满足要求时在该条指令前退出。高 8 位寄存器等未支持的形式保留在解释路径。
 
 [区域生成](crates/stratum32-core/src/cpu/block/jit/emit/region.rs) 只在实际走过的直接回边上累积热度，命中 32 次时，沿已解码的直接目标和顺序后继收集最多 8 块、128 条指令，每代缓存最多 512 个模块。遇到不支持的指令时只收录前缀。只有含返回入口的边才生成模块，以便多轮循环分摊宿主调用和复制成本。前向边通过嵌套的 WASM `block` 和 `br` 直连，回到入口的边跳到 `loop`。寄存器和标志保留在 WASM 局部变量中。进入后继前检查剩余预算，放不下完整前缀时交回解释器。其他后向边、未收录目标和 thunk 返回调度器。
 
-解释回退沿 [BlockInterpreter](crates/stratum32-core/src/cpu/block.rs) 的已有链接继续执行，在热入口、尚未解码的目标、异常和代码代际变化处返回。切片起点、访存退出后的后缀和普通前向后继不单独升温。若短退出时解码缓存已有新后继，允许重建一次区域。普通冷门指令复用缓存的解码结果，在 CPU 副本上执行成功后提交。无效解码等仍走精确单步，REP 批量访问失败时按单次迭代重试。
+解释回退沿 [BlockInterpreter](crates/stratum32-core/src/cpu/block.rs) 的已有链接继续执行，在热入口、尚未解码的目标、异常和代码代际变化处返回。切片起点、访存退出后的后缀和普通前向后继不单独升温。若短退出时解码缓存已有新后继，允许重建一次区域。两个后端共享同一段受检执行循环。解码时标记指令出错时需要恢复的状态。普通整数单目标操作只需保存标志，x87 保存浮点状态，其他复杂操作仍在 CPU 副本上执行。失败时先向调度器返回已经完成的指令数，再通过精确单步报告故障。无效解码和 PUSHAD 直接交给单步，REP 批量访问失败时按单次迭代重试。
+
+累计至少 262,144 条解释执行的指令后，若期间编译代码完成的指令少于 4,096 条，暂停采样最多 2,097,152 条指令。期间直接调用同一个 BlockInterpreter，仍按传入预算、线程切片和 thunk 边界返回。恢复采样时补齐新解码的块。解码器每次清空都会递增 epoch，即使代码页代际没变，块 ID 复用也会使旧编译结果失效。
 
 ### 访存、异常与失效
 
-- **稀疏页表** 每个区域只记住访问范围。首次未命中记录 64 字节对齐的小段，同页多次访问可升级为 512 字节或完整 4 KiB 页。连续两个密集页确定方向后，预测后续整页，逐步扩大窗口。预测只改变暂存范围，不能触发客体异常。每页最多一份副本，栈和普通访存共享。按客体页号低 8 位直接索引 256 个槽，冲突替换发生在上次写回之后。整个 [WASM 暂存区](crates/stratum32-core/src/cpu/block/jit/engine.js) 固定为 128 KiB。扣除表头并为每个槽保留一段空间后，最多容纳 26 个整页（512 字节段也占一个名额）。连续扫描时整批换窗，其他情况按升级顺序淘汰。
+- **稀疏页表** 每个区域只记住访问范围。首次未命中记录 64 字节对齐的小段，同页多次访问可升级为 512 字节或完整 4 KiB 页。若两行足够接近，就把它们放在 512 字节段的中间，按 64 字节对齐并限制在同一页内。只有相邻密集页触发的顺序扫描才跳过这次局部扩展。连续两个密集页确定方向后，预测后续整页，逐步扩大窗口。预测只改变暂存范围，不能触发客体异常。每页最多一份副本，栈和普通访存共享。按客体页号低 8 位直接索引 256 个槽，冲突替换发生在上次写回之后。整个 [WASM 暂存区](crates/stratum32-core/src/cpu/block/jit/engine.js) 固定为 128 KiB。扣除表头并为每个槽保留一段空间后，最多容纳 26 个整页（512 字节段也占一个名额）。连续扫描时整批换窗，其他情况按升级顺序淘汰。
 - **权限与寻址** 每次调用前，[Rust](crates/stratum32-core/src/cpu/block/jit/pages.rs) 从当前 Memory 重新检查权限并紧凑复制已记录的可读范围。只有可读写且不可执行的页获得写标记。每槽有客体基址、长度与权限、暂存区偏移和脏标记。[生成的访存代码](crates/stratum32-core/src/cpu/block/jit/emit/memory.rs) 用 32 位回绕计算基址、变址、比例、位移与 FS。只有权限符合且无符号 `地址 - 客体基址 <= 长度 - 操作数宽度` 时才使用暂存区偏移。未映射槽无权限，同槽不同页或跨界操作数无法通过检查。块内 MOV 写入后紧邻的同宽、同寻址读取可复用刚检查过的可读写范围。若各页恰好连续、完整、可读写且不可执行，宿主在受检切片与私有暂存区间直接复制，省去一次收集和一次分发。只有正常返回、步数有效且有脏数据时才写回。生成模块无法访问 Rust 线性内存。
 - **精确退出** 遇到未命中、跨页、特殊映射或权限不符时，在该指令改变状态前退出。先写回已完成指令的脏区、寄存器、EIP、EFLAGS 和步数，再从对应 EIP 由解释器重试并按需派发 SEH。失败的读改写保留原标志，失败的 LODS/STOS 保留原指针。宿主陷阱丢弃暂存状态并移除故障模块。
 - **换页与失效** 退役指令少于 128 加上按暂存字节数折算的成本时，记录缺乏进展的短退出。满窗替换不再视作进展，排除预算尾部，长运行可抵消短退出。积累 8 次后暂用解释器，按入口前缀长度累计约 16,384 条后再试，反复失败时依次延长到 65,536 和 262,144。可执行页写入经 Memory 完成并立即结束当前执行段。内存实例、`Memory::code_gen`、thunk 上界变化或解码缓存重置时，一并清除区域和直连关系。CSP 禁止动态编译时该实例保持解释执行。
@@ -116,15 +118,17 @@ Config.memory_size、Config.image_base 可覆盖默认值。映像必须位于�
 - **COM vtable ABI**（[dx/mod.rs](crates/stratum32-core/src/dx/mod.rs)、[dx/abi.rs](crates/stratum32-core/src/dx/abi.rs)）：在客户堆分配接口对象，首 DWORD 指向只读 vtable，槽位填入可复用 thunk。支持 `IDirectDraw7`/`IDirectDrawSurface7`/`IDirectDrawPalette`/`IDirectDrawClipper`、`IDirect3D8`/`IDirect3DDevice8`/纹理/表面/顶点与索引缓冲、`IDirectInput8A`/`IDirectInputDevice8A`（键盘与手柄空枚举）、`IDirectSound8`/`IDirectSoundBuffer8`/`IDirectSoundNotify`，共享引用计数并严格按 `接口::方法名` 报错。
 - **DirectDraw 7 → 软件帧缓冲**（[dx/ddraw.rs](crates/stratum32-core/src/dx/ddraw.rs)）：支持 8/16/24/32 bpp 表面、`DDSCAPS_COMPLEX | DDSCAPS_FLIP` 后备缓冲、`Blt`/`BltFast`（填充、色键透明与缩放）、`Flip` 与 `GetDC`/`ReleaseDC` 互通，直接输出到 `graphics.front`。
 - **Direct3D 8 → WebGL2**（[dx/d3d.rs](crates/stratum32-core/src/dx/d3d.rs)、[dx/resources.rs](crates/stratum32-core/src/dx/resources.rs)、[web/src/directx.ts](web/src/directx.ts)）：支持 DXT1/DXT3/DXT5 软解压、双纹理阶段（`op=7` 41 字 header + 9 字/顶点含 `uv1`）、离屏 RenderTarget FBO（`op=8`）、矩阵/UV 变换（保留 `D3DFVF_XYZRHW`）、6 字段 `D3DVIEWPORT8`（`gl.depthRange(minZ, maxZ)`）与相邻 quad 批处理。
-- **Direct3D 9** 的[适配层](crates/stratum32-core/src/dx/d3d9.rs)使用独立的 32 位 COM 虚表和 IID，按 56 字节的 D3DPRESENT_PARAMETERS 和 D3D9 表面描述处理参数。将 FVF、采样状态、流偏移及带符号的 BaseVertexIndex 转入共用固定管线。绑定资源由设备持有引用，解绑、Reset 或销毁时释放。未覆盖的 HRESULT 方法返回 D3DERR_NOTAVAILABLE。[浏览器测试](web/scripts/apis.mjs)从内存构造 PE，经 IAT、虚表和 WebGL2 绘制三角形，回读前景和背景像素。
+- **Direct3D 9** 的[适配层](crates/stratum32-core/src/dx/d3d9.rs)使用独立的 32 位 COM 虚表和 IID，按 56 字节的 D3DPRESENT_PARAMETERS 和 D3D9 表面描述处理参数。将 FVF、采样状态、流偏移及带符号的 BaseVertexIndex 转入共用固定管线。绑定资源由设备持有引用，解绑、Reset 或销毁时释放。[D3D9Ex](crates/stratum32-core/src/dx/ex.rs) 与基础接口共用虚表前缀，仅 Ex 对象支持扩展 IID 和新增槽位。4× MSAA 主缓冲使用 RGB8 和 DEPTH_COMPONENT16 多采样缓冲，Present 时通过 blit 解析到无 alpha 画布。未覆盖的 HRESULT 方法返回 D3DERR_NOTAVAILABLE。[浏览器测试](web/scripts/apis.mjs)从内存构造 PE，经 IAT、虚表和 WebGL2 绘制三角形，回读前景和背景像素。
 - **DirectSound + MMIO 流式 BGM**（[dx/sound.rs](crates/stratum32-core/src/dx/sound.rs)、[hle/winmm.rs](crates/stratum32-core/src/hle/winmm.rs)、[web/src/game.ts](web/src/game.ts)）：`winmm.dll` 从 VFS 直接提供 128 KiB 客体 `MMIO_ALLOCBUF` 窗口并支持按需延迟读取，同时为缺失的手柄和波形设备返回无设备状态；`IDirectSoundNotify` 按 `audio_us` 真实音频游标触发播放偏移事件及 `DSBPN_OFFSETSTOP`，唤醒工作线程续填缓冲。`Unlock` 在播放中的流式缓冲上发送增量 PCM 补丁（`op=2`），`SetVolume`/`SetPan` 实时更新增益与声像。浏览器端对一次性音效使用 `AudioBufferSourceNode`，对流式 BGM 使用内联 `AudioWorkletNode`（6 秒立体声环形缓冲 + 线性插值重采样）。
+- **可编程管线** 由[受限翻译器](crates/stratum32-core/src/dx/shader.rs)读取最多 1,024 个 DWORD 的 VS/PS 2.0 标记，拒绝不支持的操作码、寄存器和寻址模式。固定模板生成 GLSL，注释和客体字符串不会成为源码。绑定、常量和重置分别使用图形命令 10、11、12。WebGL2 最多缓存 32 种着色器组合。当前实现只覆盖固定 FVF 输入的直线程序，设备能力表保守地不宣称完整 SM2 支持。
 - **WinMM MIDI 输出** 通过[虚拟端口](crates/stratum32-core/src/hle/winmm/midi.rs)排队短消息、重置和双声道音量。浏览器的[合成器](web/src/midi.ts)响应 16 通道、32 复音、音符开关、力度、通道及复音压力、弯音、延音、音量、表情、声像和程序切换。支持无回调、窗口消息和 stdcall 函数回调。长消息只识别 GM 系统重置类 SysEx，其他消息返回不支持。无外部音色库或硬件端口，CLI 默认无设备。
 - **SEH 与硬件异常**（[bridge/seh.rs](crates/stratum32-core/src/bridge/seh.rs)）：支持按当前线程 `FS:[0]` 异常链派发 `RaiseException` 以及 `#DE`（除零/商溢出）和访问违例（AV）硬件异常（无处理器时保持显式报错），并应用客体修改后的 `CONTEXT`。
-- **WinINet** 由[兼容层](crates/stratum32-core/src/hle/wininet.rs)维护每进程会话、连接、请求和读取游标。同步 GET 挂起时保留原 thunk、ESP 和活动进程。宿主交付一次结果，重试同一调用完成返回。HTTP 错误状态仍可读取响应体，传输错误写入线程的 LastError。[浏览器](web/src/internet.ts)逐次验证用户指定的单一 HTTPS 源，拒绝非默认端口、URL 凭据、IP 字面量和重定向。请求遵循 CORS，省略 Cookie 与 referrer。超时 15 秒，每进程至多 64 个句柄、8 MiB 已缓冲响应体。CLI 默认关闭，Winsock 保留离线行为。
+- **WinINet** 由[兼容层](crates/stratum32-core/src/hle/wininet.rs)维护每进程会话、连接、请求和读取游标。同步 GET 挂起时保留原 thunk、ESP 和活动进程。宿主交付一次结果，重试同一调用完成返回。HTTP 错误状态仍可读取响应体，传输错误写入线程的 LastError。[浏览器](web/src/internet.ts)逐次验证用户指定的单一 HTTPS 源，拒绝非默认端口、URL 凭据、IP 字面量和重定向。请求遵循 CORS，省略 Cookie 与 referrer。超时 15 秒，每进程至多 64 个句柄、8 MiB 已缓冲响应体。CLI 的 WinINet 保留离线行为。
+- **[原生 WinSock](crates/stratum32-core/src/hle/wsock/native.rs)** 按进程维护分协议的 IPv4 对端列表。连接及 sendto 逐次核对 IP 与端口。UDP 使用已连接套接字筛选响应来源。主机套接字仅通过客体句柄引用，接收前校验整个目标缓冲区，接收时不让宿主持有越过调用的客体指针。最终 WSACleanup 关闭该进程所有套接字。WSAGetLastError 与 GetLastError 读取相同的线程 TEB 字段。
 - **INI 配置** 的[兼容层](crates/stratum32-core/src/hle/win2k/profile.rs)将 Profile 系列指向虚拟 `C:\WINDOWS\win.ini`，PrivateProfile 系列使用调用者指定的虚拟路径。A/W 接口共用解析、大小写无关的 ASCII 键匹配和 VFS 写入层。文件有 UTF-16LE BOM 时保留原编码，其他文件按 CP932 处理。部分缓冲区读取和整节枚举分别保留一个、两个终止符。已登记但未挂载的文件先交由宿主加载，再用原参数重试读写。
 - **延迟 VFS 与存档**（[vfs.rs](crates/stratum32-core/src/vfs.rs)、[web/src/game.ts](web/src/game.ts)）：用户选择的本地目录只登记路径不预读全部数据；`CreateFileA/W`、`mmioOpenA` 或 `CreateProcessA/W` 命中未加载文件时暂停当前切片并向宿主请求字节，加载完成后继续执行。运行时修改的小型配置文件（`.cfg`/`.ini`/`.sav`/`.save`/`.dat`，≤ 256 KiB）按目录名通过 `localStorage` 持久化。
 - **多进程派生与共享 IPC**（[lib.rs](crates/stratum32-core/src/lib.rs)、[stratum32-wasm](crates/stratum32-wasm/src/lib.rs)）：`CreateProcessA/W` 设置 `pending_spawn` 后立即中断 `run_slice`，由宿主（CLI 或 WASM）加载子 EXE 并调用 `spawn_pending()` 创建共享 `Ipc` 与 VFS 的子进程；`WaitForSingleObject` 等待子进程句柄时交还宿主调度。
 
 ## 后续扩展
 
-D3D9 多级贴图、可编程着色器、真正硬件 MIDI 合成、OpenGL/DirectShow/Winsock 及 WASM 热点块的间接跳转优化。
+D3D9 多级贴图、独立顶点声明、更多着色器指令、硬件 MIDI、OpenGL、DirectShow、异步 WinSock 及 WASM 热点块的间接跳转优化。
