@@ -36,6 +36,7 @@ pub(crate) struct Dc {
 type Rasterizer = fn(&str, u32, bool) -> Vec<u8>;
 pub(crate) struct Graphics {
     pub rasterize: Option<Rasterizer>,
+    pub fonts: BTreeMap<(String, u32), (fontdue::Font, u32)>,
     next: u32,
     pub dcs: BTreeMap<u32, Dc>,
     pub dc_stack: BTreeMap<u32, Vec<Dc>>,
@@ -78,6 +79,7 @@ impl Default for Graphics {
         objects.insert(DEFAULT_BITMAP, Object::Bitmap(Bitmap::host(1, 1).unwrap()));
         Self {
             rasterize: None,
+            fonts: BTreeMap::new(),
             next: 0x41000000,
             dcs: BTreeMap::new(),
             dc_stack: BTreeMap::new(),
@@ -205,6 +207,27 @@ impl Graphics {
         };
         Ok(std::mem::replace(slot, obj))
     }
+    pub fn private_face(&self, id: u32) -> Option<(&fontdue::Font, u32)> {
+        if self.fonts.is_empty() {
+            return None;
+        }
+        let log = self.font(id)?;
+        let height = i32::from_le_bytes(log[..4].try_into().unwrap())
+            .unsigned_abs()
+            .clamp(1, 256);
+        let face = log[28..].split(|&b| b == 0).next()?;
+        let name = encoding_rs::SHIFT_JIS.decode(face).0;
+        let font = self.fonts.values().find_map(|(font, _)| {
+            let full = font.name()?;
+            (full.eq_ignore_ascii_case(&name)
+                || full
+                    .trim_end_matches(" Regular")
+                    .eq_ignore_ascii_case(&name))
+            .then_some(font)
+        })?;
+        Some((font, height))
+    }
+
     pub fn font(&self, h: u32) -> Option<&[u8; 60]> {
         if let Some(Object::Font(data)) = self.objects.get(&h) {
             Some(data)

@@ -1127,3 +1127,37 @@ fn mouse_buttons_capture_double_click_wheel_and_focus_loss() {
         [primary, WM_MBUTTONDOWN, 16, (4 << 16) | 2]
     );
 }
+
+#[test]
+fn enum_windows_includes_owned_windows_and_stops_on_false() {
+    let (mut m, first, second, proc) = setup_two_windows();
+    let callback = proc + 128;
+    // Count callbacks through lParam and sum HWNDs, then return TRUE.
+    m.memory
+        .write(
+            callback,
+            &[
+                0x8b, 0x54, 0x24, 8, 0xff, 0x02, 0x8b, 0x44, 0x24, 4, 0x01, 0x42, 4, 0xb8, 1, 0, 0,
+                0, 0xc2, 8, 0,
+            ],
+        )
+        .unwrap();
+    assert_eq!(user(&mut m, "EnumWindows", &[callback, DATA]), 1);
+    assert_eq!(m.memory.read_u32(DATA).unwrap(), 2);
+    assert_eq!(m.memory.read_u32(DATA + 4).unwrap(), first + second);
+    m.memory.write_u8(callback + 14, 0).unwrap();
+    assert_eq!(user(&mut m, "EnumWindows", &[callback, DATA]), 0);
+    assert_eq!(m.memory.read_u32(DATA).unwrap(), 3);
+    assert!(m.win.window_enums.is_empty());
+}
+
+#[test]
+fn font_resource_probes_reject_missing_and_invalid_guest_files() {
+    let mut m = machine();
+    m.memory.write(DATA, b"C:/test.ttf\0").unwrap();
+    assert_eq!(gdi(&mut m, "AddFontResourceA", &[DATA]), 0);
+    m.vfs.mount("C:/test.ttf", b"not a font".to_vec());
+    assert_eq!(gdi(&mut m, "AddFontResourceExA", &[DATA, 0x10, 0]), 0);
+    assert_eq!(gdi(&mut m, "RemoveFontResourceA", &[DATA]), 0);
+    assert!(m.graphics.fonts.is_empty());
+}

@@ -8,7 +8,15 @@ const SRCCOPY: u32 = 0x00cc0020;
 pub(super) fn argc(name: &str) -> Option<u32> {
     Some(match name {
         "CreateFontA" | "CreateFontW" => 14,
-        "GetObjectA" | "GetObjectW" => 3,
+        "GetObjectA"
+        | "GetObjectW"
+        | "AddFontResourceExA"
+        | "AddFontResourceExW"
+        | "RemoveFontResourceExA"
+        | "RemoveFontResourceExW" => 3,
+        "AddFontResourceA" | "AddFontResourceW" | "RemoveFontResourceA" | "RemoveFontResourceW" => {
+            1
+        }
         "GetStockObject"
         | "CreateSolidBrush"
         | "DeleteObject"
@@ -81,10 +89,97 @@ pub(super) fn argc(name: &str) -> Option<u32> {
     })
 }
 
+fn advance(font: &fontdue::Font, height: u32, text: &str) -> u32 {
+    text.chars()
+        .map(|c| font.metrics(c, height as f32).advance_width)
+        .sum::<f32>()
+        .ceil() as u32
+}
+
+// Clip each glyph to the same bounded mask used by the host rasterizer.
+fn font_mask(font: &fontdue::Font, height: u32, text: &str) -> Option<Vec<u8>> {
+    let size = height as f32;
+    let baseline = font
+        .horizontal_line_metrics(size)
+        .map_or(size, |line| line.ascent)
+        .round() as i64;
+    let width = advance(font, height, text).clamp(1, 4096) as usize;
+    let mut mask = vec![0u8; width * height as usize];
+    let mut x = 0f32;
+    for c in text.chars() {
+        if x >= width as f32 {
+            break;
+        }
+        let m = font.metrics(c, size);
+        if m.width > 1024 || m.height > 1024 || font.lookup_glyph_index(c) == 0 {
+            return None;
+        }
+        let left = x.round() as i64 + i64::from(m.xmin);
+        let top = baseline - i64::from(m.ymin) - m.height as i64;
+        let (_, pixels) = font.rasterize(c, size);
+        for row in 0..m.height {
+            let y = top + row as i64;
+            if !(0..height as i64).contains(&y) {
+                continue;
+            }
+            for col in 0..m.width {
+                let dest = left + col as i64;
+                if (0..width as i64).contains(&dest) {
+                    let a = &mut mask[y as usize * width + dest as usize];
+                    *a = (*a).max(pixels[row * m.width + col]);
+                }
+            }
+        }
+        x += m.advance_width;
+    }
+    Some(mask)
+}
+
 pub(super) fn invoke(m: &mut Machine, name: &str, a: &[u32]) -> Result<u32> {
     let g = &mut m.graphics;
     let h = a[0];
     match name {
+        "AddFontResourceA"
+        | "AddFontResourceW"
+        | "RemoveFontResourceA"
+        | "RemoveFontResourceW"
+        | "AddFontResourceExA"
+        | "AddFontResourceExW"
+        | "RemoveFontResourceExA"
+        | "RemoveFontResourceExW" => {
+            let flags = a.get(1).copied().unwrap_or(0);
+            if h == 0 || flags & !0x30 != 0 || a.get(2).copied().unwrap_or(0) != 0 {
+                return Ok(0);
+            }
+            let path = m.vfs.resolve(&m.memory.string(h, name.ends_with('W'))?);
+            let key = (path, flags);
+            if name.starts_with("Remove") {
+                let Some((_, refs)) = g.fonts.get_mut(&key) else {
+                    return Ok(0);
+                };
+                *refs -= 1;
+                if *refs == 0 {
+                    g.fonts.remove(&key);
+                }
+                return Ok(1);
+            }
+            if let Some((_, refs)) = g.fonts.get_mut(&key) {
+                *refs = refs.saturating_add(1);
+                return Ok(1);
+            }
+            let Some(bytes) = m.vfs.get(&key.0) else {
+                return Ok(0);
+            };
+            if bytes.len() > 32 << 20 || g.fonts.len() >= 64 {
+                return Ok(0);
+            }
+            // One face per resource, local to this guest process.
+            let Ok(font) = fontdue::Font::from_bytes(bytes, Default::default()) else {
+                return Ok(0);
+            };
+            g.fonts.insert(key, (font, 1));
+            Ok(1)
+        }
         "CreateFontA" | "CreateFontW" => {
             let mut font = [0; 60];
             for (dst, value) in font[..20].as_chunks_mut::<4>().0.iter_mut().zip(a) {
@@ -346,9 +441,14 @@ pub(super) fn invoke(m: &mut Machine, name: &str, a: &[u32]) -> Result<u32> {
             let len = a[2] as usize;
             let text = m.memory.string(a[1], wide)?;
             let sub: String = text.chars().take(len).collect();
-            let w = crate::classic::font::measure(&sub) as u32;
+            let (w, height) =
+                if let Some((font, size)) = g.dcs.get(&h).and_then(|dc| g.private_face(dc.font)) {
+                    (advance(font, size, &sub), size)
+                } else {
+                    (crate::classic::font::measure(&sub) as u32, 13)
+                };
             m.memory.write_u32(a[3], w)?;
-            m.memory.write_u32(a[3] + 4, 13)?;
+            m.memory.write_u32(a[3] + 4, height)?;
             Ok(1)
         }
         "ExtTextOutW" => {
@@ -527,22 +627,27 @@ pub(super) fn invoke(m: &mut Machine, name: &str, a: &[u32]) -> Result<u32> {
             let bg = (dc.mode == 2).then_some(dc.background);
             let (x, y) = (a[1] as i32, a[2] as i32);
             let fixed = dc.font == g.stock(16)? || dc.font == g.stock(10)?;
-            if let (Some(render), Some(font)) = (g.rasterize, g.font(dc.font)) {
-                if dc.font >= 0x41000000 && !text.is_empty() {
+            if dc.font >= 0x41000000 && !text.is_empty() {
+                if let Some(font) = g.font(dc.font) {
                     let height = i32::from_le_bytes(font[..4].try_into().unwrap())
                         .unsigned_abs()
                         .clamp(1, 256);
                     let bold = i32::from_le_bytes(font[16..20].try_into().unwrap()) >= 600;
-                    let mask = render(&text, height, bold);
-                    let width = (mask.len() / height as usize) as i32;
-                    let area = Rect::new(
-                        x,
-                        y,
-                        x.saturating_add(width),
-                        y.saturating_add(height as i32),
-                    );
-                    g.paint(&mut m.memory, h)?.glyphs(area, &mask, dc.text, bg);
-                    return Ok(1);
+                    let mask = g
+                        .private_face(dc.font)
+                        .and_then(|(face, size)| font_mask(face, size, &text))
+                        .or_else(|| g.rasterize.map(|render| render(&text, height, bold)));
+                    if let Some(mask) = mask {
+                        let width = (mask.len() / height as usize) as i32;
+                        let area = Rect::new(
+                            x,
+                            y,
+                            x.saturating_add(width),
+                            y.saturating_add(height as i32),
+                        );
+                        g.paint(&mut m.memory, h)?.glyphs(area, &mask, dc.text, bg);
+                        return Ok(1);
+                    }
                 }
             }
             let mut p = g.paint(&mut m.memory, h)?;
