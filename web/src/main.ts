@@ -569,7 +569,8 @@ function openExplorer(resetDir = false) {
 
 function load(file: Resource, mounts: Map<string, Resource>, folder?: MountedFolder, relKey?: string, args = '') {
   const guestRel = relKey ? relKey.replace(/\//g, '\\') : file.name;
-  const next = new Emulator(file.bytes, 'C:\\' + guestRel, args, !!folder);
+  const mib = (el('memory-mib') as HTMLSelectElement).value;
+  const next = new Emulator(file.bytes, 'C:\\' + guestRel, args, !!folder, mib ? Number(mib) : undefined);
   try {
     if (folder) {
       mountFolder(next, folder);

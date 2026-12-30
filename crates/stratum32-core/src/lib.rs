@@ -26,6 +26,17 @@ use vfs::{Handles, Vfs};
 
 pub type Result<T> = std::result::Result<T, String>;
 pub const DEFAULT_MEMORY: usize = 64 * 1024 * 1024;
+pub const GAME_MEMORY: usize = 512 << 20;
+
+/// Shared host-facing limit. Keep room for bindings and files in wasm32.
+pub fn guest_memory_size(game: bool, mib: Option<u32>) -> Result<usize> {
+    match mib {
+        None if game => Ok(GAME_MEMORY),
+        None => Ok(DEFAULT_MEMORY),
+        Some(n @ 64..=1024) => Ok((n as usize) << 20),
+        _ => Err("Guest memory must be between 64 and 1024 MiB".into()),
+    }
+}
 pub const DEFAULT_DESKTOP: (i32, i32) = (1024, 768);
 
 pub struct Config {

@@ -68,14 +68,11 @@ impl Emulator {
         path: &str,
         args: &str,
         large_memory: Option<bool>,
+        memory_mib: Option<u32>,
     ) -> Result<Emulator, String> {
         let large = large_memory.unwrap_or_else(|| path.starts_with(r"C:\game\"));
         let config = Config {
-            memory_size: if large {
-                128 << 20
-            } else {
-                stratum32_core::DEFAULT_MEMORY
-            },
+            memory_size: stratum32_core::guest_memory_size(large, memory_mib)?,
             path: path.into(),
             args: args.into(),
             ..Config::default()

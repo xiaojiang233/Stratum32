@@ -15,6 +15,8 @@ const files = ['東方紅魔郷.exe', '紅魔郷CM.DAT', '紅魔郷IN.DAT', '紅
     assert.ok(actual, 'Missing trial file ' + name);
     return join(dir, actual);
   });
+// The historical comparison build uses a fixed 128 MiB address space.
+const memoryMiB = Number(process.env.MEMORY_MIB || 128);
 const rounds = Number(process.env.ROUNDS || 3);
 assert.ok(Number.isInteger(rounds) && rounds > 0);
 const current = resolve('src/pkg');
@@ -41,14 +43,15 @@ async function measure(label, pkg) {
     });
     await page.goto(origin);
     await page.setInputFiles('input', files);
-    return await page.evaluate(async backend => {
+    return await page.evaluate(async ([backend, mib]) => {
       const { Emulator, default: init } = await import('/stratum32_wasm.js');
       const { memory } = await init();
       const selected = [...document.querySelector('input').files];
       const [exe, ...resources] = await Promise.all(selected.map(async f =>
         ({ path: 'c:/' + f.name.toLowerCase(), data: new Uint8Array(await f.arrayBuffer()) })));
-      const vm = new Emulator(exe.data, 'C:\\東方紅魔郷.exe', '', true);
+      const vm = new Emulator(exe.data, 'C:\\東方紅魔郷.exe', '', true, mib);
       try {
+        if (vm.memory_size !== mib * 1048576) throw Error('Build does not support requested memory');
         vm.set_cpu_backend(backend);
         vm.set_trace(false);
         for (const f of resources) vm.defer(f.path);
@@ -110,14 +113,14 @@ async function measure(label, pkg) {
       } finally {
         vm.free();
       }
-    }, label === 'block' ? 'block' : 'jit');
+    }, [label === 'block' ? 'block' : 'jit', memoryMiB]);
   } finally {
     await page.close();
   }
 }
 
 try {
-  console.log('Chromium', browser.version(), 'slice 16384, frames 655..1210, rounds', rounds);
+  console.log('Chromium', browser.version(), memoryMiB, 'MiB, slice 16384, frames 655..1210, rounds', rounds);
   for (let i = 0; i < rounds; ++i) {
     for (let j = 0; j < builds.length; ++j) {
       const [label, pkg] = builds[(i + j) % builds.length];

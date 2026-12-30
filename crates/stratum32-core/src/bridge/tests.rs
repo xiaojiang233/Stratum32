@@ -287,3 +287,45 @@ fn file_handles_share_content_and_check_access() {
     assert_eq!(call(&mut m, "WriteFile", &[file, p, 4, p + 64, 0]), 0);
     assert_eq!(call(&mut m, "GetLastError", &[]), 5);
 }
+
+#[test]
+fn guest_memory_setting_controls_real_allocations_and_status() {
+    assert_eq!(crate::guest_memory_size(false, None).unwrap(), 64 << 20);
+    assert_eq!(crate::guest_memory_size(true, None).unwrap(), 512 << 20);
+    for mib in [0, 63, 1025, u32::MAX] {
+        assert!(crate::guest_memory_size(true, Some(mib)).is_err());
+    }
+    assert_eq!(
+        crate::guest_memory_size(false, Some(1024)).unwrap(),
+        1024 << 20
+    );
+    let mut m = Machine::load(
+        include_bytes!("../../../../web/public/hello.exe"),
+        Config {
+            memory_size: crate::GAME_MEMORY,
+            ..Config::default()
+        },
+    )
+    .unwrap();
+    let p = 0x16000;
+    m.memory.write_u32(p, 64).unwrap();
+    assert_eq!(call(&mut m, "GlobalMemoryStatusEx", &[p]), 1);
+    assert_eq!(m.memory.read_u32(p + 8).unwrap(), 512 << 20);
+    let free = m.memory.read_u32(p + 16).unwrap();
+    let virt = m.memory.read_u32(p + 48).unwrap();
+    // Reserve without committing to keep routine tests light on the host.
+    let bytes = 192 << 20;
+    let ptr = call(&mut m, "VirtualAlloc", &[0, bytes, 0x2000, 4]);
+    assert_ne!(ptr, 0);
+    let last = ptr + bytes - 4096;
+    assert_eq!(call(&mut m, "VirtualAlloc", &[last, 4096, 0x1000, 4]), last);
+    m.memory.write_u32(last + 4092, 123).unwrap();
+    assert_eq!(m.memory.read_u32(ptr + bytes - 4).unwrap(), 123);
+    assert!(m.memory.write_u8(ptr + bytes, 1).is_err());
+    call(&mut m, "GlobalMemoryStatus", &[p]);
+    assert_eq!(m.memory.read_u32(p + 12).unwrap(), free - bytes);
+    assert_eq!(m.memory.read_u32(p + 28).unwrap(), virt - bytes);
+    assert_eq!(call(&mut m, "VirtualFree", &[ptr, 0, 0x8000]), 1);
+    call(&mut m, "GlobalMemoryStatus", &[p]);
+    assert_eq!(m.memory.read_u32(p + 12).unwrap(), free);
+}

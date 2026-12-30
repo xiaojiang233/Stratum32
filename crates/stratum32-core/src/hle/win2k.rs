@@ -345,42 +345,34 @@ pub(crate) fn invoke(m: &mut Machine, n: &str, a: &[u32]) -> Result<u32> {
             m.memory.write_u16(p + 34, 0x0303)?; // wProcessorRevision
             Ok(0)
         }
-        "GlobalMemoryStatus" => {
+        "GlobalMemoryStatus" | "GlobalMemoryStatusEx" => {
             let p = a[0];
-            let total = m.memory.size();
-            let avail = total / 2;
-            m.memory.bytes_mut(p, 32)?.fill(0);
-            m.memory.write_u32(p, 32)?;
-            m.memory.write_u32(p + 4, 50)?; // dwMemoryLoad
-            m.memory.write_u32(p + 8, total)?;
-            m.memory.write_u32(p + 12, avail)?;
-            m.memory.write_u32(p + 16, total)?;
-            m.memory.write_u32(p + 20, avail)?;
-            m.memory.write_u32(p + 24, 0x7fff_0000)?;
-            m.memory
-                .write_u32(p + 28, 0x7fff_0000 - total.min(0x7000_0000))?;
-            Ok(0)
-        }
-        "GlobalMemoryStatusEx" => {
-            let p = a[0];
-            if m.memory.read_u32(p)? != 64 {
+            let extended = n == "GlobalMemoryStatusEx";
+            let len = if extended { 64 } else { 32 };
+            if p == 0 || (extended && m.memory.read_u32(p)? != len) {
                 return fail(m, 87, 0);
             }
-            let total = m.memory.size() as u64;
-            let avail = total / 2;
-            m.memory.bytes_mut(p, 64)?.fill(0);
-            m.memory.write_u32(p, 64)?;
-            m.memory.write_u32(p + 4, 50)?;
-            m.memory.write(p + 8, &total.to_le_bytes())?;
-            m.memory.write(p + 16, &avail.to_le_bytes())?;
-            m.memory.write(p + 24, &total.to_le_bytes())?;
-            m.memory.write(p + 32, &avail.to_le_bytes())?;
-            m.memory.write(p + 40, &0x7fff_0000u64.to_le_bytes())?;
-            m.memory.write(
-                p + 48,
-                &(0x7fff_0000u64 - total.min(0x7000_0000)).to_le_bytes(),
-            )?;
-            Ok(1)
+            let total = m.memory.size();
+            // Model guest capacity, never host RAM. The heap and address
+            // reservations occupy distinct ranges of the backing store.
+            let virtual_free = m.virtual_mem.available();
+            let avail = m.heap.available() + virtual_free;
+            let load = (100 - 100 * u64::from(avail) / u64::from(total)) as u32;
+            let dst = m.memory.bytes_mut(p, len as usize)?;
+            dst.fill(0);
+            dst[..4].copy_from_slice(&len.to_le_bytes());
+            dst[4..8].copy_from_slice(&load.to_le_bytes());
+            for (i, v) in [total, avail, total, avail, total, virtual_free]
+                .into_iter()
+                .enumerate()
+            {
+                if extended {
+                    dst[8 + i * 8..][..8].copy_from_slice(&u64::from(v).to_le_bytes());
+                } else {
+                    dst[8 + i * 4..][..4].copy_from_slice(&v.to_le_bytes());
+                }
+            }
+            Ok(u32::from(extended))
         }
         "IsBadCodePtr" => {
             if a[0] == 0 {

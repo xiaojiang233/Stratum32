@@ -113,6 +113,10 @@ impl Arena {
         Ok(new)
     }
 
+    pub(crate) fn available(&self) -> u32 {
+        self.end - self.start - self.blocks.values().sum::<u32>()
+    }
+
     fn contains(&self, ptr: u32, len: u32) -> bool {
         self.blocks
             .range(..=ptr)

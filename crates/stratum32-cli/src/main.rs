@@ -7,7 +7,7 @@ use std::{
 use stratum32_core::{gui::*, Config, Machine, Output, Result, State, Yield};
 
 const HELP: &str =
-    "stratum32-cli [--imports [--json]] [--dump-frame PATH.ppm] [--trace | --trace-all] [--regs] [--gui-test] [--game-dir] [--limit N] [--frames N] [--close-at N] [--break HEX] [--trace-from N] [--key frame:vk:scan:duration] [--mount guest=local] [--allow-tcp IPv4:PORT] [--allow-udp IPv4:PORT] [--network-full] program.exe [arguments...]";
+    "stratum32-cli [--imports [--json]] [--dump-frame PATH.ppm] [--trace | --trace-all] [--regs] [--gui-test] [--game-dir] [--memory-mib 64..1024] [--limit N] [--frames N] [--close-at N] [--break HEX] [--trace-from N] [--key frame:vk:scan:duration] [--mount guest=local] [--allow-tcp IPv4:PORT] [--allow-udp IPv4:PORT] [--network-full] program.exe [arguments...]";
 
 fn json_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
@@ -133,6 +133,7 @@ fn run() -> Result<u32> {
     let mut scan_imports = false;
     let mut peers = Vec::new();
     let mut network_full = false;
+    let mut memory_mib = None;
     let mut json_out = false;
     let mut dump_frame = None::<String>;
     let mut samples = std::collections::BTreeMap::<u32, u64>::new();
@@ -179,6 +180,9 @@ fn run() -> Result<u32> {
                 )
             }
             "--limit" => limit = Some(args.next().ok_or(HELP)?.parse().map_err(|_| HELP)?),
+            "--memory-mib" => {
+                memory_mib = Some(args.next().ok_or(HELP)?.parse::<u32>().map_err(|_| HELP)?)
+            }
             "--network-full" => network_full = true,
             "--allow-tcp" | "--allow-udp" => {
                 let peer = args
@@ -274,11 +278,7 @@ fn run() -> Result<u32> {
         } else {
             format!(r"C:\{name}")
         },
-        memory_size: if game {
-            128 << 20
-        } else {
-            stratum32_core::DEFAULT_MEMORY
-        },
+        memory_size: stratum32_core::guest_memory_size(game, memory_mib)?,
         args: args.collect::<Vec<_>>().join(" "),
         ..Config::default()
     };

@@ -151,6 +151,22 @@ function uploader() {
   });
 }
 
+function memoryProbe(mib) {
+  return program({kernel32:['VirtualAlloc','GlobalMemoryStatusEx','ExitProcess']}, ({call,emit,buf})=>{
+    const size = (mib === 1024 ? 384 : 192) * 1048576;
+    buf.writeUInt32LE(64,0);
+    call('GlobalMemoryStatusEx',data);
+    call('VirtualAlloc',0,size,0x3000,4);
+    emit(0x85,0xc0,0x75,11);
+    call('ExitProcess',1);
+    emit(0xc7,0x80,...bytes(size-4),...bytes(0x12345678));
+    emit(0x81,0xb8,...bytes(size-4),...bytes(0x12345678),0x74,11);
+    call('ExitProcess',2);
+    emit(0xa1,...bytes(data+8),0xc1,0xe8,20);
+    call('ExitProcess',[0x50]);
+  });
+}
+
 function argsProbe() {
   return program({kernel32:['GetCommandLineA','lstrlenA','ExitProcess']}, ({call}) => {
     call('GetCommandLineA');
@@ -384,6 +400,20 @@ try {
     await wait('Ready');
     assert.equal(await page.inputValue('#internet-origin'), '');
     console.log('Live WinINet GET', received.status(), Buffer.byteLength(expected), 'matching bytes via PE32.');
+  }
+  // Stress large heaps separately so the default suite works on small hosts.
+  if (process.argv.includes('--large-memory')) {
+    for (const mib of [512,1024]) {
+      await load('memory'+mib+'.exe',memoryProbe(mib));
+      await page.click('#current');
+      await page.selectOption('#memory-mib',String(mib));
+      await page.click('#apply-args');
+      await page.waitForFunction(n=>document.querySelector('#memory').textContent===n+' MiB',mib);
+      await wait('Ready');
+      await page.click('#run');
+      await wait('Exited (' + mib + ')');
+      console.log(mib,'MiB reported by GlobalMemoryStatusEx, guest large allocation and last DWORD passed.');
+    }
   }
   assert.deepEqual(errors, []);
 } finally {

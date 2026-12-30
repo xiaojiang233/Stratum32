@@ -52,8 +52,24 @@ impl Memory {
                 "memory size must be page aligned and below synthetic module handles".into(),
             );
         }
+        // Surface a refused wasm memory.grow as a load error while the
+        // previous emulator (if any) is still alive during Reset.
+        #[cfg(target_arch = "wasm32")]
+        let data = {
+            let mut bytes = Vec::new();
+            bytes.try_reserve_exact(size).map_err(|_| {
+                format!(
+                    "Cannot allocate {} MiB. Choose a smaller guest memory size.",
+                    size >> 20
+                )
+            })?;
+            bytes.resize(size, 0);
+            bytes
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        let data = vec![0; size];
         Ok(Self {
-            data: vec![0; size],
+            data,
             pages: vec![0; size / PAGE as usize],
             kuser: build_kuser_shared_data(),
             code_gen: 1,
