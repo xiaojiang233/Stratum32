@@ -732,3 +732,66 @@ fn d3d9ex_interfaces_msaa_reset_and_release() {
     assert_eq!(method(&mut m, dev, 2, &[]), 0);
     assert_eq!(method(&mut m, root, 2, &[]), 0);
 }
+
+#[test]
+fn shader9_checked_tokens_constants_and_bindings() {
+    let mut m = machine();
+    m.enable_gpu();
+    let p = page(&mut m);
+    let root = factory(&mut m, "d3d9.dll", "Direct3DCreate9", &[32]);
+    let out = p + 64;
+    let src = p + 128;
+    let size = p + 256;
+    let dst = p + 512;
+    let bad = 0x8876086c;
+    assert_eq!(method(&mut m, root, 16, &[0, 1, 0, 32, p, out]), 0);
+    let dev = m.memory.read_u32(out).unwrap();
+    let ps = [0xffff0200u32, 0x02000001, 0x800f0800, 0xa0e40000, 0xffff];
+    for (i, &word) in ps.iter().enumerate() {
+        m.memory.write_u32(src + 4 * i as u32, word).unwrap();
+    }
+    for (idx, malformed) in [
+        (0, 0xffff0300),
+        (1, 0x7ffffffe),
+        (1, 0x03000001),
+        (2, 0x80000800),
+        (3, 0xa0e40020),
+        (3, 0xa0e42000),
+        (4, 0x020000ff),
+    ] {
+        let addr = src + idx * 4;
+        m.memory.write_u32(addr, malformed).unwrap();
+        assert_eq!(method(&mut m, dev, 106, &[src, out]), bad);
+        assert_eq!(m.memory.read_u32(out).unwrap(), 0);
+        m.memory.write_u32(addr, ps[idx as usize]).unwrap();
+    }
+    assert_eq!(method(&mut m, dev, 91, &[src, out]), bad);
+    assert_eq!(method(&mut m, dev, 106, &[src, out]), 0);
+    let ps = m.memory.read_u32(out).unwrap();
+    assert_eq!(method(&mut m, ps, 4, &[0, size]), 0);
+    assert_eq!(m.memory.read_u32(size).unwrap(), 20);
+    m.memory.write_u32(size, 16).unwrap();
+    assert_eq!(method(&mut m, ps, 4, &[dst, size]), bad);
+    assert_eq!(method(&mut m, ps, 4, &[dst, size]), 0);
+    assert_eq!(
+        m.memory.bytes(dst, 20).unwrap(),
+        m.memory.bytes(src, 20).unwrap()
+    );
+    assert_eq!(method(&mut m, dev, 109, &[31, src, 2]), bad);
+    assert_eq!(method(&mut m, dev, 109, &[u32::MAX, src, 1]), bad);
+    assert_eq!(method(&mut m, dev, 109, &[31, src, 1]), 0);
+    assert_eq!(method(&mut m, dev, 110, &[31, dst + 64, 1]), 0);
+    assert_eq!(
+        m.memory.bytes(dst + 64, 16).unwrap(),
+        m.memory.bytes(src, 16).unwrap()
+    );
+    assert_eq!(method(&mut m, dev, 92, &[ps]), bad);
+    assert_eq!(method(&mut m, dev, 107, &[ps]), 0);
+    assert_eq!(method(&mut m, dev, 108, &[out]), 0);
+    assert_eq!(m.memory.read_u32(out).unwrap(), ps);
+    assert_eq!(method(&mut m, ps, 2, &[]), 2);
+    assert_eq!(method(&mut m, dev, 16, &[p]), 0);
+    assert_eq!(method(&mut m, dev, 108, &[out]), 0);
+    assert_eq!(m.memory.read_u32(out).unwrap(), 0);
+    assert_eq!(method(&mut m, ps, 2, &[]), 0);
+}

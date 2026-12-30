@@ -32,6 +32,7 @@ pub(crate) struct Render {
     pub(super) stream_offset: u32,
     pub(super) creation: [u32; 4],
     pub(super) api9: bool,
+    pub(super) shaders: shader::Shaders,
     pub(super) samples: u32,
     pub(super) indices: (u32, u32),
     pub(super) textures: [u32; 2],
@@ -41,7 +42,7 @@ pub(crate) struct Render {
     pub fullscreen: bool,
 }
 impl Render {
-    fn bound_resources(&self) -> [u32; 6] {
+    fn bound_resources(&self) -> [u32; 8] {
         if self.api9 {
             [
                 self.stream.0,
@@ -50,9 +51,11 @@ impl Render {
                 self.textures[1],
                 self.render_target,
                 self.depth_stencil,
+                self.shaders.bound[0],
+                self.shaders.bound[1],
             ]
         } else {
-            [0; 6]
+            [0; 8]
         }
     }
 }
@@ -65,6 +68,7 @@ impl Machine {
         r.device = 0;
         let root = r.api9.then_some(r.root);
         let held = r.bound_resources();
+        r.shaders.reset(&mut r.commands, r.enabled);
         r.api9 = false;
         r.root = 0;
         r.render_target = 0;
@@ -253,6 +257,7 @@ fn reset(m: &mut Machine, p: u32, nine: bool) -> Result<bool> {
     m.dx.render.samples = samples;
     m.replace_backbuffer(w, h)?;
     let r = &mut m.dx.render;
+    r.shaders.reset(&mut r.commands, r.enabled);
     r.api9 = nine;
     r.fvf = 0;
     r.stream = (0, 0);
@@ -554,6 +559,10 @@ fn draw(m: &mut Machine, n: &str, a: &[u32]) -> Result<u32> {
         _ if r.api9 => return Ok(INVALID),
         _ => return Err(format!("unsupported FVF {fvf:#x}")),
     };
+    let programmable = r.shaders.bound[0] != 0;
+    if programmable && pre {
+        return Ok(INVALID);
+    }
     let indexed = n.contains("Indexed");
     let up = n.ends_with("UP");
     let primitive = a[1];
@@ -688,6 +697,8 @@ fn draw(m: &mut Machine, n: &str, a: &[u32]) -> Result<u32> {
                 f(8) * w,
                 w,
             ]
+        } else if programmable {
+            [f(0), f(4), f(8), 1.]
         } else {
             r.transform([f(0), f(4), f(8), 1.])
         };
@@ -697,7 +708,9 @@ fn draw(m: &mut Machine, n: &str, a: &[u32]) -> Result<u32> {
         } else {
             0xffffffff
         });
-        let uv0 = if has_uv {
+        let uv0 = if programmable && has_uv {
+            [f(offset), f(offset + 4)]
+        } else if has_uv {
             r.uv(f(offset), f(offset + 4), pre)
         } else {
             [0., 0.]

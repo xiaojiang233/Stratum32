@@ -16,7 +16,7 @@ fn valid(m: &Machine, h: u32, kind: Interface) -> bool {
     m.dx.objects.get(&h).is_some_and(|o| o.kind == kind)
 }
 
-fn give_ref(m: &mut Machine, h: u32, p: u32) -> Result<u32> {
+pub(super) fn give_ref(m: &mut Machine, h: u32, p: u32) -> Result<u32> {
     if p == 0 {
         return Ok(INVALID);
     }
@@ -29,7 +29,7 @@ fn give_ref(m: &mut Machine, h: u32, p: u32) -> Result<u32> {
 
 // The device owns one reference while a resource is bound. Retain before
 // release so rebinding the last live reference cannot free it.
-fn bind(m: &mut Machine, old: u32, new: u32) -> Result<()> {
+pub(super) fn bind(m: &mut Machine, old: u32, new: u32) -> Result<()> {
     if old != new {
         if new != 0 {
             m.retain(new)?;
@@ -179,8 +179,9 @@ pub(super) fn invoke(m: &mut Machine, kind: Interface, n: &str, a: &[u32]) -> Re
             return d3d::invoke(m, kind, "SetVertexShader", a);
         }
         (Device9, "GetFVF") => return d3d::invoke(m, kind, "GetVertexShader", a),
-        (Device9, "SetPixelShader" | "SetVertexShader") if a[1] == 0 => return Ok(0),
-        (Device9, "GetPixelShader" | "GetVertexShader") => return give_ref(m, 0, a[1]),
+        (Device9, method) if method.contains("Shader") => {
+            return shader::invoke(m, kind, method, a)
+        }
         (Device9, "SetSamplerState" | "GetSamplerState") => {
             let key = match a[2] {
                 1 => 13,

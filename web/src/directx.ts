@@ -1,6 +1,6 @@
-// WebGL2 fixed-function backend. The guest owns every texture and vertex.
+// WebGL2 fixed-function and Shader Model 2 backend. The guest owns every texture and vertex.
 // The visible 2D canvas remains the input surface for both display modes.
-const vertex = `#version 300 es
+const vertex = (body: string) => `#version 300 es
 layout(location=0) in vec4 clip;
 layout(location=1) in vec4 bgra;
 layout(location=2) in vec2 uv;
@@ -9,17 +9,27 @@ out vec4 diffuse;
 out vec2 tex;
 out vec2 tex1;
 out float eye;
+uniform vec4 vc[256];
 void main() {
+  gl_PointSize=1.0;
+  ${body ? `
+  vec4 result=vec4(0.), col=bgra.bgra, coord=vec4(uv,0.,1.), coord1=vec4(uv1,0.,1.);
+  vec4 r[12];
+  ${body}
+  gl_Position=vec4(result.xy,2.0*result.z-result.w,result.w);
+  diffuse=col; tex=coord.xy; tex1=coord1.xy; eye=result.w;
+  ` : `
   gl_Position = vec4(clip.xy,2.0*clip.z-clip.w,clip.w);
-  gl_PointSize = 1.0;
   diffuse=bgra.bgra; tex=uv; tex1=uv1; eye=clip.w;
+  `}
 }`;
-const fragment = `#version 300 es
+const fragment = (body: string) => `#version 300 es
 precision highp float;
 in vec4 diffuse;
 in vec2 tex;
 in vec2 tex1;
 in float eye;
+uniform vec4 pc[32];
 uniform sampler2D image;
 uniform sampler2D image1;
 uniform bool textured;
@@ -52,6 +62,11 @@ vec4 combine(ivec3 op,vec4 t,vec4 cur) {
   return a*b;
 }
 void main(){
+  ${body ? `
+  vec4 result=vec4(0.), r[12];
+  ${body}
+  vec4 c=result;
+  ` : `
   vec4 c=diffuse;
   if(textured){
     vec4 t=texture(image,tex);
@@ -61,6 +76,7 @@ void main(){
     vec4 t1=texture(image1,tex1);
     c=vec4(combine(colorOp1,t1,c).rgb,combine(alphaOp1,t1,c).a);
   }
+  `}
   float a=floor(c.a*255.0+0.5);
   if(compare==1 || (compare==2 && a>=ref) || (compare==3 && a!=ref) ||
      (compare==4 && a>ref) || (compare==5 && a<=ref) ||
@@ -80,7 +96,12 @@ export class DirectX {
   private msaa?: { target: WebGLFramebuffer; buffers: WebGLRenderbuffer[] };
   private targetSize: [number, number] | null = null;
   private uniforms = new Map<string, WebGLUniformLocation>();
-  private program: WebGLProgram;
+  private program!: WebGLProgram;
+  private programs = new Map<string, WebGLProgram>();
+  private shaders = ['', ''];
+  private constants = [new Float32Array(4 * 256), new Float32Array(4 * 32)];
+  private dirtyShaders = false;
+  private dirtyConstants = false;
   private fallback: WebGLTexture;
   constructor() {
     const gl = this.surface.getContext('webgl2', {
@@ -90,24 +111,7 @@ export class DirectX {
     });
     if (!gl) throw Error('WebGL2 is required for Direct3D.');
     this.gl = gl;
-    const program = (this.program = gl.createProgram()!);
-    for (const [type, src] of [
-      [gl.VERTEX_SHADER, vertex],
-      [gl.FRAGMENT_SHADER, fragment],
-    ] as const) {
-      const s = gl.createShader(type)!;
-      gl.shaderSource(s, src);
-      gl.compileShader(s);
-      if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw Error(gl.getShaderInfoLog(s) ?? 'shader');
-      gl.attachShader(program, s);
-      gl.deleteShader(s);
-    }
-    gl.linkProgram(program);
-    if (!gl.getProgramParameter(program, gl.LINK_STATUS))
-      throw Error(gl.getProgramInfoLog(program) ?? 'link');
-    gl.useProgram(program);
-    gl.uniform1i(gl.getUniformLocation(program, 'image'), 0);
-    gl.uniform1i(gl.getUniformLocation(program, 'image1'), 1);
+    this.selectProgram();
     this.fbo = gl.createFramebuffer()!;
     gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
     for (let i = 0; i < 4; i++) gl.enableVertexAttribArray(i);
@@ -128,6 +132,48 @@ export class DirectX {
       gl.UNSIGNED_BYTE,
       new Uint8Array([255, 255, 255, 255]),
     );
+  }
+  private link() {
+    const gl = this.gl;
+    const program = gl.createProgram()!;
+    for (const [type, src] of [
+      [gl.VERTEX_SHADER, vertex(this.shaders[0])],
+      [gl.FRAGMENT_SHADER, fragment(this.shaders[1])],
+    ] as const) {
+      const s = gl.createShader(type)!;
+      gl.shaderSource(s, src);
+      gl.compileShader(s);
+      if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw Error(gl.getShaderInfoLog(s) ?? 'shader');
+      gl.attachShader(program, s);
+      gl.deleteShader(s);
+    }
+    gl.linkProgram(program);
+    if (!gl.getProgramParameter(program, gl.LINK_STATUS))
+      throw Error(gl.getProgramInfoLog(program) ?? 'link');
+    gl.useProgram(program);
+    gl.uniform1i(gl.getUniformLocation(program, 'image'), 0);
+    gl.uniform1i(gl.getUniformLocation(program, 'image1'), 1);
+    return program;
+  }
+  private selectProgram() {
+    const key = this.shaders.join('\0');
+    const gl = this.gl;
+    let program = this.programs.get(key);
+    if (!program) {
+      program = this.link();
+      if (this.programs.size >= 32) {
+        const first = this.programs.keys().next().value!;
+        gl.deleteProgram(this.programs.get(first)!);
+        this.programs.delete(first);
+      }
+      this.programs.set(key, program);
+    } else {
+      gl.useProgram(program);
+    }
+    this.program = program;
+    this.uniforms.clear();
+    this.dirtyShaders = false;
+    this.dirtyConstants = true;
   }
   private multisample(samples: number) {
     const gl = this.gl;
@@ -168,6 +214,12 @@ export class DirectX {
   private draw(data: Uint32Array, i: number) {
     const gl = this.gl,
       u = this.u;
+    if (this.dirtyShaders) this.selectProgram();
+    if (this.dirtyConstants) {
+      if (this.shaders[0]) gl.uniform4fv(u('vc[0]'), this.constants[0]);
+      if (this.shaders[1]) gl.uniform4fv(u('pc[0]'), this.constants[1]);
+      this.dirtyConstants = false;
+    }
     const d = data.subarray(i, i + 41);
     const [
       _,
@@ -359,6 +411,21 @@ export class DirectX {
         }
       } else if (op === 9) {
         this.multisample(data[i++]);
+      } else if (op === 10) {
+        // Only the bounded translator in dx/shader.rs produces these strings.
+        const stage = data[i++], length = data[i++];
+        this.shaders[stage] = new TextDecoder().decode(new Uint8Array(data.buffer, data.byteOffset + i * 4, length));
+        i += Math.ceil(length / 4);
+        this.dirtyShaders = true;
+      } else if (op === 11) {
+        const stage = data[i++], first = data[i++] * 4, length = data[i++] * 4;
+        this.constants[stage].set(new Float32Array(data.buffer, data.byteOffset + i * 4, length), first);
+        i += length;
+        this.dirtyConstants = true;
+      } else if (op === 12) {
+        this.shaders.fill('');
+        for (const bank of this.constants) bank.fill(0);
+        this.dirtyShaders = true;
       } else throw Error('Unknown Direct3D command ' + op);
     }
   }

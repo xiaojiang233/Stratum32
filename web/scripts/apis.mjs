@@ -93,6 +93,44 @@ function triangle(ex = false) {
     });
 }
 
+// VS 2.0 adds a clip-space offset to FVF positions. PS 2.0 writes a
+// guest constant through a swizzle, independently of the red vertex color.
+function shaders() {
+  return program({kernel32: ['Sleep','ExitProcess'], d3d9: ['Direct3DCreate9']},
+    ({emit,call,method,buf}) => {
+      const root=data+64, dev=data+68, vs=data+72, ps=data+76;
+      const words=(off,values)=>values.forEach((v,i)=>buf.writeUInt32LE(v,off+4*i));
+      words(0,[320,240,0,1,0,0,1,0,1]);
+      [[-1,-1], [0,-1], [-1,1]].forEach(([x,y],i)=>{
+        buf.writeFloatLE(x,80+16*i);
+        buf.writeFloatLE(y,84+16*i);
+        buf.writeUInt32LE(0xffff0000,92+16*i);
+      });
+      words(144,[0xfffe0200, 0x0200001f,0x80000000,0x900f0000,
+        0x03000002,0xc00f0000,0x90e40000,0xa0e40000,0xffff]);
+      words(192,[0xffff0200, 0x02000001,0x800f0800,0xa0e10000,0xffff]);
+      words(224,[0x3f800000,0,0,0]);
+      words(240,[0x3f800000,0,0,0x3f800000]);
+      call('Direct3DCreate9',32);
+      emit(...store(root));
+      method(root,16,0,1,0,32,data,dev);
+      method(dev,91,data+144,vs);
+      method(dev,106,data+192,ps);
+      method(dev,92,mem(vs));
+      method(dev,107,mem(ps));
+      method(dev,94,0,data+224,1);
+      method(dev,109,0,data+240,1);
+      method(dev,43,0,0,1,0xff000000,0,0);
+      method(dev,41);
+      method(dev,89,0x42);
+      method(dev,83,4,1,data+80,16);
+      method(dev,42);
+      method(dev,17,0,0,0,0);
+      call('Sleep',1200);
+      call('ExitProcess',0);
+    });
+}
+
 function midiOutput() {
   return program({
     kernel32: ['Sleep', 'ExitProcess'],
@@ -190,6 +228,15 @@ try {
   assert.ok(edges > 100 && edges < 2000, 'unexpected MSAA edge count ' + edges);
   await wait('Exited (0)');
   console.log('D3D9Ex 4x MSAA triangle resolved with', edges, 'partially covered pixels.');
+  await load('shader.exe', shaders());
+  await page.click('#run');
+  await wait('Sleeping');
+  assert.deepEqual(await page.locator('canvas').evaluate(c => {
+    const pixel = x => [...c.getContext('2d').getImageData(x, 180, 1, 1).data];
+    return [pixel(40),pixel(200)];
+  }), [[0,0,0,255],[0,255,0,255]]);
+  await wait('Exited (0)');
+  console.log('Guest VS 2.0 position and PS 2.0 color passed in WebGL2.');
   // Observe the actual samples sent to the Web Audio destination.
   await page.evaluate(() => {
     const connect = AudioNode.prototype.connect;
