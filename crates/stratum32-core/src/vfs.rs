@@ -18,6 +18,7 @@ pub struct Vfs {
     pending: BTreeMap<String, Reader>,
     pub(crate) cwd: String,
     deferred: BTreeSet<String>,
+    sizes: BTreeMap<String, u64>,
     requested: Option<String>,
     pub(crate) changed: BTreeSet<String>,
     overlay: BTreeSet<String>,
@@ -36,6 +37,7 @@ impl Default for Vfs {
             pending: BTreeMap::new(),
             cwd: String::new(),
             deferred: BTreeSet::new(),
+            sizes: BTreeMap::new(),
             requested: None,
             changed: BTreeSet::new(),
             overlay: BTreeSet::new(),
@@ -93,6 +95,7 @@ impl Vfs {
             self.display_names.insert(key.clone(), base);
         }
         self.deferred.remove(&key);
+        self.sizes.remove(&key);
         self.tombstones.remove(&key);
         if self.requested.as_ref() == Some(&key) {
             self.requested = None;
@@ -108,6 +111,7 @@ impl Vfs {
             self.display_names.insert(key.clone(), base_name);
         }
         self.deferred.remove(&key);
+        self.sizes.remove(&key);
         self.pending.remove(&key);
         self.tombstones.remove(&key);
         self.overlay.remove(&key);
@@ -125,6 +129,7 @@ impl Vfs {
             self.display_names.insert(key.clone(), base_name);
         }
         self.tombstones.remove(&key);
+        self.sizes.remove(&key);
         self.pending.insert(key, Box::new(read));
     }
 
@@ -134,6 +139,85 @@ impl Vfs {
         } else {
             normalize(&format!("{}/{}", self.cwd, name))
         }
+    }
+
+    /// Metadata is supplied by the host for an existing lazy mount only.
+    /// A size hint cannot add a readable path or override a materialized file.
+    pub fn note_file_size(&mut self, name: &str, size: u64) {
+        let key = normalize(name);
+        if self.deferred.contains(&key) || self.pending.contains_key(&key) {
+            self.sizes.insert(key, size);
+        }
+    }
+    pub(crate) fn file_size(&self, key: &str) -> Option<u64> {
+        if self.tombstones.contains(key) {
+            return None;
+        }
+        if let Some(data) = self.files.get(key) {
+            return Some(data.len() as u64);
+        }
+        if self.deferred.contains(key) || self.pending.contains_key(key) {
+            return self.sizes.get(key).copied();
+        }
+        None
+    }
+
+    // Mounted trees can contain thousands of assets. Use sorted prefix
+    // ranges, including implicit directories, without cloning the whole VFS.
+    fn names_under<'a>(&'a self, prefix: &'a str) -> impl Iterator<Item = &'a String> {
+        use std::ops::Bound::{Included, Unbounded};
+        let range = (Included(prefix), Unbounded);
+        self.files
+            .range::<str, _>(range)
+            .map(|(k, _)| k)
+            .take_while(move |k| k.starts_with(prefix))
+            .chain(
+                self.pending
+                    .range::<str, _>(range)
+                    .map(|(k, _)| k)
+                    .take_while(move |k| k.starts_with(prefix)),
+            )
+            .chain(
+                self.deferred
+                    .range::<str, _>(range)
+                    .take_while(move |k| k.starts_with(prefix)),
+            )
+            .filter(|k| !self.tombstones.contains(*k))
+            .chain(
+                self.dirs
+                    .range::<str, _>(range)
+                    .take_while(move |k| k.starts_with(prefix)),
+            )
+    }
+
+    fn has_entries(&self, prefix: &str) -> bool {
+        self.names_under(prefix).next().is_some()
+    }
+
+    pub(crate) fn entries(&self, dir: &str) -> Vec<FindEntry> {
+        let mut result = BTreeMap::new();
+        for key in self.names_under(dir) {
+            let rest = &key[dir.len()..];
+            let part = rest.split('/').next().unwrap_or_default();
+            if part.is_empty() || result.contains_key(part) {
+                continue;
+            }
+            let path = format!("{dir}{part}");
+            let directory = part.len() != rest.len() || self.dirs.contains(key);
+            result.insert(
+                part.to_owned(),
+                FindEntry {
+                    name: self.display_name(&path),
+                    size: if directory {
+                        0
+                    } else {
+                        self.file_size(key).unwrap_or(0)
+                    },
+                    directory,
+                },
+            );
+        }
+        result.into_values().collect()
     }
 
     pub(crate) fn has_pending(&self, path: &str) -> bool {
@@ -157,7 +241,7 @@ impl Vfs {
             return true;
         }
         let prefix = format!("{key}/");
-        self.all_names().iter().any(|f| f.starts_with(&prefix))
+        self.has_entries(&prefix)
     }
 
     pub fn display_name(&self, normalized_path: &str) -> String {
@@ -171,25 +255,13 @@ impl Vfs {
             .to_string()
     }
 
-    pub(crate) fn all_names(&self) -> Vec<String> {
-        let mut names: BTreeSet<String> = self
-            .files
-            .keys()
-            .chain(self.pending.keys())
-            .chain(self.deferred.iter())
-            .filter(|k| !self.tombstones.contains(*k))
-            .cloned()
-            .collect();
-        names.retain(|k| !self.tombstones.contains(k));
-        names.into_iter().collect()
-    }
-
     pub(crate) fn materialize(&mut self, path: &str) -> Result<(), String> {
         if self.tombstones.contains(path) {
             return Ok(());
         }
         if let Some(reader) = self.pending.remove(path) {
             let data = reader()?;
+            self.sizes.remove(path);
             self.base.entry(path.into()).or_insert_with(|| data.clone());
             self.files.insert(path.into(), data);
         }
@@ -223,6 +295,7 @@ impl Vfs {
         }
         self.tombstones.remove(&key);
         self.deferred.remove(&key);
+        self.sizes.remove(&key);
         self.pending.remove(&key);
         self.overlay.insert(key.clone());
         self.changed.insert(key.clone());
@@ -277,6 +350,7 @@ impl Vfs {
         let in_base = self.base.contains_key(&key);
         let in_pending = self.pending.remove(&key).is_some();
         let in_deferred = self.deferred.remove(&key);
+        self.sizes.remove(&key);
         let removed = self.files.remove(&key);
         if removed.is_none() && !in_base && !in_pending && !in_deferred {
             return false;
@@ -331,6 +405,7 @@ impl Vfs {
         self.tombstones.remove(&dst_key);
         self.pending.remove(&dst_key);
         self.deferred.remove(&dst_key);
+        self.sizes.remove(&dst_key);
         self.files.insert(dst_key.clone(), data);
         self.overlay.insert(dst_key.clone());
         self.display_names.insert(dst_key.clone(), display);
@@ -367,7 +442,7 @@ impl Vfs {
         if key.is_empty() || key == "c:" {
             return false;
         }
-        if self.exists(&key) {
+        if self.exists(&key) || self.is_dir(&key) {
             return false;
         }
         self.dirs.insert(key)
@@ -379,9 +454,7 @@ impl Vfs {
             return Err(2); // ERROR_FILE_NOT_FOUND
         }
         let prefix = format!("{key}/");
-        if self.all_names().iter().any(|f| f.starts_with(&prefix))
-            || self.dirs.iter().any(|d| d.starts_with(&prefix))
-        {
+        if self.has_entries(&prefix) {
             return Err(145); // ERROR_DIR_NOT_EMPTY
         }
         if self.dirs.remove(&key) {
@@ -432,6 +505,7 @@ impl Vfs {
             self.display_names.insert(key.clone(), base_name);
         }
         self.tombstones.remove(&key);
+        self.sizes.remove(&key);
         self.deferred.insert(key);
     }
 
@@ -456,7 +530,8 @@ impl Vfs {
 #[derive(Clone)]
 pub(crate) struct FindEntry {
     pub name: String,
-    pub size: u32,
+    pub size: u64,
+    pub directory: bool,
 }
 
 #[derive(Clone)]
@@ -551,11 +626,11 @@ mod tests {
         assert!(!vfs.exists("c:/temp/new.bin"));
         assert!(!vfs.remove_overlay("c:/temp/new.bin"));
 
-        // Deleting base file sets tombstone, hiding it from exists/all_names/get.
+        // Deleting base file sets tombstone, hiding it from exists/names_under/get.
         assert!(vfs.remove_overlay("c:/readonly/readme.txt"));
         assert!(!vfs.exists("c:/readonly/readme.txt"));
         assert_eq!(vfs.get("c:/readonly/readme.txt"), None);
-        assert!(vfs.all_names().is_empty());
+        assert!(vfs.names_under("").next().is_none());
         assert!(vfs
             .overlay_changes()
             .contains(&OverlayChange::Deleted("c:/readonly/readme.txt".into())));
@@ -572,7 +647,7 @@ mod tests {
     fn overlay_deferred_tombstones_rename_copy_dirs_and_quota() {
         let mut vfs = Vfs::default();
         vfs.defer("C:\\Game\\Data.PAK");
-        assert!(vfs.all_names().contains(&"c:/game/data.pak".to_string()));
+        assert!(vfs.names_under("c:/game/").any(|k| k == "c:/game/data.pak"));
         assert!(vfs.exists("c:/game/data.pak"));
         assert!(vfs.is_dir("c:/game"));
         assert_eq!(vfs.display_name("c:/game/data.pak"), "Data.PAK");
@@ -582,7 +657,7 @@ mod tests {
         // Deleting a deferred file hides it and prevents re-requesting.
         assert!(vfs.remove_overlay("c:/game/data.pak"));
         assert!(!vfs.exists("c:/game/data.pak"));
-        assert!(!vfs.all_names().contains(&"c:/game/data.pak".to_string()));
+        assert!(!vfs.names_under("c:/game/").any(|k| k == "c:/game/data.pak"));
         assert!(!vfs.request_if_deferred("c:/game/data.pak"));
 
         // Quota enforcement leaves existing state untouched on failure.

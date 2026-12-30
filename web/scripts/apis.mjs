@@ -1,6 +1,9 @@
 // Build small, deterministic PE32 programs in memory. Exercise the web UI,
 // guest IAT, stdcall COM thunks and actual browser APIs without a cross SDK.
 import assert from 'node:assert/strict';
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { bytes, data, mem, store, program } from './pe-fixture.mjs';
 import { chromium } from 'playwright-core';
 import { preview } from 'vite';
@@ -403,6 +406,38 @@ try {
   }
   // Stress large heaps separately so the default suite works on small hosts.
   if (process.argv.includes('--large-memory')) {
+    const dir = mkdtempSync(join(tmpdir(), 'stratum-folder-'));
+    try {
+      const probe = program({kernel32:['GetFileAttributesExA','ExitProcess']}, ({call,buf}) => {
+        buf.write('valve\\pak0.pak\0');
+        call('GetFileAttributesExA',data,0,data+64);
+        call('ExitProcess',mem(data+64+32));
+      });
+      mkdirSync(join(dir, 'Valve'));
+      writeFileSync(join(dir, 'Valve', 'Pak0.pak'), Buffer.alloc(12345));
+      writeFileSync(join(dir, 'folder.exe'), probe);
+      await page.evaluate(() => {
+        const read = File.prototype.arrayBuffer;
+        window.pakReads = 0;
+        File.prototype.arrayBuffer = function () {
+          if (/\.pak$/i.test(this.name)) window.pakReads++;
+          return read.call(this);
+        };
+      });
+      await page.click('#current');
+      await page.uncheck('#auto-run');
+      await page.keyboard.press('Escape');
+      await page.setInputFiles('#folder-picker', dir);
+      await page.waitForFunction(() => document.querySelector('#filename').textContent === 'folder.exe');
+      await wait('Ready');
+      assert.equal(await page.textContent('#memory'), '512 MiB');
+      await page.click('#run');
+      await wait('Exited (12345)');
+      assert.equal(await page.evaluate(() => window.pakReads), 0);
+      console.log('Folder Auto 512 MiB, opt-out of auto-run and lazy PE32 file metadata passed.');
+    } finally {
+      rmSync(dir, {recursive:true, force:true});
+    }
     for (const mib of [512,1024]) {
       await load('memory'+mib+'.exe',memoryProbe(mib));
       await page.click('#current');

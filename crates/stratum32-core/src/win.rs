@@ -214,11 +214,7 @@ pub(crate) fn create_mutex(m: &mut Machine, initial_owner: bool, raw_name: Strin
 pub fn argc(n: &str) -> Option<u32> {
     Some(match n {
         "GetLocalTime" | "LocalFree" | "FlushFileBuffers" | "DeleteFileA" => 1,
-        "GetFileSize"
-        | "LocalAlloc"
-        | "WaitForSingleObject"
-        | "GetCurrentDirectoryA"
-        | "CreateDirectoryA" => 2,
+        "GetFileSize" | "LocalAlloc" | "WaitForSingleObject" | "GetCurrentDirectoryA" => 2,
         "CreateMutexA" => 3,
         "GetFileTime" | "CreateEventA" | "RaiseException" => 4,
         "CreateThread" => 6,
@@ -424,7 +420,10 @@ pub fn invoke(m: &mut Machine, n: &str, a: &[u32]) -> Result<u32> {
             if a[1] != 0 {
                 mem.write_u32(a[1], 0)?;
             }
-            m.vfs.files[path].len() as u32
+            let Some(len) = m.vfs.file_size(path) else {
+                return fail(m, 6, u32::MAX);
+            };
+            len as u32
         }
         "GetFileTime" => {
             for &p in &a[1..] {
@@ -445,13 +444,9 @@ pub fn invoke(m: &mut Machine, n: &str, a: &[u32]) -> Result<u32> {
         }
         "FlushFileBuffers" => m.handles.table.contains_key(&h) as u32,
         "GetCurrentDirectoryA" => {
-            let cwd = m.vfs.cwd.clone();
+            let cwd = m.vfs.cwd.replace('/', "\\");
             copy_a(m, &cwd, a[1], h)?
         }
-        "CreateDirectoryA" => {
-            let _dir = ansi(m, h)?;
-            1
-        } // VFS directories are implicit
         "LocalAlloc" => m.heap.alloc(mem, a[1], h & 0x40 != 0)?,
         "LocalFree" => {
             if m.heap.free(h) {

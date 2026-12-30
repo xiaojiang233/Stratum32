@@ -55,8 +55,9 @@ pub(crate) fn module_key(raw: &str) -> String {
 }
 
 fn candidate_paths(m: &Machine, raw: &str) -> Vec<String> {
-    if raw.starts_with(['\\', '/']) || raw.as_bytes().get(1) == Some(&b':') {
-        let mut p = normalize(raw);
+    // Explicit relative paths must retain the directory, even on a lazy mount.
+    if raw.contains(['\\', '/']) || raw.as_bytes().get(1) == Some(&b':') {
+        let mut p = m.vfs.resolve(raw);
         if !p.rsplit('/').next().unwrap_or("").contains('.') {
             p.push_str(".dll");
         }
@@ -77,16 +78,18 @@ fn candidate_paths(m: &Machine, raw: &str) -> Vec<String> {
 pub(crate) fn find_dll_path(m: &mut Machine, raw: &str) -> Option<String> {
     candidate_paths(m, raw)
         .into_iter()
-        .find(|p| m.vfs.files.contains_key(p) || m.vfs.has_pending(p))
+        .find(|p| m.vfs.exists(p))
+        .filter(|p| m.vfs.files.contains_key(p) || m.vfs.has_pending(p))
 }
 
 pub(crate) fn request_deferred_dll(m: &mut Machine, raw: &str) -> bool {
-    for p in candidate_paths(m, raw) {
-        if m.vfs.request_if_deferred(&p) {
-            return true;
-        }
+    if m.win.loader.by_name(raw).is_some() {
+        return false;
     }
-    false
+    candidate_paths(m, raw)
+        .into_iter()
+        .find(|p| m.vfs.exists(p))
+        .is_some_and(|p| m.vfs.request_if_deferred(&p))
 }
 
 pub(crate) fn resolve_proc(
@@ -110,7 +113,7 @@ pub(crate) fn resolve_proc(
     match hit {
         ExportHit::Addr(va) => Ok(Some(va)),
         ExportHit::Forward(dll, sym) => {
-            if m.imports.module(&dll).is_some() {
+            if hle::is_builtin_dll(&module_key(&dll)) {
                 if hle::signature(&Symbol {
                     dll: dll.clone(),
                     name: sym.clone(),
@@ -162,10 +165,26 @@ pub(crate) fn load_dll_recursive(m: &mut Machine, raw: &str) -> Result<Option<u3
         return Err(format!("out of memory loading DLL {key}"));
     }
     let limit = base + size;
+    // Keep the cycle guard active through recursive IAT binding as well.
     m.win.loader.loading.insert(key.clone());
+    let result = bind_library(m, &bytes, &key, path, base, limit);
+    m.win.loader.loading.remove(&key);
+    if result.is_err() {
+        let _ = m.virtual_mem.virtual_free(&mut m.memory, base, 0, 0x8000);
+    }
+    result
+}
 
+fn bind_library(
+    m: &mut Machine,
+    bytes: &[u8],
+    key: &str,
+    path: String,
+    base: u32,
+    limit: u32,
+) -> Result<Option<u32>> {
     let mut deferred_imports = Vec::<(String, String, u32)>::new();
-    let loaded = pe::load_with_resolver(&bytes, &mut m.memory, limit, Some(base), &mut |d, p| {
+    let img = pe::load_with_resolver(bytes, &mut m.memory, limit, Some(base), &mut |d, p| {
         let dl = d.to_ascii_lowercase();
         if hle::signature(&Symbol {
             dll: dl.clone(),
@@ -180,15 +199,7 @@ pub(crate) fn load_dll_recursive(m: &mut Machine, raw: &str) -> Result<Option<u3
             deferred_imports.push((dl, p.to_owned(), thunk));
             Ok(thunk)
         }
-    });
-    m.win.loader.loading.remove(&key);
-    let img = match loaded {
-        Ok(i) => i,
-        Err(e) => {
-            let _ = m.virtual_mem.virtual_free(&mut m.memory, base, 0, 0x8000);
-            return Err(e);
-        }
-    };
+    })?;
 
     // Resolve non-HLE imports against already-loaded or VFS guest DLLs and patch IAT slots.
     if !deferred_imports.is_empty() {
@@ -215,7 +226,7 @@ pub(crate) fn load_dll_recursive(m: &mut Machine, raw: &str) -> Result<Option<u3
     let entry = img.entry;
     let rsrc = img.rsrc;
     m.win.loader.modules.push(LoadedModule {
-        name: key,
+        name: key.to_owned(),
         path,
         base,
         entry,
@@ -367,9 +378,6 @@ fn finish_dll_init(m: &mut Machine, _call: &Call, result: u32) -> Result<InvokeO
 
 pub(crate) fn load_library(m: &mut Machine, raw: &str) -> Result<Action> {
     let key = module_key(raw);
-    if let Some(handle) = m.imports.module(&key) {
-        return Ok(Action::Return(handle));
-    }
     if hle::is_builtin_dll(&key) {
         return m.imports.ensure_module(&key).map(Action::Return);
     }

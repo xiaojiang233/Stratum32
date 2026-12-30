@@ -105,6 +105,13 @@ impl Emulator {
         let idx = self.vfs_owner();
         self.procs[idx].vfs.mount(path, bytes.to_vec());
     }
+    pub fn defer_file(&mut self, path: &str, size: f64) {
+        let vfs = &mut self.procs[self.fg].vfs;
+        vfs.defer(path);
+        if size.is_finite() && size >= 0.0 {
+            vfs.note_file_size(path, size as u64);
+        }
+    }
     pub fn defer(&mut self, path: &str) {
         self.procs[self.fg].vfs.defer(path)
     }

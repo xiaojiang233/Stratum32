@@ -20,10 +20,10 @@ pub(super) fn argc(name: &str) -> Option<u32> {
         | "QueryPerformanceCounter"
         | "QueryPerformanceFrequency"
         | "Sleep" => 1,
-        "GetProcAddress" => 2,
+        "GetProcAddress" | "GetFileSizeEx" => 2,
         "VirtualFree" | "HeapAlloc" | "HeapFree" => 3,
         "VirtualAlloc" | "HeapReAlloc" | "SetFilePointer" => 4,
-        "WriteFile" | "ReadFile" => 5,
+        "WriteFile" | "ReadFile" | "SetFilePointerEx" => 5,
         "CreateFileA" | "CreateFileW" => 7,
         _ => return crate::win::argc(name),
     })
@@ -55,12 +55,14 @@ pub(super) fn invoke(m: &mut Machine, name: &str, a: &[u32]) -> Result<u32> {
             if !module.contains('.') {
                 module.push_str(".dll");
             }
+            // Imported symbols can reserve a thunk before the guest DLL is loaded.
+            // Once bound, its real base must win over the synthetic module handle.
+            if let Some(md) = m.win.loader.by_name(&module) {
+                return Ok(md.base);
+            }
             match m.imports.module(&module) {
                 Some(handle) => Ok(handle),
-                None => match m.win.loader.by_name(&module) {
-                    Some(md) => Ok(md.base),
-                    None => fail(m, 126, 0),
-                },
+                None => fail(m, 126, 0),
             }
         }
         "GetProcAddress" => {
@@ -237,7 +239,19 @@ pub(super) fn invoke(m: &mut Machine, name: &str, a: &[u32]) -> Result<u32> {
         }
         "CreateFileA" | "CreateFileW" => open(m, a, wide),
         "ReadFile" | "WriteFile" => transfer(m, a, name == "WriteFile"),
-        "SetFilePointer" => seek(m, a),
+        "SetFilePointer" | "SetFilePointerEx" => seek(m, a, name == "SetFilePointerEx"),
+        "GetFileSizeEx" => {
+            let Some(Handle::File { path, .. }) = m.handles.table.get(&a[0]) else {
+                return fail(m, 6, 0);
+            };
+            let Some(len) = m.vfs.file_size(path) else {
+                return fail(m, 6, 0);
+            };
+            if a[1] == 0 || m.memory.write(a[1], &len.to_le_bytes()).is_err() {
+                return fail(m, 998, 0);
+            }
+            Ok(1)
+        }
         "GetLastError" => m.memory.read_u32(m.cpu.fs_base + 0x34),
         "SetLastError" => {
             m.memory.write_u32(m.cpu.fs_base + 0x34, a[0])?;
@@ -322,29 +336,51 @@ fn open(m: &mut Machine, a: &[u32], wide: bool) -> Result<u32> {
     }))
 }
 
-fn seek(m: &mut Machine, a: &[u32]) -> Result<u32> {
+fn seek(m: &mut Machine, a: &[u32], extended: bool) -> Result<u32> {
+    let failed = if extended { 0 } else { INVALID };
     let Some(Handle::File { path, offset, .. }) = m.handles.table.get_mut(&a[0]) else {
-        return fail(m, 6, INVALID);
+        return fail(m, 6, failed);
     };
-    let base = match a[3] {
+    let base = match *a.last().unwrap() {
         0 => 0,
-        1 => *offset as i64,
-        2 => m.vfs.files[path].len() as i64,
-        _ => return fail(m, 87, INVALID),
+        1 => i64::from(*offset),
+        2 => {
+            let Some(data) = m.vfs.files.get(path) else {
+                return fail(m, 6, failed);
+            };
+            data.len() as i64
+        }
+        _ => return fail(m, 87, failed),
     };
-    let delta = if a[2] != 0 {
-        ((m.memory.read_u32(a[2])? as i64) << 32) | a[1] as i64
+    // LARGE_INTEGER is passed by value as two DWORDs in SetFilePointerEx.
+    let delta = if extended || a[2] != 0 {
+        let high = if extended {
+            a[2]
+        } else {
+            m.memory.read_u32(a[2])?
+        };
+        ((high as i64) << 32) | i64::from(a[1])
     } else {
         a[1] as i32 as i64
     };
-    let Some(pos) = base.checked_add(delta).and_then(|v| u32::try_from(v).ok()) else {
-        return fail(m, 131, INVALID);
+    let Some(pos) = base.checked_add(delta) else {
+        return fail(m, 87, failed);
     };
-    if a[2] != 0 {
+    if pos < 0 {
+        return fail(m, 131, failed);
+    }
+    let Ok(pos) = u32::try_from(pos) else {
+        return fail(m, 87, failed);
+    };
+    if extended {
+        if a[3] != 0 && m.memory.write(a[3], &u64::from(pos).to_le_bytes()).is_err() {
+            return fail(m, 998, 0);
+        }
+    } else if a[2] != 0 {
         m.memory.write_u32(a[2], 0)?;
     }
     *offset = pos;
-    Ok(pos)
+    Ok(if extended { 1 } else { pos })
 }
 
 fn transfer(m: &mut Machine, a: &[u32], write: bool) -> Result<u32> {

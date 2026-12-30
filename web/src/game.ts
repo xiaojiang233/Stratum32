@@ -68,7 +68,10 @@ export async function dropped(items: FileSystemEntry[]) {
 }
 
 export function mountFolder(vm: Emulator, folder: MountedFolder) {
-  for (const path of folder.files.keys()) vm.defer(path);
+  for (const [path,file] of folder.files) {
+    const display = folder.labels.get(path);
+    vm.defer_file(display ? root + display : path, file.size);
+  }
   const prefix = storagePrefix(folder);
   for (let i = 0; i < localStorage.length; i++) {
     const key = localStorage.key(i);

@@ -671,3 +671,162 @@ fn wide_profile_waits_for_vfs_and_preserves_unicode_bom() {
     );
     assert_eq!(m.memory.string(p + 128, true).unwrap(), "霧");
 }
+
+#[test]
+fn lazy_game_files_report_metadata_and_immediate_directories_without_reading() {
+    let mut m = machine();
+    let p = call(&mut m, "VirtualAlloc", &[0, 4096, 0x3000, 4]);
+    let out = p + 512;
+    let w = |s: &str| {
+        s.encode_utf16()
+            .chain([0])
+            .flat_map(u16::to_le_bytes)
+            .collect::<Vec<_>>()
+    };
+    let pak = "C:/Valve/Pak0.pak";
+    m.vfs.defer(pak);
+    m.vfs.note_file_size(pak, (1u64 << 32) + 123);
+    m.vfs.defer("C:/Valve/maps/example.bsp");
+    m.vfs.defer("C:/Valve/maps/sub/other.bsp");
+    m.memory.write(p, b"C:\\valve\\pak0.pak\0").unwrap();
+    assert_eq!(call(&mut m, "GetFileAttributesA", &[p]), 0x80);
+    assert_eq!(call(&mut m, "GetFileAttributesExA", &[p, 0, out]), 1);
+    assert_eq!(m.memory.read_u32(out + 28).unwrap(), 1);
+    assert_eq!(m.memory.read_u32(out + 32).unwrap(), 123);
+    m.memory.write(p, b"C:\\Valve\\*.pak\0").unwrap();
+    let h = call(&mut m, "FindFirstFileExA", &[p, 0, out, 0, 0, 0]);
+    assert_ne!(h, u32::MAX);
+    assert_eq!(m.memory.string(out + 44, false).unwrap(), "Pak0.pak");
+    assert_eq!(m.memory.read_u32(out + 28).unwrap(), 1);
+    assert_eq!(m.memory.read_u32(out + 32).unwrap(), 123);
+    assert_eq!(call(&mut m, "FindClose", &[h]), 1);
+
+    m.memory.write(p, &w(r"C:\Valve\*.*")).unwrap();
+    let h = call(&mut m, "FindFirstFileExW", &[p, 0, out, 1, 0, 0]);
+    assert_ne!(h, u32::MAX);
+    assert_eq!(m.memory.read_u32(out).unwrap(), 0x10);
+    assert_eq!(m.memory.string(out + 44, true).unwrap(), "maps");
+    assert_eq!(call(&mut m, "FindNextFileW", &[h, out]), 0);
+    assert_eq!(call(&mut m, "GetLastError", &[]), 18);
+    assert_eq!(call(&mut m, "FindClose", &[h]), 1);
+    assert_eq!(m.vfs.request(), None);
+    assert!(!m.vfs.files.contains_key("c:/valve/pak0.pak"));
+    m.vfs.mount(pak, vec![0; 7]);
+    m.memory.write(p, &w(pak)).unwrap();
+    assert_eq!(call(&mut m, "GetFileAttributesExW", &[p, 0, out]), 1);
+    assert_eq!(m.memory.read_u32(out + 28).unwrap(), 0);
+    assert_eq!(m.memory.read_u32(out + 32).unwrap(), 7);
+}
+
+#[test]
+fn directory_creation_and_unicode_file_component_use_guest_units() {
+    let mut m = machine();
+    let p = call(&mut m, "VirtualAlloc", &[0, 4096, 0x3000, 4]);
+    m.memory.write(p, b"C:\\valve\0").unwrap();
+    assert_eq!(call(&mut m, "CreateDirectoryA", &[p, 0]), 1);
+    let w: Vec<_> = "C:\\valve\\設定\0"
+        .encode_utf16()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    m.memory.write(p, &w).unwrap();
+    assert_eq!(call(&mut m, "CreateDirectoryW", &[p, 0]), 1);
+    assert_eq!(call(&mut m, "CreateDirectoryW", &[p, 0]), 0);
+    assert_eq!(call(&mut m, "GetLastError", &[]), 183);
+    let path = "C:\\valve\\設定\\user.cfg\0";
+    let w: Vec<_> = path.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    m.memory.write(p, &w).unwrap();
+    let count = call(&mut m, "GetFullPathNameW", &[p, 260, p + 128, p + 96]);
+    assert_eq!(count as usize, path.encode_utf16().count() - 1);
+    assert_eq!(
+        m.memory
+            .string(m.memory.read_u32(p + 96).unwrap(), true)
+            .unwrap(),
+        "user.cfg"
+    );
+}
+
+#[test]
+fn file_pointer_ex_and_handle_metadata_preserve_position_on_failure() {
+    let mut m = machine();
+    let p = call(&mut m, "VirtualAlloc", &[0, 4096, 0x3000, 4]);
+    m.vfs.mount("C:/game.dat", b"abcdef".to_vec());
+    m.memory.write(p, b"C:\\game.dat\0").unwrap();
+    let h = call(&mut m, "CreateFileA", &[p, 0x80000000, 0, 0, 3, 0, 0]);
+    assert_ne!(h, u32::MAX);
+    assert_eq!(call(&mut m, "FindClose", &[h]), 0);
+    assert_eq!(call(&mut m, "GetFileSizeEx", &[h, p + 64]), 1);
+    assert_eq!(m.memory.read_u32(p + 64).unwrap(), 6);
+    assert_eq!(m.memory.read_u32(p + 68).unwrap(), 0);
+    assert_eq!(call(&mut m, "GetFileInformationByHandle", &[h, p + 128]), 1);
+    assert_eq!(m.memory.read_u32(p + 128 + 36).unwrap(), 6);
+    assert_eq!(m.memory.read_u32(p + 128 + 40).unwrap(), 1);
+    assert_eq!(
+        call(
+            &mut m,
+            "SetFilePointerEx",
+            &[h, (-2i32) as u32, u32::MAX, p + 96, 2]
+        ),
+        1
+    );
+    assert_eq!(m.memory.read_u32(p + 96).unwrap(), 4);
+    assert_eq!(m.memory.read_u32(p + 100).unwrap(), 0);
+    assert_eq!(
+        call(
+            &mut m,
+            "SetFilePointerEx",
+            &[h, (-5i32) as u32, u32::MAX, 0, 1]
+        ),
+        0
+    );
+    assert_eq!(call(&mut m, "GetLastError", &[]), 131);
+    assert_eq!(call(&mut m, "SetFilePointerEx", &[h, 0, 1, 0, 0]), 0);
+    assert_eq!(call(&mut m, "SetFilePointerEx", &[h, 0, 0, 1, 0]), 0);
+    assert_eq!(call(&mut m, "ReadFile", &[h, p + 256, 2, p + 80, 0]), 1);
+    assert_eq!(m.memory.bytes(p + 256, 2).unwrap(), b"ef");
+    assert_eq!(call(&mut m, "CloseHandle", &[h]), 1);
+}
+
+#[test]
+fn relative_library_paths_and_premounted_thunks_resolve_the_guest_module() {
+    let mut m = machine();
+    let p = call(&mut m, "VirtualAlloc", &[0, 4096, 0x3000, 4]);
+    m.vfs.mount("c:/游戏/engine.dll", vec![0]);
+    m.vfs.defer("c:/windows/system32/engine.dll");
+    assert!(!crate::loader::request_deferred_dll(&mut m, "engine.dll"));
+    let path = "c:/游戏/bin/engine.dll";
+    m.vfs.defer(path);
+    assert!(crate::loader::request_deferred_dll(&mut m, r"bin\engine"));
+    assert_eq!(m.vfs.request(), Some(path));
+    m.vfs.mount(path, build_mini_dll(0x1000_0000));
+    m.imports.bind("engine.dll", "add_two").unwrap();
+    m.memory.write(p, b"bin\\engine\0").unwrap();
+    let h = call_dll(&mut m, "kernel32.dll", "LoadLibraryA", &[p]);
+    assert_eq!(m.win.loader.by_base(h).unwrap().path, path);
+    assert_eq!(call(&mut m, "GetModuleHandleA", &[p]), h);
+    assert_eq!(call(&mut m, "GetProcAddress", &[h, 11]), h + 0x1030);
+}
+
+#[test]
+fn deferred_static_import_waits_then_initializes_and_returns_to_original_caller() {
+    let mut m = machine();
+    let path = "C:/游戏/engine.dll";
+    m.vfs.defer(path);
+    let sp = m.cpu.regs[ESP];
+    m.cpu.push(&mut m.memory, 0x1234).unwrap();
+    m.cpu.eip = m.imports.bind("engine.dll", "#11").unwrap();
+    let before = (m.cpu.eip, m.cpu.regs[ESP], m.steps);
+    assert_eq!(m.step().unwrap(), State::Yield(crate::Yield::Message));
+    assert_eq!((m.cpu.eip, m.cpu.regs[ESP], m.steps), before);
+    assert_eq!(m.vfs.request(), Some("c:/游戏/engine.dll"));
+    m.vfs.mount(path, build_mini_dll(0x1000_0000));
+    for _ in 0..32 {
+        m.step().unwrap();
+        if m.cpu.eip == 0x1234 {
+            break;
+        }
+    }
+    assert_eq!(
+        (m.cpu.eip, m.cpu.regs[ESP], m.cpu.regs[EAX]),
+        (0x1234, sp, 0x55aa_1234)
+    );
+}

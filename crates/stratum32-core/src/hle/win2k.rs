@@ -39,7 +39,6 @@ pub(crate) fn argc(n: &str) -> Option<u32> {
         | "RemoveDirectoryA"
         | "RemoveDirectoryW"
         | "DeleteFileW"
-        | "CreateDirectoryW"
         | "SetCurrentDirectoryA"
         | "SetCurrentDirectoryW"
         | "GetFileAttributesA"
@@ -99,7 +98,9 @@ pub(crate) fn argc(n: &str) -> Option<u32> {
         | "ClearCommBreak"
         | "SetCommBreak"
         | "_lclose" => 1,
-        "FindFirstFileA"
+        "CreateDirectoryA"
+        | "CreateDirectoryW"
+        | "FindFirstFileA"
         | "FindFirstFileW"
         | "FindNextFileA"
         | "FindNextFileW"
@@ -164,7 +165,9 @@ pub(crate) fn argc(n: &str) -> Option<u32> {
         | "SetCommTimeouts"
         | "SetCommState"
         | "_lopen" => 2,
-        "CopyFileA"
+        "GetFileAttributesExA"
+        | "GetFileAttributesExW"
+        | "CopyFileA"
         | "CopyFileW"
         | "ReleaseSemaphore"
         | "VirtualQuery"
@@ -224,9 +227,10 @@ pub(crate) fn argc(n: &str) -> Option<u32> {
         | "PeekConsoleInputA"
         | "ReadConsoleInputA" => 4,
         "MapViewOfFile" | "GetProcessTimes" | "WriteConsoleA" => 5,
-        "CreateFileMappingA" | "CreateFileMappingW" | "SearchPathA" | "SearchPathW"
-        | "MapViewOfFileEx" | "CompareStringA" | "CompareStringW" | "GetTimeFormatA"
-        | "GetTimeFormatW" | "GetDateFormatW" | "GetDateFormatA" => 6,
+        "FindFirstFileExA" | "FindFirstFileExW" | "CreateFileMappingA" | "CreateFileMappingW"
+        | "SearchPathA" | "SearchPathW" | "MapViewOfFileEx" | "CompareStringA"
+        | "CompareStringW" | "GetTimeFormatA" | "GetTimeFormatW" | "GetDateFormatW"
+        | "GetDateFormatA" => 6,
         "FormatMessageA" | "FormatMessageW" => 7,
         "GetDiskFreeSpaceA" | "GetDiskFreeSpaceW" => 5,
         "GetVolumeInformationA" | "GetVolumeInformationW" => 8,
@@ -266,6 +270,9 @@ fn write_str(m: &mut Machine, s: &str, p: u32, cap: u32, wide: bool) -> Result<u
 }
 
 fn wildcard_match(pat: &str, text: &str) -> bool {
+    if pat == "*.*" {
+        return true;
+    }
     let (p, t): (Vec<char>, Vec<char>) = (
         pat.to_lowercase().chars().collect(),
         text.to_lowercase().chars().collect(),
@@ -295,11 +302,24 @@ fn wildcard_match(pat: &str, text: &str) -> bool {
     pi == p.len()
 }
 
+// WIN32_FIND_DATA and WIN32_FILE_ATTRIBUTE_DATA share this prefix.
+// The timestamp matches GetFileTime's deterministic virtual filesystem.
+fn write_file_metadata(m: &mut Machine, p: u32, directory: bool, size: u64) -> Result<()> {
+    let out = m.memory.bytes_mut(p, 36)?;
+    let attributes = if directory { 0x10u32 } else { 0x80 };
+    out[..4].copy_from_slice(&attributes.to_le_bytes());
+    for i in [4, 12, 20] {
+        out[i..i + 8].copy_from_slice(&132223104000000000u64.to_le_bytes());
+    }
+    out[28..32].copy_from_slice(&((size >> 32) as u32).to_le_bytes());
+    out[32..36].copy_from_slice(&(size as u32).to_le_bytes());
+    Ok(())
+}
+
 fn write_find_data(m: &mut Machine, p: u32, entry: &FindEntry, wide: bool) -> Result<()> {
     let size = if wide { 592 } else { 320 };
     m.memory.bytes_mut(p, size)?.fill(0);
-    m.memory.write_u32(p, 0x80)?; // FILE_ATTRIBUTE_NORMAL
-    m.memory.write_u32(p + 32, entry.size)?;
+    write_file_metadata(m, p, entry.directory, entry.size)?;
     if wide {
         copy_w(m, &entry.name, p + 44, 260)?;
     } else {
@@ -974,25 +994,49 @@ pub(crate) fn invoke(m: &mut Machine, n: &str, a: &[u32]) -> Result<u32> {
             let resolved = m.vfs.resolve(&read_str(m, a[0], wide)?).replace('/', "\\");
             let written = write_str(m, &resolved, a[2], a[1], wide)?;
             if a[3] != 0 && a[1] > written {
-                let off =
-                    resolved.rfind('\\').map_or(0, |i| i as u32 + 1) * if wide { 2 } else { 1 };
-                m.memory.write_u32(a[3], a[2] + off)?;
+                let prefix = &resolved[..resolved.rfind('\\').map_or(0, |i| i + 1)];
+                let off = if wide {
+                    prefix.encode_utf16().count() * 2
+                } else {
+                    encoding_rs::SHIFT_JIS.encode(prefix).0.len()
+                };
+                m.memory.write_u32(
+                    a[3],
+                    if prefix == resolved {
+                        0
+                    } else {
+                        a[2] + off as u32
+                    },
+                )?;
             }
             Ok(written)
         }
-        "GetFileAttributesA" | "GetFileAttributesW" => {
+        "GetFileAttributesA"
+        | "GetFileAttributesW"
+        | "GetFileAttributesExA"
+        | "GetFileAttributesExW" => {
+            let extended = n.starts_with("GetFileAttributesEx");
+            if extended && (a[1] != 0 || a[2] == 0) {
+                return fail(m, 87, 0);
+            }
             let path = m.vfs.resolve(&read_str(m, a[0], wide)?);
-            if m.vfs.exists(&path) {
-                return Ok(0x80); // FILE_ATTRIBUTE_NORMAL
+            let directory = if m.vfs.exists(&path) {
+                false
+            } else if m.vfs.is_dir(&path) {
+                true
+            } else {
+                return fail(m, 2, if extended { 0 } else { u32::MAX });
+            };
+            if !extended {
+                return Ok(if directory { 0x10 } else { 0x80 });
             }
-            if m.vfs.is_dir(&path) {
-                return Ok(0x10); // FILE_ATTRIBUTE_DIRECTORY
-            }
-            fail(m, 2, u32::MAX)
+            let size = m.vfs.file_size(&path).unwrap_or_default();
+            write_file_metadata(m, a[2], directory, size)?;
+            Ok(1)
         }
         "SetFileAttributesA" | "SetFileAttributesW" => Ok(1),
-        "CreateDirectoryW" => {
-            let path = m.vfs.resolve(&m.memory.string(a[0], true)?);
+        "CreateDirectoryA" | "CreateDirectoryW" => {
+            let path = m.vfs.resolve(&read_str(m, a[0], wide)?);
             if m.vfs.create_dir(&path) {
                 Ok(1)
             } else {
@@ -1032,33 +1076,32 @@ pub(crate) fn invoke(m: &mut Machine, n: &str, a: &[u32]) -> Result<u32> {
                 Err(_) => fail(m, 112, 0),
             }
         }
-        "FindFirstFileA" | "FindFirstFileW" => {
-            let raw = read_str(m, a[0], wide)?;
-            let pat_full = m.vfs.resolve(&raw);
-            let (dir, pat) = match pat_full.rsplit_once('/') {
-                Some((d, p)) => (format!("{d}/"), p.to_string()),
-                None => (String::new(), pat_full),
-            };
-            let mut entries = Vec::new();
-            for full in m.vfs.all_names() {
-                let Some(rest) = full.strip_prefix(&dir) else {
-                    continue;
-                };
-                if rest.contains('/') || !wildcard_match(&pat, rest) {
-                    continue;
-                }
-                let size = m.vfs.files.get(&full).map_or(0, |v| v.len() as u32);
-                entries.push(FindEntry {
-                    name: m.vfs.display_name(&full),
-                    size,
-                });
+        "FindFirstFileA" | "FindFirstFileW" | "FindFirstFileExA" | "FindFirstFileExW" => {
+            let extended = n.starts_with("FindFirstFileEx");
+            if extended && (a[1] > 1 || a[3] > 1 || a[4] != 0 || a[5] & !2 != 0) {
+                return fail(m, 87, u32::MAX);
             }
+            let out = if extended { a[2] } else { a[1] };
+            if out == 0 {
+                return fail(m, 87, u32::MAX);
+            }
+            let raw = read_str(m, a[0], wide)?;
+            if raw.is_empty() || raw.ends_with(['/', '\\']) {
+                return fail(m, 2, u32::MAX);
+            }
+            let full = m.vfs.resolve(&raw);
+            let (dir, pat) = full.split_at(full.rfind('/').map_or(0, |i| i + 1));
+            let entries: Vec<_> = m
+                .vfs
+                .entries(dir)
+                .into_iter()
+                .filter(|e| (!extended || a[3] == 0 || e.directory) && wildcard_match(pat, &e.name))
+                .collect();
             if entries.is_empty() {
                 return fail(m, 2, u32::MAX);
             }
-            write_find_data(m, a[1], &entries[0], wide)?;
-            let h = m.handles.insert(Handle::Find { entries, index: 1 });
-            Ok(h)
+            write_find_data(m, out, &entries[0], wide)?;
+            Ok(m.handles.insert(Handle::Find { entries, index: 1 }))
         }
         "FindNextFileA" | "FindNextFileW" => {
             let entry = {
@@ -1075,7 +1118,8 @@ pub(crate) fn invoke(m: &mut Machine, n: &str, a: &[u32]) -> Result<u32> {
             Ok(1)
         }
         "FindClose" => {
-            if m.handles.table.remove(&a[0]).is_some() {
+            if matches!(m.handles.table.get(&a[0]), Some(Handle::Find { .. })) {
+                m.handles.table.remove(&a[0]);
                 Ok(1)
             } else {
                 fail(m, 6, 0)
@@ -1134,10 +1178,13 @@ pub(crate) fn invoke(m: &mut Machine, n: &str, a: &[u32]) -> Result<u32> {
             let Some(Handle::File { path, .. }) = m.handles.table.get(&a[0]).cloned() else {
                 return fail(m, 6, 0);
             };
-            let len = m.vfs.files.get(&path).map_or(0, |v| v.len()) as u64;
+            let Some(len) = m.vfs.file_size(&path) else {
+                return fail(m, 6, 0);
+            };
             m.memory.bytes_mut(a[1], 52)?.fill(0);
-            m.memory.write_u32(a[1], 0x80)?; // FILE_ATTRIBUTE_NORMAL
-            m.memory.write_u32(a[1] + 28, 1)?; // nNumberOfLinks
+            write_file_metadata(m, a[1], false, len)?;
+            m.memory.write_u32(a[1] + 28, 1)?; // volume serial
+            m.memory.write_u32(a[1] + 40, 1)?; // nNumberOfLinks
             m.memory.write_u32(a[1] + 32, (len >> 32) as u32)?; // nFileSizeHigh
             m.memory.write_u32(a[1] + 36, len as u32)?; // nFileSizeLow
             Ok(1)

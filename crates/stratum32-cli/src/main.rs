@@ -46,9 +46,11 @@ fn mount_folder(machine: &mut Machine, dir: &Path, guest: &str) -> Result<()> {
         if kind.is_dir() {
             mount_folder(machine, &path, &name)?;
         } else if kind.is_file() {
+            let size = entry.metadata().map_err(|e| e.to_string())?.len();
             machine
                 .vfs
                 .mount_lazy(&name, move || fs::read(path).map_err(|e| e.to_string()));
+            machine.vfs.note_file_size(&name, size);
         }
     }
     Ok(())

@@ -91,8 +91,8 @@ pub(crate) fn invoke(m: &mut Machine, s: &Symbol, args: &[u32]) -> Result<Action
                 | "CreateFileW"
                 | "OpenFile"
                 | "_lopen"
-                | "GetFileAttributesA"
-                | "GetFileAttributesW"
+                | "GetFileAttributesExA"
+                | "GetFileAttributesExW"
         ))
         || (s.dll == "winmm.dll" && s.name == "mmioOpenA" && args[0] != 0)
     {
@@ -101,8 +101,14 @@ pub(crate) fn invoke(m: &mut Machine, s: &Symbol, args: &[u32]) -> Result<Action
         } else {
             crate::win::ansi(m, args[0])?
         };
-        if m.vfs.request_if_deferred(&path) {
-            return Ok(Action::Wait);
+        let metadata = s.name.starts_with("GetFileAttributesEx");
+        if !metadata || m.vfs.file_size(&m.vfs.resolve(&path)).is_none() {
+            if m.vfs.request_if_deferred(&path) {
+                return Ok(Action::Wait);
+            }
+            if metadata {
+                m.vfs.materialize(&m.vfs.resolve(&path))?;
+            }
         }
     }
     match s.dll.as_str() {

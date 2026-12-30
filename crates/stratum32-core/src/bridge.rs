@@ -262,6 +262,10 @@ impl Machine {
         }
         let Some((abi, argc)) = hle::signature(&s) else {
             // Try lazily binding static imports against real PE32 DLLs mounted in VFS (e.g. cards.dll).
+            if !hle::is_builtin_dll(&s.dll) && crate::loader::request_deferred_dll(self, &s.dll) {
+                self.state = State::Yield(Yield::Message);
+                return Ok(());
+            }
             if let Some(base) = crate::loader::load_dll_recursive(self, &s.dll)? {
                 if let Some(va) = crate::loader::resolve_proc(self, base, &s.name, 0)? {
                     if !self.win.loader.pending_init.is_empty() {
