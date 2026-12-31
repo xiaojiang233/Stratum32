@@ -136,6 +136,13 @@ impl Cpu {
 
     fn write_xmm_mem(&self, mem: &mut Memory, i: &Instruction, n: u32, val: u128) -> Result<()> {
         let addr = self.address(i, n)?;
+        if matches!(i.mnemonic(), Movntps | Movntpd | Movntdq) && addr & 15 != 0 {
+            // A misaligned streaming store faults before modifying memory.
+            return Err(format!(
+                "access violation at {addr:#010x}, unaligned streaming store, required {:#x}",
+                crate::memory::WRITE
+            ));
+        }
         match i.memory_size().size() {
             4 => mem.write_u32(addr, val as u32),
             8 => mem.write(addr, &(val as u64).to_le_bytes()),
@@ -157,6 +164,23 @@ impl Cpu {
     pub(super) fn sse(&mut self, mem: &mut Memory, i: &Instruction) -> Result<()> {
         let op = i.mnemonic();
         match op {
+            Cvtps2pi | Cvttps2pi | Cvtpd2pi | Cvttpd2pi => {
+                // These SSE conversions write two packed dwords to MMX, not XMM.
+                // Read both lanes before entering MMX state in case the load faults.
+                let src = self.read_xmm_src(mem, i, 1)?;
+                let lanes = if matches!(op, Cvtps2pi | Cvttps2pi) {
+                    let [lo, hi, ..] = f32_lanes(src);
+                    [lo as f64, hi as f64]
+                } else {
+                    f64_lanes(src)
+                };
+                let truncate = matches!(op, Cvttps2pi | Cvttpd2pi);
+                let [lo, hi] = lanes.map(|x| u64::from(to_dword(x, self.mxcsr, truncate)));
+                self.fpu.slots[i.op0_register().number()] = f64::from_bits(lo | hi << 32);
+                self.fpu.valid = 0xff;
+                self.fpu.status &= !0x3800;
+                return Ok(());
+            }
             Stmxcsr => {
                 mem.write_u32(self.address(i, 0)?, self.mxcsr)?;
                 return Ok(());
@@ -576,5 +600,85 @@ mod tests {
         assert_eq!(u32_lanes(cpu.xmm[0]), [0x8000_0000, 4, 0, 0]);
         assert_eq!(to_dword(-2.5, 1 << 13, false), (-3i32) as u32);
         assert_eq!(to_dword(2.5, 2 << 13, false), 3);
+    }
+
+    #[test]
+    fn packed_conversions_round_into_mmx_and_fault_before_changing_tags() {
+        let mut mem = Memory::new(2 * PAGE as usize).unwrap();
+        mem.protect(0, PAGE, RW | EXEC).unwrap();
+        mem.write(
+            0,
+            &[
+                0x0f, 0x2d, 0xd2, // cvtps2pi mm2,xmm2
+                0x0f, 0x2c, 0xc2, // cvttps2pi mm0,xmm2
+                0x0f, 0x77, // emms
+                0x66, 0x0f, 0x2d, 0x0f, // cvtpd2pi mm1,[edi]
+                0x66, 0x0f, 0x2c, 0x1f, // cvttpd2pi mm3,[edi]
+            ],
+        )
+        .unwrap();
+        let mut cpu = Cpu::default();
+        cpu.regs[EDI] = PAGE;
+        cpu.mxcsr |= 1 << 13; // round down
+        cpu.xmm[2] = pack_f32([1.9, -2.1, 42., 43.]);
+        let mut backend = BlockInterpreter::default();
+        backend.step(&mut cpu, &mut mem).unwrap();
+        assert_eq!(cpu.fpu.slots[2].to_bits(), 0xffff_fffd_0000_0001);
+        assert_eq!(cpu.fpu.valid, 0xff);
+        backend.step(&mut cpu, &mut mem).unwrap();
+        assert_eq!(cpu.fpu.slots[0].to_bits(), 0xffff_fffe_0000_0001);
+        backend.step(&mut cpu, &mut mem).unwrap();
+        assert!(backend.step(&mut cpu, &mut mem).is_err());
+        assert_eq!(cpu.eip, 8);
+        assert_eq!(cpu.fpu.valid, 0);
+        mem.protect(PAGE, PAGE, RW).unwrap();
+        mem.write(PAGE, &pack_f64([-3.5, f64::NAN]).to_le_bytes())
+            .unwrap();
+        backend.step(&mut cpu, &mut mem).unwrap();
+        assert_eq!(cpu.fpu.slots[1].to_bits(), 0x8000_0000_ffff_fffc);
+        backend.step(&mut cpu, &mut mem).unwrap();
+        assert_eq!(cpu.fpu.slots[3].to_bits(), 0x8000_0000_ffff_fffd);
+    }
+
+    #[test]
+    fn streaming_stores_are_checked_and_atomic() {
+        let bits = 0xffff_ffff_7fc0_0123_8000_0000_0123_4567_u128;
+        for store in [
+            &[0x0f, 0x2b, 0x07][..],   // movntps [edi], xmm0
+            &[0x66, 0x0f, 0x2b, 0x07], // movntpd
+            &[0x66, 0x0f, 0xe7, 0x07], // movntdq
+        ] {
+            let mut mem = Memory::new(8192).unwrap();
+            mem.protect(0, 8192, 7).unwrap();
+            mem.write(0, store).unwrap();
+            mem.write(store.len() as u32, &[0x0f, 0xae, 0xf8]).unwrap(); // sfence
+            let mut cpu = Cpu::default();
+            cpu.xmm[0] = bits;
+            let mut backend = BlockInterpreter::default();
+            for (addr, perm) in [(4097, 3), (4096, 1)] {
+                mem.protect(4096, 4096, perm).unwrap();
+                cpu.regs[EDI] = addr;
+                let before = cpu.snapshot();
+                let err = backend
+                    .run_blocks(&mut cpu, &mut mem, 1, 0x7eff_0000)
+                    .unwrap_err();
+                assert!(
+                    err.contains("access violation") && err.contains("required 0x2"),
+                    "{err}"
+                );
+                assert_eq!(cpu.snapshot(), before);
+                assert_eq!(mem.bytes(4096, 32).unwrap(), &[0; 32]);
+            }
+            mem.protect(4096, 4096, 3).unwrap();
+            assert_eq!(
+                backend
+                    .run_blocks(&mut cpu, &mut mem, 2, 0x7eff_0000)
+                    .unwrap(),
+                2
+            );
+            assert_eq!(mem.bytes(4096, 16).unwrap(), &bits.to_le_bytes());
+            assert_eq!(cpu.xmm[0], bits);
+            assert_eq!(cpu.eip, store.len() as u32 + 3);
+        }
     }
 }

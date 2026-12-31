@@ -125,6 +125,40 @@ function triangle(ex = false, declared = false) {
     });
 }
 
+// Opposite windings overlap. Additive blending makes a leaked back face yellow.
+function culling() {
+  return program({kernel32: ['Sleep','ExitProcess'], d3d9: ['Direct3DCreate9']},
+    ({emit, call, method, buf}) => {
+      const root = data + 64, dev = data + 68;
+      [320,240,0,1,0,0,1,0,1].forEach((v,i) => buf.writeUInt32LE(v,i*4));
+      call('Direct3DCreate9',32);
+      emit(...store(root));
+      method(root,16,0,1,0,32,data,dev);
+      method(dev,43,0,0,1,0xff000000,0,0);
+      method(dev,41);
+      method(dev,89,0x44);
+      for (const [key,value] of [[27,1],[19,2],[20,2]]) method(dev,57,key,value);
+      for (let col=0; col<3; ++col) {
+        // Start with the device default (CCW), then switch to CW and NONE.
+        if (col) method(dev,57,22,3-col);
+        const start = 80 + col*120;
+        const corners = [[10,10],[100,10],[10,200]];
+        [0,1,2,0,2,1].forEach((corner,i) => {
+          const [x,y] = corners[corner], v = start + 20*i;
+          buf.writeFloatLE(x+100*col,v);
+          buf.writeFloatLE(y,v+4);
+          buf.writeFloatLE(1,v+12);
+          buf.writeUInt32LE(i<3 ? 0xffff0000 : 0xff00ff00,v+16);
+        });
+        method(dev,83,4,2,data+start,20);
+      }
+      method(dev,42);
+      method(dev,17,0,0,0,0);
+      call('Sleep',1000);
+      call('ExitProcess',0);
+    });
+}
+
 // Level zero is black. Large UV gradients must sample the green 1x1 level.
 function mipTexture() {
   return program({kernel32:['Sleep','ExitProcess'],d3d9:['Direct3DCreate9']},({call,method,buf,emit})=>{
@@ -162,7 +196,7 @@ function shaders() {
       const root=data+64, dev=data+68, vs=data+72, ps=data+76;
       const words=(off,values)=>values.forEach((v,i)=>buf.writeUInt32LE(v,off+4*i));
       words(0,[320,240,0,1,0,0,1,0,1]);
-      [[-1,-1], [0,-1], [-1,1]].forEach(([x,y],i)=>{
+      [[-1,-1], [-1,1], [0,-1]].forEach(([x,y],i)=>{
         buf.writeFloatLE(x,80+16*i);
         buf.writeFloatLE(y,84+16*i);
         buf.writeUInt32LE(0xffff0000,92+16*i);
@@ -202,7 +236,7 @@ function shaderPipeline(profile) {
       const root=data+64, dev=data+68, vs=data+72, ps=data+76;
       const words=(off,values)=>values.forEach((v,i)=>buf.writeUInt32LE(v,off+4*i));
       words(0,[320,240,0,1,0,0,1,0,1]);
-      [[-1,-1], [0,-1], [-1,1]].forEach(([x,y],i)=>{
+      [[-1,-1], [-1,1], [0,-1]].forEach(([x,y],i)=>{
         buf.writeFloatLE(x,80+16*i);
         buf.writeFloatLE(y,84+16*i);
         buf.writeUInt32LE(0xffff0000,92+16*i);
@@ -558,6 +592,14 @@ try {
   }), [320, 240, [255,0,0,255], [0,34,68,255]]);
   await wait('Exited (0)');
   console.log('D3D9 PE32 triangle and background pixels passed in WebGL2.');
+  await load('culling.exe', culling());
+  await page.click('#run');
+  await wait('Sleeping');
+  assert.deepEqual(await page.locator('canvas').evaluate(c =>
+    [30,130,230].map(x => [...c.getContext('2d').getImageData(x,40,1,1).data])),
+    [[255,0,0,255],[0,255,0,255],[255,255,0,255]]);
+  await wait('Exited (0)');
+  console.log('D3D9 CCW, CW and disabled culling with additive blending passed.');
   await load('declaration.exe', triangle(false,true));
   await page.click('#run');
   await wait('Sleeping');

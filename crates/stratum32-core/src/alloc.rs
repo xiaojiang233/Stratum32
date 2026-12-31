@@ -42,11 +42,13 @@ impl Arena {
     fn reserve(&mut self, at: u32, size: u32, unit: u32) -> Option<u32> {
         let size = align(size.max(1), unit).ok()?;
         let (&lo, &hi) = if at == 0 {
-            self.gaps.iter().find(|&(&a, &b)| b - a >= size)?
+            self.gaps
+                .iter()
+                .find(|&(&a, &b)| b - a >= size && align(a, unit).is_ok_and(|p| p <= b - size))?
         } else {
             self.gaps.range(..=at).next_back()?
         };
-        let ptr = if at == 0 { lo } else { at };
+        let ptr = if at == 0 { align(lo, unit).ok()? } else { at };
         let end = ptr.checked_add(size)?;
         if !ptr.is_multiple_of(unit) || end > hi {
             return None;
@@ -74,7 +76,16 @@ impl Arena {
     }
 
     pub fn alloc(&mut self, mem: &mut Memory, size: u32, zero: bool) -> Result<u32> {
-        let Some(ptr) = self.reserve(0, size, 8) else {
+        self.alloc_aligned(mem, size, zero, 8)
+    }
+    pub(crate) fn alloc_aligned(
+        &mut self,
+        mem: &mut Memory,
+        size: u32,
+        zero: bool,
+        unit: u32,
+    ) -> Result<u32> {
+        let Some(ptr) = self.reserve(0, size, unit) else {
             return Ok(0);
         };
         if zero {
@@ -227,6 +238,28 @@ impl Arena {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn aligned_blocks_skip_short_gaps_and_release_padding() {
+        let mut mem = Memory::new(2 * PAGE as usize).unwrap();
+        mem.protect(PAGE, PAGE, RW).unwrap();
+        let mut heap = Arena::new(PAGE, PAGE + 64);
+        let a = heap.alloc(&mut mem, 8, false).unwrap();
+        let b = heap.alloc(&mut mem, 16, false).unwrap();
+        let c = heap.alloc(&mut mem, 16, false).unwrap();
+        assert!(heap.free(b));
+        // The first gap has 16 bytes, but only 8 after alignment.
+        let vb = heap.alloc_aligned(&mut mem, 16, true, 16).unwrap();
+        assert_eq!(vb, PAGE + 48);
+        let d = heap.alloc(&mut mem, 16, false).unwrap();
+        assert_eq!(d, b);
+        let padding = heap.alloc(&mut mem, 8, false).unwrap();
+        assert_eq!(padding, PAGE + 40);
+        for ptr in [vb, c, d, padding, a] {
+            assert!(heap.free(ptr));
+        }
+        assert_eq!(heap.alloc(&mut mem, 64, true).unwrap(), PAGE);
+    }
 
     #[test]
     fn gaps_preserve_first_fit_after_shrink_growth_move_and_release() {

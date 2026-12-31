@@ -359,6 +359,7 @@ fn reset(m: &mut Machine, p: u32, nine: bool) -> Result<bool> {
         (14, 1),
         (19, 2),
         (20, 1),
+        (22, 3), // D3DRS_CULLMODE defaults to D3DCULL_CCW.
         (23, 4),
         (25, 8),
         (60, u32::MAX),
@@ -533,6 +534,7 @@ pub(super) fn invoke(m: &mut Machine, kind: Interface, n: &str, a: &[u32]) -> Re
             "DrawPrimitive" | "DrawPrimitiveUP" | "DrawIndexedPrimitive" | "DrawIndexedPrimitiveUP",
         ) => return draw(m, n, a),
         (Device, "GetVertexShader") => m.memory.write_u32(a[1], r.fvf)?,
+        (Device, "SetRenderState") if a[1] == 22 && !(1..=3).contains(&a[2]) => return Ok(INVALID),
         (Device, "SetRenderState") => {
             r.states.insert(a[1], a[2]);
         }
@@ -856,7 +858,12 @@ fn draw(m: &mut Machine, n: &str, a: &[u32]) -> Result<u32> {
     ]);
     cmd.extend(&r.viewport);
     // Wire format is decoded by web/src/directx.ts.
-    for k in [7, 14, 23, 27, 19, 20, 15, 24, 25, 60, 28, 34, 36, 37] {
+    // Pack ZENABLE and CULLMODE into separate bytes of the raster word.
+    // Keep culling in the batch key even when just the winding changes.
+    let depth = r.states.get(&7).copied().unwrap_or(0) & 0xff;
+    let cull = r.states.get(&22).copied().unwrap_or(3);
+    cmd.push(depth | (cull << 8));
+    for k in [14, 23, 27, 19, 20, 15, 24, 25, 60, 28, 34, 36, 37] {
         cmd.push(*r.states.get(&k).unwrap_or(&0));
     }
     for k in [1, 2, 3, 4, 5, 6] {

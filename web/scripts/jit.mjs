@@ -129,6 +129,17 @@ function memoryAndLinks() {
     compare(loop([0x8d, 0x7c, 0x24, 0xe0, 0xb8, ...le32(0x80000001),
       0xc7, 7, ...le32(0x7fffffff), 0x39, 7, ...op, 0x8b, 0x5c, 0x24, 0xe0]), cuts, { memory: true });
   }
+  // The streaming store and fence fall back to SSE execution. A compiled
+  // load must see the new value even across single-step budget boundaries.
+  const loads = loop([0x8b, 0x1f, 0x03, 0xd3, 0x49], 0x75); // mov ebx,[edi] / add edx,ebx / dec ecx / jnz
+  const streaming = loop([
+    0x40, 0x66, 0x0f, 0x6e, 0xc0, // inc eax / movd xmm0,eax
+    0x0f, 0x2b, 0x07, 0x0f, 0xae, 0xf8, // movntps [edi],xmm0 / sfence
+    ...count64, ...loads,
+  ]);
+  const streamed = compare([0xbf, ...le32(0x3f00e00), ...streaming],
+    [1 + 5 + 64 * 4 + 1, 2, 'step', 1, 1 + 64 * 4], { memory: true }).regs;
+  assert.equal(streamed[3], streamed[0]);
   // Force an unaligned read and write across two valid pages, then keep
   // running in the following page. EDI changes inside a single long slice.
   const walk = loop([0x40, 0x89, 7, 0x8b, 0x1f, 0x83, 0xc7, 3]);

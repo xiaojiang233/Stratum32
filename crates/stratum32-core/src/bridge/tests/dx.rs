@@ -683,6 +683,7 @@ fn d3d9_resource_slots_lifetimes_offsets_and_signed_base() {
         if b == ib {
             m.memory.write(data, &[1, 0, 2, 0, 3, 0]).unwrap();
         } else {
+            assert_eq!(data % 16, 0, "vertex buffer lock base");
             m.memory.write_u32(data + 4 + 16, 0xffabcdef).unwrap();
         }
         assert_eq!(method(&mut m, b, 12, &[]), 0);

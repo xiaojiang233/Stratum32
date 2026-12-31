@@ -395,7 +395,7 @@ export class DirectX {
       h,
       minZBits,
       maxZBits,
-      depth,
+      depthCull,
       write,
       zfunc,
       blend,
@@ -424,7 +424,15 @@ export class DirectX {
       gl.scissor(state[5] | 0, state[6] | 0, state[7], state[8]);
     } else gl.disable(gl.SCISSOR_TEST);
     gl.depthRange(floats[8], floats[9]);
-    if (depth) {
+    // OpenGL submissions use command 14 for culling and leave this byte zero.
+    // targets() reverses frontFace for the Y flip on texture render targets.
+    const cull = depthCull >>> 8;
+    if (cull === 1) gl.disable(gl.CULL_FACE);
+    else if (cull === 2 || cull === 3) {
+      gl.enable(gl.CULL_FACE);
+      gl.cullFace(cull === 2 ? gl.BACK : gl.FRONT);
+    }
+    if (depthCull & 255) {
       gl.enable(gl.DEPTH_TEST);
       gl.depthFunc(gl.NEVER + (zfunc || 4) - 1);
     } else gl.disable(gl.DEPTH_TEST);

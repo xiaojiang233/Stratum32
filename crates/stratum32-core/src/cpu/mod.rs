@@ -279,6 +279,12 @@ impl Cpu {
         match op {
             // Cache prefetches are hints and do not fault on unmapped pages.
             Nop | Pause | Prefetcht0 | Prefetcht1 | Prefetcht2 | Prefetchnta => {}
+            // Guest threads run serially. Stores commit synchronously, including
+            // non-temporal stores, so there is no pending write queue to drain.
+            Sfence | Lfence | Mfence => {}
+            Movntps | Movntpd | Movntdq | Cvtps2pi | Cvttps2pi | Cvtpd2pi | Cvttpd2pi => {
+                self.sse(mem, i)?
+            }
             Rol | Ror => {
                 let w = width(i, 0)?;
                 let bits = w as u32 * 8;

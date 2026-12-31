@@ -333,7 +333,16 @@ impl Machine {
             return Ok(None);
         };
         if v.owner == 0 {
-            v.data = self.heap.alloc(&mut self.memory, size, true)?;
+            // Vertex buffers are targets of aligned SSE streaming stores.
+            // Align the allocation itself so Lock offsets and Free keep the same base.
+            let unit = if matches!(k, Vertices | Vertices9) {
+                16
+            } else {
+                8
+            };
+            v.data = self
+                .heap
+                .alloc_aligned(&mut self.memory, size, true, unit)?;
             if v.data == 0 {
                 self.release(h)?;
                 return Ok(None);
