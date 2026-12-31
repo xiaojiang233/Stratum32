@@ -12,6 +12,48 @@ mod win2k;
 mod winsock;
 
 #[test]
+fn critical_section_blocks_competing_threads_until_the_final_leave() {
+    use crate::thread::MAIN_TID;
+    let mut m = machine();
+    let start = m.cpu.eip;
+    let cs = call(&mut m, "VirtualAlloc", &[0, 4096, 0x3000, 4]);
+    call(&mut m, "InitializeCriticalSection", &[cs]);
+    call(&mut m, "EnterCriticalSection", &[cs]);
+    assert_eq!(call(&mut m, "TryEnterCriticalSection", &[cs]), 1);
+    let tid = m.spawn_thread(0, start, 0).unwrap();
+    assert!(m.switch_to_runnable().unwrap());
+    assert_eq!(m.sched.active_tid, tid);
+    assert_eq!(call(&mut m, "TryEnterCriticalSection", &[cs]), 0);
+    assert_eq!(m.memory.read_u32(cs + 4).unwrap(), 1);
+
+    // A contended enter must leave the worker suspended inside the thunk.
+    let sp = m.cpu.regs[ESP];
+    m.cpu.push(&mut m.memory, cs).unwrap();
+    m.cpu.push(&mut m.memory, 0x5678).unwrap();
+    m.cpu.eip = m
+        .imports
+        .bind("kernel32.dll", "EnterCriticalSection")
+        .unwrap();
+    m.step().unwrap();
+    assert_eq!(m.sched.active_tid, MAIN_TID);
+    assert_eq!(m.memory.read_u32(cs + 4).unwrap(), 2);
+    call(&mut m, "LeaveCriticalSection", &[cs]);
+    assert!(!m.switch_to_runnable().unwrap());
+    assert_eq!(m.memory.read_u32(cs + 12).unwrap(), MAIN_TID);
+    call(&mut m, "LeaveCriticalSection", &[cs]);
+    assert!(m.switch_to_runnable().unwrap());
+    assert_eq!(m.sched.active_tid, tid);
+    assert_eq!(m.cpu.eip, 0x5678);
+    assert_eq!(m.cpu.regs[ESP], sp);
+    assert_eq!(m.memory.read_u32(cs + 12).unwrap(), tid);
+    assert_eq!(m.memory.read_u32(cs + 8).unwrap(), 1);
+    assert_eq!(m.memory.read_u32(cs + 4).unwrap(), 0);
+    call(&mut m, "LeaveCriticalSection", &[cs]);
+    assert_eq!(m.memory.read_u32(cs + 4).unwrap(), u32::MAX);
+    assert_eq!(m.memory.read_u32(cs + 12).unwrap(), 0);
+}
+
+#[test]
 fn waking_another_thread_preserves_running_quantum() {
     use crate::thread::{WaitKind, MAIN_TID, PREEMPT_STEPS, WAIT_TIMEOUT};
     let mut m = machine();

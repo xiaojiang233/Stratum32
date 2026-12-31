@@ -34,6 +34,7 @@ impl Interface {
             return true; // IDirect3DBaseTexture9
         }
         match self {
+            Query9 => id == 0x601477d995a6264fbbd327b840b541ccu128.to_be_bytes(),
             Declaration9 => id == 0x9cc513ddfa369840a8fbc7ed39dc8546u128.to_be_bytes(),
             VertexShader9 => id == 0x7e55c5ef656213468a9443857889eb36u128.to_be_bytes(),
             PixelShader9 => id == 0xdcdb3b6d025b1544b852ce5e8bccb289u128.to_be_bytes(),
@@ -188,7 +189,11 @@ impl Machine {
         if o.refs > 0 {
             return Ok(o.refs);
         }
+        let query = o.kind == Query9;
         self.dx.objects.remove(&h);
+        if query {
+            self.release(self.dx.render.device)?;
+        }
         self.dx.devices.remove(&h);
         self.dx.render.shaders.remove(h);
         self.dx.render.declarations.remove(&h);
@@ -410,7 +415,7 @@ fn invoke(m: &mut Machine, name: &str, a: &[u32]) -> Result<u32> {
         Declaration9 => return declaration::invoke(m, method, a),
         VertexShader9 | PixelShader9 => return shader::invoke(m, kind, method, a),
         D3d9Ex | Device9Ex => return ex::invoke(m, kind, method, a),
-        D3d9 | Device9 | Texture9 | CubeTexture9 | VolumeTexture9 | Volume9 | Surface9
+        Query9 | D3d9 | Device9 | Texture9 | CubeTexture9 | VolumeTexture9 | Volume9 | Surface9
         | Vertices9 | Indices9 => return d3d9::invoke(m, kind, method, a),
         _ => return d3d::invoke(m, kind, method, a),
     }

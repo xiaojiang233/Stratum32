@@ -544,6 +544,42 @@ fn directdraw_modes_callback_and_primary_pitch() {
     assert_eq!(m.memory.read_u32(desc + 16).unwrap(), 1280 * 4);
 }
 
+#[test]
+fn d3d9_event_query_drains_draws_before_signaling() {
+    let mut m = machine();
+    m.enable_gpu();
+    let p = page(&mut m);
+    let d = factory(&mut m, "d3d9.dll", "Direct3DCreate9", &[32]);
+    for (off, v) in [(0, 640), (4, 480), (24, 1), (32, 1)] {
+        m.memory.write_u32(p + off, v).unwrap();
+    }
+    assert_eq!(method(&mut m, d, 16, &[0, 1, 0, 32, p, p + 64]), 0);
+    let dev = m.memory.read_u32(p + 64).unwrap();
+    assert_eq!(method(&mut m, dev, 118, &[8, 0]), 0x8876086a);
+    m.set_gpu_reader(|cmds, id, rect| {
+        assert!(!cmds.is_empty());
+        assert_eq!(id, 0);
+        assert_eq!(rect, [0, 0, 1, 1]);
+        Some(vec![0; 4])
+    });
+    assert_eq!(method(&mut m, dev, 118, &[8, 0]), 0);
+    assert_eq!(method(&mut m, dev, 118, &[9, p]), 0x8876086a);
+    assert_eq!(m.memory.read_u32(p).unwrap(), 0);
+    assert_eq!(method(&mut m, dev, 118, &[8, p]), 0);
+    let q = m.memory.read_u32(p).unwrap();
+    assert_eq!(method(&mut m, q, 4, &[]), 8);
+    assert_eq!(method(&mut m, q, 5, &[]), 4);
+    assert_eq!(method(&mut m, q, 6, &[2]), 0x8876086c);
+    assert_eq!(method(&mut m, q, 6, &[1]), 0);
+    assert!(m.take_gpu().is_empty());
+    assert_eq!(method(&mut m, q, 7, &[0, 0, 1]), 0);
+    assert_eq!(method(&mut m, q, 7, &[p, 1, 0]), 0x8876086c);
+    assert_eq!(method(&mut m, q, 7, &[p, 4, 0]), 0);
+    assert_eq!(m.memory.read_u32(p).unwrap(), 1);
+    assert_eq!(method(&mut m, dev, 2, &[]), 1);
+    assert_eq!(method(&mut m, q, 2, &[]), 0);
+}
+
 // Exercise guest-facing slot numbers and stdcall cleanup independently of
 // the Rust method names. Offsets refer to 32-bit D3D9 structures.
 #[test]

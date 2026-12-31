@@ -59,6 +59,39 @@ pub(super) fn invoke(m: &mut Machine, kind: Interface, n: &str, a: &[u32]) -> Re
     let h = a[0];
     let r = &m.dx.render;
     match (kind, n) {
+        (Device9, "CreateQuery") => {
+            if a[2] != 0 {
+                m.memory.write_u32(a[2], 0)?;
+            }
+            if a[1] != 8 || !r.can_sync() {
+                return Ok(UNAVAILABLE);
+            }
+            if a[2] != 0 {
+                m.give(Query9, a[2])?;
+                m.retain(h)?;
+            }
+        }
+        (Query9, "GetType") => return Ok(8), // D3DQUERYTYPE_EVENT
+        (Query9, "GetDevice") => return give_ref(m, r.device, a[1]),
+        (Query9, "GetDataSize") => return Ok(4),
+        (Query9, "Issue") => {
+            // An EVENT is end-only. Synchronously drain through the existing
+            // WebGL readback barrier so GetData can report actual completion.
+            if a[1] != 1 {
+                return Ok(INVALID);
+            }
+            if m.dx.render.read_pixels(0, [0, 0, 1, 1]).is_none() {
+                return Ok(0x88760868); // D3DERR_DEVICELOST
+            }
+        }
+        (Query9, "GetData") => {
+            if a[3] & !1 != 0 || (a[2] != 0 && (a[2] != 4 || a[1] == 0)) {
+                return Ok(INVALID);
+            }
+            if a[2] != 0 {
+                m.memory.write_u32(a[1], 1)?;
+            }
+        }
         (D3d9, "GetAdapterModeCount") => {
             return Ok(if a[1] == 0 {
                 m.display

@@ -17,6 +17,7 @@ const WORKER_STACK: u32 = 256 * 1024;
 pub(crate) const PREEMPT_STEPS: u64 = 4096;
 
 pub(crate) enum WaitKind {
+    CriticalSection(u32),
     Objects {
         handles: Vec<u32>,
         msg_queue: bool,
@@ -364,6 +365,30 @@ impl Machine {
         None
     }
 
+    // x86 RTL_CRITICAL_SECTION. A woken waiter must claim ownership before
+    // its suspended EnterCriticalSection call can return to guest code.
+    pub(crate) fn acquire_critical_section(
+        &mut self,
+        ptr: u32,
+        tid: u32,
+        queued: bool,
+    ) -> Result<bool> {
+        let mem = &mut self.memory;
+        mem.check_write(ptr, 16)?;
+        let owner = mem.read_u32(ptr + 12)?;
+        if owner != 0 && owner != tid {
+            return Ok(false);
+        }
+        let depth = mem.read_u32(ptr + 8)?;
+        if !queued {
+            let count = mem.read_u32(ptr + 4)?;
+            mem.write_u32(ptr + 4, count.wrapping_add(1))?;
+        }
+        mem.write_u32(ptr + 8, depth.wrapping_add(1))?;
+        mem.write_u32(ptr + 12, tid)?;
+        Ok(true)
+    }
+
     pub(crate) fn block_current(&mut self, call: Call, kind: WaitKind) {
         let tid = self.sched.active_tid;
         self.ensure_main_thread();
@@ -386,14 +411,32 @@ impl Machine {
 
     pub(crate) fn exit_current_thread(&mut self) -> Result<()> {
         let tid = self.sched.active_tid;
-        if tid == MAIN_TID {
-            return Err("unexpected thread exit on main thread".into());
-        }
+        self.ensure_main_thread();
         let code = self.cpu.regs[EAX];
+        self.finish_thread(tid, code);
+        if self.sched.threads.values().all(|t| t.exited.is_some()) {
+            self.state = State::Exited(code);
+        } else {
+            self.sched.slice_steps = 0;
+            self.switch_to_runnable()?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn finish_thread(&mut self, tid: u32, code: u32) {
         let (stack_base, teb) = {
             let t = self.sched.threads.get_mut(&tid).unwrap();
             t.exited = Some(code);
-            t.wait = None;
+            if let Some(PendingWait {
+                kind: WaitKind::CriticalSection(ptr),
+                ..
+            }) = t.wait.take()
+            {
+                // Remove the dead waiter without releasing the owner's lock.
+                if let Ok(count) = self.memory.read_u32(ptr + 4) {
+                    let _ = self.memory.write_u32(ptr + 4, count.wrapping_sub(1));
+                }
+            }
             (t.stack_base, t.teb)
         };
         self.sched.dirty = true;
@@ -405,6 +448,10 @@ impl Machine {
                 mx.abandoned = true;
             }
         }
+        // The main stack and TEB are reserved by the process loader.
+        if tid == MAIN_TID {
+            return;
+        }
         // Free stack/TEB once exited (handle entry remains until CloseHandle).
         let _ = self
             .virtual_mem
@@ -412,9 +459,6 @@ impl Machine {
         let _ = self
             .virtual_mem
             .virtual_free(&mut self.memory, teb, 0, 0x8000);
-        self.sched.slice_steps = 0;
-        self.switch_to_runnable()?;
-        Ok(())
     }
 
     fn swap_to(&mut self, next_tid: u32) -> Result<()> {
@@ -465,15 +509,22 @@ impl Machine {
         for tid in tids {
             let pending = self.sched.threads.get_mut(&tid).and_then(|t| t.wait.take());
             let Some(wait) = pending else { continue };
-            let WaitKind::Objects {
-                handles,
-                msg_queue,
-                wait_all,
-                deadline_us,
-            } = &wait.kind;
-            if let Some(result) =
-                self.try_satisfy_wait(tid, handles, *msg_queue, *wait_all, *deadline_us)
-            {
+            let (result, deadline_us) = match &wait.kind {
+                WaitKind::CriticalSection(ptr) => (
+                    self.acquire_critical_section(*ptr, tid, true)?.then_some(0),
+                    None,
+                ),
+                WaitKind::Objects {
+                    handles,
+                    msg_queue,
+                    wait_all,
+                    deadline_us,
+                } => (
+                    self.try_satisfy_wait(tid, handles, *msg_queue, *wait_all, *deadline_us),
+                    *deadline_us,
+                ),
+            };
+            if let Some(result) = result {
                 if tid != self.sched.active_tid {
                     // Completing a wait edits the other thread's saved context.
                     // This isn't a scheduling turn: preserve the running thread's
@@ -489,7 +540,7 @@ impl Machine {
                 }
             } else {
                 any_waiters = true;
-                if let Some(d) = *deadline_us {
+                if let Some(d) = deadline_us {
                     next_deadline = Some(next_deadline.map_or(d, |cur| cur.min(d)));
                 }
                 self.sched.threads.get_mut(&tid).unwrap().wait = Some(wait);

@@ -12,6 +12,9 @@ pub enum OverlayChange {
     DirCreated(String),
 }
 
+const READ_AHEAD: u32 = 2 << 20;
+const WINDOW_BUDGET: usize = 16 << 20;
+
 struct ReadWindow {
     path: String,
     offset: u32,
@@ -28,7 +31,7 @@ pub struct Vfs {
     requested: Option<String>,
     range_reads: bool,
     requested_range: Option<(u32, u32)>,
-    window: Option<ReadWindow>,
+    windows: Vec<ReadWindow>,
     pub(crate) changed: BTreeSet<String>,
     overlay: BTreeSet<String>,
     tombstones: BTreeSet<String>,
@@ -50,7 +53,7 @@ impl Default for Vfs {
             requested: None,
             range_reads: false,
             requested_range: None,
-            window: None,
+            windows: Vec::new(),
             changed: BTreeSet::new(),
             overlay: BTreeSet::new(),
             tombstones: BTreeSet::new(),
@@ -518,9 +521,7 @@ impl Vfs {
 
     pub fn defer(&mut self, name: &str) {
         let key = normalize(name);
-        if self.window.as_ref().is_some_and(|w| w.path == key) {
-            self.window = None;
-        }
+        self.windows.retain(|w| w.path != key);
         if let Some(base_name) = raw_basename(name) {
             self.display_names.insert(key.clone(), base_name);
         }
@@ -558,7 +559,7 @@ impl Vfs {
         {
             return Err("unexpected file slice".into());
         }
-        self.window = Some(ReadWindow {
+        self.windows.push(ReadWindow {
             path: path.to_owned(),
             offset,
             bytes,
@@ -568,24 +569,40 @@ impl Vfs {
         Ok(())
     }
 
-    // One look-ahead window per VFS, shared across handles. Never move the
-    // file pointer or touch the guest destination before a retry succeeds.
+    // Games interleave reads from several large archives. Keep recent slices
+    // across files and handles without advancing the file pointer on a miss.
     pub(crate) fn request_read(&mut self, path: &str, offset: u32, count: u32) -> bool {
         if !self.can_stream(path) {
             return false;
         }
         let remaining = (self.file_size(path).unwrap() as u32).saturating_sub(offset);
         let needed = count.min(remaining);
-        if needed == 0
-            || self
-                .read_at(path, offset)
-                .is_some_and(|b| b.len() >= needed as usize)
-        {
+        if needed == 0 {
             return false;
         }
-        self.window = None;
+        if let Some(index) = self.windows.iter().rposition(|w| {
+            w.path == path
+                && offset >= w.offset
+                && (offset - w.offset) as usize + needed as usize <= w.bytes.len()
+        }) {
+            self.windows[index..].rotate_left(1);
+            return false;
+        }
+        let size = needed.max(READ_AHEAD).min(remaining);
+        // Evict before asking the host for memory. A single oversized read
+        // may use the cache alone. Bound tiny EOF entries as well.
+        let mut budget = WINDOW_BUDGET.saturating_sub(size as usize);
+        let mut keep = 0;
+        for w in self.windows.iter().rev().take(7) {
+            if w.bytes.len() > budget {
+                break;
+            }
+            budget -= w.bytes.len();
+            keep += 1;
+        }
+        self.windows.drain(..self.windows.len() - keep);
         self.requested = Some(path.to_owned());
-        self.requested_range = Some((offset, needed.max(2 << 20).min(remaining)));
+        self.requested_range = Some((offset, size));
         true
     }
 
@@ -596,8 +613,12 @@ impl Vfs {
         if u64::from(offset) >= self.file_size(path)? {
             return Some(&[]);
         }
-        let w = self.window.as_ref().filter(|w| w.path == path)?;
-        w.bytes.get(offset.checked_sub(w.offset)? as usize..)
+        self.windows
+            .iter()
+            .rev()
+            .filter(|w| w.path == path)
+            .filter_map(|w| w.bytes.get(offset.checked_sub(w.offset)? as usize..))
+            .max_by_key(|b| b.len())
     }
 
     pub fn request(&self) -> Option<&str> {
@@ -687,6 +708,26 @@ impl Handles {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn interleaved_archive_reads_reuse_slices_and_redefer_invalidates_them() {
+        let mut v = Vfs::default();
+        v.enable_range_reads();
+        for path in ["c:/a.gcf", "c:/b.gcf"] {
+            v.defer(path);
+            v.note_file_size(path, 128 << 20);
+            assert!(v.request_read(path, 0, 4));
+            v.supply_range(path, 0, vec![path.as_bytes()[3]; READ_AHEAD as usize])
+                .unwrap();
+        }
+        assert!(!v.request_read("c:/a.gcf", 40, 4));
+        assert_eq!(v.read_at("c:/a.gcf", 40).unwrap()[0], b'a');
+        assert!(!v.request_read("c:/b.gcf", 40, 4));
+        assert_eq!(v.read_at("c:/b.gcf", 40).unwrap()[0], b'b');
+        v.defer("c:/a.gcf");
+        v.note_file_size("c:/a.gcf", 128 << 20);
+        assert!(v.request_read("c:/a.gcf", 40, 4));
+    }
 
     #[test]
     fn overlay_preserves_base_and_tracks_changes() {

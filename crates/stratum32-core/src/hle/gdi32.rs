@@ -7,6 +7,8 @@ const SRCCOPY: u32 = 0x00cc0020;
 
 pub(super) fn argc(name: &str) -> Option<u32> {
     Some(match name {
+        "GetCharABCWidthsA" | "GetCharABCWidthsW" => 4,
+        "GetGlyphOutlineA" | "GetGlyphOutlineW" => 7,
         "CreateFontA" | "CreateFontW" => 14,
         "GetObjectA"
         | "GetObjectW"
@@ -27,6 +29,8 @@ pub(super) fn argc(name: &str) -> Option<u32> {
         | "CreatePalette"
         | "RealizePalette"
         | "GetLayout"
+        | "GetMapMode"
+        | "GetTextAlign"
         | "GetTextColor"
         | "GetBkColor"
         | "SaveDC"
@@ -42,6 +46,8 @@ pub(super) fn argc(name: &str) -> Option<u32> {
         | "SetSystemPaletteUse"
         | "ResizePalette"
         | "SelectObject"
+        | "SetMapMode"
+        | "SetTextAlign"
         | "SetTextColor"
         | "SetBkMode"
         | "SetBkColor"
@@ -55,6 +61,7 @@ pub(super) fn argc(name: &str) -> Option<u32> {
         | "SelectPalette"
         | "GetTextFaceA"
         | "GetTextFaceW"
+        | "LPtoDP"
         | "DPtoLP"
         | "ModifyWorldTransform"
         | "TranslateCharsetInfo" => 3,
@@ -80,13 +87,23 @@ pub(super) fn argc(name: &str) -> Option<u32> {
         | "EnumFontFamiliesExW" => 5,
         "CreateDIBSection" | "PatBlt" | "CreateDIBitmap" => 6,
         "GetDIBits" => 7,
-        "ExtTextOutW" => 8,
+        "ExtTextOutA" | "ExtTextOutW" => 8,
         "BitBlt" => 9,
         "StretchBlt" => 11,
         "SetDIBitsToDevice" => 12,
         "StretchDIBits" => 13,
         _ => return None,
     })
+}
+
+fn font_style(log: &[u8; 60]) -> (u32, bool) {
+    let size = i32::from_le_bytes(log[..4].try_into().unwrap())
+        .unsigned_abs()
+        .clamp(1, 256);
+    (
+        size,
+        i32::from_le_bytes(log[16..20].try_into().unwrap()) >= 600,
+    )
 }
 
 fn advance(font: &fontdue::Font, height: u32, text: &str) -> u32 {
@@ -96,13 +113,17 @@ fn advance(font: &fontdue::Font, height: u32, text: &str) -> u32 {
         .ceil() as u32
 }
 
+// TEXTMETRIC and GLYPHMETRICS must refer to the same baseline.
+fn ascent(font: &fontdue::Font, size: u32) -> i32 {
+    font.horizontal_line_metrics(size as f32)
+        .map_or((size * 4 / 5) as i32, |line| line.ascent.ceil() as i32)
+        .clamp(0, size as i32)
+}
+
 // Clip each glyph to the same bounded mask used by the host rasterizer.
 fn font_mask(font: &fontdue::Font, height: u32, text: &str) -> Option<Vec<u8>> {
     let size = height as f32;
-    let baseline = font
-        .horizontal_line_metrics(size)
-        .map_or(size, |line| line.ascent)
-        .round() as i64;
+    let baseline = i64::from(ascent(font, height));
     let width = advance(font, height, text).clamp(1, 4096) as usize;
     let mut mask = vec![0u8; width * height as usize];
     let mut x = 0f32;
@@ -133,6 +154,46 @@ fn font_mask(font: &fontdue::Font, height: u32, text: &str) -> Option<Vec<u8>> {
         x += m.advance_width;
     }
     Some(mask)
+}
+
+// GDI maps guest face names onto private fonts or the host's fallback.
+// Enumerate that mapped family using a guest-owned callback frame.
+pub(super) fn enum_family(m: &mut Machine, name: &str, a: &[u32]) -> Result<crate::bridge::Action> {
+    use crate::bridge::Action;
+    if a[1] == 0 || a[2] == 0 || a[4] != 0 {
+        return Ok(Action::Return(0));
+    }
+    m.graphics.dc(a[0])?;
+    let wide = name.ends_with('W');
+    let size = if wide { 92 } else { 60 };
+    let mut log = m.memory.bytes(a[1], size)?.to_vec();
+    log[size - if wide { 2 } else { 1 }..].fill(0);
+    if log[28] == 0 && (!wide || log[29] == 0) {
+        log[28..].fill(0);
+        for (i, b) in b"System".iter().enumerate() {
+            log[28 + i * if wide { 2 } else { 1 }] = *b;
+        }
+    }
+    let p = m.heap.alloc(&mut m.memory, 512, true)?;
+    if p == 0 {
+        return Ok(Action::Return(0));
+    }
+    m.memory.write(p, &log)?;
+    m.memory.write(p + size as u32, &log[28..])?;
+    let metrics = if wide {
+        "GetTextMetricsW"
+    } else {
+        "GetTextMetricsA"
+    };
+    invoke(m, metrics, &[a[0], p + 384])?;
+    Ok(Action::Callback {
+        addr: a[2],
+        args: [p, p + 384, 4, a[3]],
+        finish: |m, args, result| {
+            m.heap.free(args[0]);
+            Ok(result)
+        },
+    })
 }
 
 pub(super) fn invoke(m: &mut Machine, name: &str, a: &[u32]) -> Result<u32> {
@@ -325,17 +386,26 @@ pub(super) fn invoke(m: &mut Machine, name: &str, a: &[u32]) -> Result<u32> {
             }
             Ok(1)
         }
-        "DPtoLP" => {
+        "GetMapMode" | "SetMapMode" => {
+            g.dc(h)?;
+            Ok(u32::from(name == "GetMapMode" || a[1] == 1)) // MM_TEXT
+        }
+        "LPtoDP" | "DPtoLP" => {
             let dc = g.dc(h)?;
-            let dx = dc.win_org.0 - dc.vp_org.0;
-            let dy = dc.win_org.1 - dc.vp_org.1;
+            let (to, from) = if name == "LPtoDP" {
+                (dc.vp_org, dc.win_org)
+            } else {
+                (dc.win_org, dc.vp_org)
+            };
+            let dx = to.0.wrapping_sub(from.0);
+            let dy = to.1.wrapping_sub(from.1);
             let count = (a[2] as i32).max(0) as u32;
             for i in 0..count {
                 let p = a[1] + i * 8;
                 let x = m.memory.read_u32(p)? as i32;
                 let y = m.memory.read_u32(p + 4)? as i32;
-                m.memory.write_u32(p, (x + dx) as u32)?;
-                m.memory.write_u32(p + 4, (y + dy) as u32)?;
+                m.memory.write_u32(p, x.wrapping_add(dx) as u32)?;
+                m.memory.write_u32(p + 4, y.wrapping_add(dy) as u32)?;
             }
             Ok(1)
         }
@@ -344,10 +414,12 @@ pub(super) fn invoke(m: &mut Machine, name: &str, a: &[u32]) -> Result<u32> {
             let fh = g
                 .font(dc.font)
                 .map_or(13i32, |f| {
-                    i32::from_le_bytes(f[0..4].try_into().unwrap()).abs()
+                    i32::from_le_bytes(f[0..4].try_into().unwrap()).saturating_abs()
                 })
-                .clamp(6, 72);
-            let ascent = (fh * 4) / 5;
+                .clamp(6, 256);
+            let ascent = g
+                .private_face(dc.font)
+                .map_or((fh * 4) / 5, |(face, px)| ascent(face, px));
             let descent = fh - ascent;
             m.memory.bytes_mut(a[1], 56)?.fill(0);
             m.memory.write_u32(a[1], fh as u32)?; // tmHeight
@@ -451,25 +523,136 @@ pub(super) fn invoke(m: &mut Machine, name: &str, a: &[u32]) -> Result<u32> {
             m.memory.write_u32(a[3] + 4, height)?;
             Ok(1)
         }
-        "ExtTextOutW" => {
+        "GetCharABCWidthsA" | "GetCharABCWidthsW" => {
+            let dc = g.dc(h)?;
+            if a[2] < a[1] || a[2] > 65535 || a[3] == 0 {
+                return Ok(0);
+            }
+            let private = g.private_face(dc.font);
+            let cell = if private.is_none() {
+                g.rasterize.zip(g.font(dc.font)).map(|(render, log)| {
+                    let (height, bold) = font_style(log);
+                    (render("M", height, bold).len() / height as usize) as i32
+                })
+            } else {
+                None
+            };
+            let out = m.memory.bytes_mut(a[3], (a[2] - a[1] + 1) as usize * 12)?;
+            for (code, abc) in (a[1]..=a[2]).zip(out.as_chunks_mut::<12>().0) {
+                let c = char::from_u32(code).unwrap_or(char::REPLACEMENT_CHARACTER);
+                let (left, width, adv) = if let Some((f, height)) = private {
+                    let glyph = f.metrics(c, height as f32);
+                    (
+                        glyph.xmin,
+                        glyph.width as i32,
+                        glyph.advance_width.round() as i32,
+                    )
+                } else {
+                    let width = cell.unwrap_or_else(|| crate::classic::font::advance(c));
+                    (0, width, width)
+                };
+                abc[..4].copy_from_slice(&left.to_le_bytes());
+                abc[4..8].copy_from_slice(&width.to_le_bytes());
+                abc[8..].copy_from_slice(&(adv - left - width).to_le_bytes());
+            }
+            Ok(1)
+        }
+        "GetGlyphOutlineA" | "GetGlyphOutlineW" => {
+            let dc = g.dc(h)?;
+            let format = a[2] & !0x100; // GGO_UNHINTED
+            if !matches!(format, 0 | 4..=6)
+                || a[3] == 0
+                || a[6] == 0
+                || m.memory.bytes(a[6], 16)? != [0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0]
+            {
+                return Ok(u32::MAX);
+            }
+            let Some(c) = char::from_u32(a[1]) else {
+                return Ok(u32::MAX);
+            };
+            let (width, height, left, top, advance, pixels) =
+                if let Some((face, px)) = g.private_face(dc.font) {
+                    let gm = face.metrics(c, px as f32);
+                    if gm.width > 1024 || gm.height > 1024 || face.lookup_glyph_index(c) == 0 {
+                        return Ok(u32::MAX);
+                    }
+                    let baseline = ascent(face, px);
+                    let top = gm.ymin + gm.height as i32;
+                    let skip = (top - baseline).max(0) as usize;
+                    let bottom = (baseline - px as i32 - gm.ymin).max(0) as usize;
+                    let rows = gm.height.saturating_sub(skip + bottom);
+                    let start = skip.min(gm.height) * gm.width;
+                    let pixels = face.rasterize(c, px as f32).1;
+                    (
+                        gm.width,
+                        rows,
+                        gm.xmin,
+                        top.min(baseline),
+                        gm.advance_width.round() as i32,
+                        pixels[start..start + rows * gm.width].to_vec(),
+                    )
+                } else if let (Some(render), Some(log)) = (g.rasterize, g.font(dc.font)) {
+                    let (size, bold) = font_style(log);
+                    let pixels = render(&c.to_string(), size, bold);
+                    let width = pixels.len() / size as usize;
+                    (
+                        width,
+                        size as usize,
+                        0,
+                        (size * 4 / 5) as i32,
+                        width as i32,
+                        pixels,
+                    )
+                } else {
+                    return Ok(u32::MAX);
+                };
+            let stride = width.next_multiple_of(4);
+            let bytes = if format == 0 {
+                0
+            } else {
+                (stride * height) as u32
+            };
+            let metrics = m.memory.bytes_mut(a[3], 20)?;
+            for (dst, n) in metrics.as_chunks_mut::<4>().0.iter_mut().zip([
+                width as i32,
+                height as i32,
+                left,
+                top,
+                advance & 0xffff,
+            ]) {
+                dst.copy_from_slice(&n.to_le_bytes());
+            }
+            if bytes != 0 && a[4] != 0 && a[5] != 0 {
+                if a[4] < bytes {
+                    return Ok(u32::MAX);
+                }
+                let dst = m.memory.bytes_mut(a[5], bytes as usize)?;
+                dst.fill(0);
+                let scale = 1u32 << ((format - 3) * 2);
+                for (row, src) in dst.chunks_exact_mut(stride).zip(pixels.chunks_exact(width)) {
+                    for (v, alpha) in row.iter_mut().zip(src) {
+                        *v = ((u32::from(*alpha) * scale + 127) / 255) as u8;
+                    }
+                }
+            }
+            Ok(bytes)
+        }
+        "ExtTextOutA" | "ExtTextOutW" => {
             let dc = g.dc(h)?;
             if a[4] != 0 && a[3] & 2 != 0 {
                 let r = Rect::read(&m.memory, a[4])?;
                 g.paint(&mut m.memory, h)?.fill(r, dc.background);
             }
             if a[5] != 0 && a[6] > 0 {
-                let len = (a[6] as usize).min(65536);
-                let units = m
-                    .memory
-                    .bytes(a[5], len * 2)?
-                    .as_chunks::<2>()
-                    .0
-                    .iter()
-                    .map(|s| u16::from_le_bytes([s[0], s[1]]))
-                    .collect::<Vec<_>>();
-                let text = String::from_utf16_lossy(&units);
-                g.paint(&mut m.memory, h)?
-                    .label(a[1] as i32, a[2] as i32, &text, dc.text, false);
+                return invoke(
+                    m,
+                    if name.ends_with('W') {
+                        "TextOutW"
+                    } else {
+                        "TextOutA"
+                    },
+                    &[h, a[1], a[2], a[5], a[6]],
+                );
             }
             Ok(1)
         }
@@ -625,14 +808,21 @@ pub(super) fn invoke(m: &mut Machine, name: &str, a: &[u32]) -> Result<u32> {
                     .into_owned()
             };
             let bg = (dc.mode == 2).then_some(dc.background);
-            let (x, y) = (a[1] as i32, a[2] as i32);
+            let (x, y) = if dc.text_align & 1 != 0 {
+                let width = if let Some((font, height)) = g.private_face(dc.font) {
+                    advance(font, height, &text) as i32
+                } else {
+                    crate::classic::font::measure(&text)
+                };
+                g.dcs.get_mut(&h).unwrap().pos.0 = dc.pos.0.saturating_add(width);
+                dc.pos
+            } else {
+                (a[1] as i32, a[2] as i32)
+            };
             let fixed = dc.font == g.stock(16)? || dc.font == g.stock(10)?;
             if dc.font >= 0x41000000 && !text.is_empty() {
                 if let Some(font) = g.font(dc.font) {
-                    let height = i32::from_le_bytes(font[..4].try_into().unwrap())
-                        .unsigned_abs()
-                        .clamp(1, 256);
-                    let bold = i32::from_le_bytes(font[16..20].try_into().unwrap()) >= 600;
+                    let (height, bold) = font_style(font);
                     let mask = g
                         .private_face(dc.font)
                         .and_then(|(face, size)| font_mask(face, size, &text))
@@ -661,9 +851,11 @@ pub(super) fn invoke(m: &mut Machine, name: &str, a: &[u32]) -> Result<u32> {
             }
             Ok(1)
         }
-        "SetTextColor" | "SetBkColor" | "SetBkMode" => {
+        "GetTextAlign" => Ok(g.dc(h)?.text_align),
+        "SetTextAlign" | "SetTextColor" | "SetBkColor" | "SetBkMode" => {
             let dc = g.dcs.get_mut(&h).ok_or("invalid HDC")?;
             let field = match name {
+                "SetTextAlign" => &mut dc.text_align,
                 "SetTextColor" => &mut dc.text,
                 "SetBkColor" => &mut dc.background,
                 _ if matches!(a[1], 1 | 2) => &mut dc.mode,
@@ -698,7 +890,7 @@ pub(super) fn invoke(m: &mut Machine, name: &str, a: &[u32]) -> Result<u32> {
                 crate::win::copy_a(m, face, a[2], a[1])
             }
         }
-        "EnumFontsA" | "EnumFontsW" | "EnumFontFamiliesExA" | "EnumFontFamiliesExW" => Ok(1),
+        "EnumFontsA" | "EnumFontsW" => Ok(1),
         "TranslateCharsetInfo" => {
             let (src, out, flags) = (a[0], a[1], a[2]);
             if out == 0 {

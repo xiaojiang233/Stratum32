@@ -6,6 +6,26 @@ fn is_xmm(r: Register) -> bool {
     (Register::XMM0..=Register::XMM7).contains(&r)
 }
 
+// RCP and RSQRT ignore MXCSR rounding, treat subnormals as signed zero
+// and may return an approximation. Use f32 precision for normal operands.
+fn reciprocal(x: f32, sqrt: bool) -> f32 {
+    if x.is_nan() {
+        return f32::from_bits(x.to_bits() | 0x0040_0000);
+    }
+    if x == 0.0 || x.is_subnormal() {
+        return f32::INFINITY.copysign(x);
+    }
+    if sqrt && x < 0.0 {
+        return f32::from_bits(0xffc0_0000);
+    }
+    let y = if sqrt { x.sqrt() } else { x }.recip();
+    if y.is_subnormal() {
+        0.0_f32.copysign(y)
+    } else {
+        y
+    }
+}
+
 fn f32_lanes(x: u128) -> [f32; 4] {
     std::array::from_fn(|k| f32::from_bits((x >> (k * 32)) as u32))
 }
@@ -240,6 +260,10 @@ impl Cpu {
             Subss => pack_f32([af[0] - bf[0], af[1], af[2], af[3]]),
             Mulss => pack_f32([af[0] * bf[0], af[1], af[2], af[3]]),
             Divss => pack_f32([af[0] / bf[0], af[1], af[2], af[3]]),
+            Rcpss | Rsqrtss => {
+                (a & !0xffff_ffffu128) | reciprocal(bf[0], op == Rsqrtss).to_bits() as u128
+            }
+            Rcpps | Rsqrtps => pack_f32(bf.map(|x| reciprocal(x, op == Rsqrtps))),
             Sqrtss => pack_f32([bf[0].sqrt(), af[1], af[2], af[3]]),
             Minss => pack_f32([
                 if af[0] < bf[0] { af[0] } else { bf[0] },
@@ -441,6 +465,41 @@ impl Cpu {
 mod tests {
     use super::*;
     use crate::memory::{EXEC, PAGE, RW};
+
+    #[test]
+    fn reciprocal_lanes_keep_scalar_upper_bits_and_fault_before_writing() {
+        let mut mem = Memory::new(3 * PAGE as usize).unwrap();
+        mem.protect(0, PAGE, RW | EXEC).unwrap();
+        mem.write(
+            0,
+            &[
+                0xf3, 0x0f, 0x52, 0xc3, 0x0f, 0x52, 0xc3, 0x0f, 0x53, 0xc3, 0xf3, 0x0f, 0x53, 0x02,
+            ],
+        )
+        .unwrap();
+        let mut cpu = Cpu::default();
+        cpu.xmm[0] = u128::MAX;
+        cpu.xmm[3] = pack_f32([4., -0., -1., f32::from_bits(1)]);
+        let mut backend = BlockInterpreter::default();
+        backend.step(&mut cpu, &mut mem).unwrap();
+        assert_eq!(cpu.xmm[0] >> 32, u128::MAX >> 32);
+        assert_eq!(f32_lanes(cpu.xmm[0])[0], 0.5);
+        backend.step(&mut cpu, &mut mem).unwrap();
+        assert_eq!(
+            u32_lanes(cpu.xmm[0]),
+            [0x3f000000, 0xff800000, 0xffc00000, 0x7f800000]
+        );
+        backend.step(&mut cpu, &mut mem).unwrap();
+        assert_eq!(
+            f32_lanes(cpu.xmm[0]),
+            [0.25, f32::NEG_INFINITY, -1., f32::INFINITY]
+        );
+        cpu.regs[EDX] = PAGE;
+        let before = cpu.xmm;
+        assert!(backend.step(&mut cpu, &mut mem).is_err());
+        assert_eq!(cpu.eip, 10);
+        assert_eq!(cpu.xmm, before);
+    }
 
     #[test]
     fn sse2_packed_shifts_lane_access_and_fault_retry() {

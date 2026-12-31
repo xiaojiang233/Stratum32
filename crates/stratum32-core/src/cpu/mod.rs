@@ -277,7 +277,8 @@ impl Cpu {
             return Ok(());
         }
         match op {
-            Nop => {}
+            // Cache prefetches are hints and do not fault on unmapped pages.
+            Nop | Pause | Prefetcht0 | Prefetcht1 | Prefetcht2 | Prefetchnta => {}
             Rol | Ror => {
                 let w = width(i, 0)?;
                 let bits = w as u32 * 8;
@@ -656,15 +657,16 @@ impl Cpu {
             Wait => self.float(mem, i)?,
             Movss | Movsd | Movaps | Movups | Movapd | Movupd | Movdqa | Movdqu | Movlps
             | Movhps | Movlpd | Movhpd | Movhlps | Movlhps | Movmskps | Movmskpd | Addss
-            | Subss | Mulss | Divss | Sqrtss | Minss | Maxss | Addsd | Subsd | Mulsd | Divsd
-            | Sqrtsd | Minsd | Maxsd | Addps | Subps | Mulps | Divps | Sqrtps | Minps | Maxps
-            | Addpd | Subpd | Mulpd | Divpd | Sqrtpd | Minpd | Maxpd | Xorps | Xorpd | Andps
-            | Andpd | Andnps | Andnpd | Orps | Orpd | Comiss | Ucomiss | Comisd | Ucomisd
-            | Cmpss | Cmpsd | Cmpps | Cmppd | Cvtsi2ss | Cvtsi2sd | Cvtss2si | Cvttss2si
-            | Cvtsd2si | Cvttsd2si | Cvtss2sd | Cvtsd2ss | Cvtps2pd | Cvtpd2ps | Cvtdq2pd
-            | Cvtdq2ps | Cvtpd2dq | Cvttpd2dq | Cvtps2dq | Cvttps2dq | Shufps | Shufpd
-            | Unpcklps | Unpckhps | Unpcklpd | Unpckhpd | Pshufd | Pshuflw | Pshufhw | Pmovmskb
-            | Stmxcsr | Ldmxcsr | Pslldq | Psrldq | Punpcklqdq | Punpckhqdq => self.sse(mem, i)?,
+            | Subss | Mulss | Divss | Sqrtss | Rsqrtss | Rcpss | Rsqrtps | Rcpps | Minss
+            | Maxss | Addsd | Subsd | Mulsd | Divsd | Sqrtsd | Minsd | Maxsd | Addps | Subps
+            | Mulps | Divps | Sqrtps | Minps | Maxps | Addpd | Subpd | Mulpd | Divpd | Sqrtpd
+            | Minpd | Maxpd | Xorps | Xorpd | Andps | Andpd | Andnps | Andnpd | Orps | Orpd
+            | Comiss | Ucomiss | Comisd | Ucomisd | Cmpss | Cmpsd | Cmpps | Cmppd | Cvtsi2ss
+            | Cvtsi2sd | Cvtss2si | Cvttss2si | Cvtsd2si | Cvttsd2si | Cvtss2sd | Cvtsd2ss
+            | Cvtps2pd | Cvtpd2ps | Cvtdq2pd | Cvtdq2ps | Cvtpd2dq | Cvttpd2dq | Cvtps2dq
+            | Cvttps2dq | Shufps | Shufpd | Unpcklps | Unpckhps | Unpcklpd | Unpckhpd | Pshufd
+            | Pshuflw | Pshufhw | Pmovmskb | Stmxcsr | Ldmxcsr | Pslldq | Psrldq | Punpcklqdq
+            | Punpckhqdq => self.sse(mem, i)?,
             Movq | Movd | Emms | Pextrw | Pinsrw | Pand | Pandn | Por | Pxor | Paddb | Psubb
             | Paddsb | Psubsb | Paddusb | Psubusb | Paddw | Psubw | Paddsw | Psubsw | Paddusw
             | Psubusw | Paddd | Psubd | Paddq | Psubq | Pmullw | Pmulhw | Pmulhuw | Pmaddwd

@@ -23,7 +23,7 @@ pub(crate) struct Render {
     pub(super) batch: Option<(usize, usize)>,
     pub enabled: bool,
     root: u32,
-    device: u32,
+    pub(super) device: u32,
     pub width: u32,
     pub height: u32,
     states: BTreeMap<u32, u32>,
@@ -54,6 +54,10 @@ pub(super) struct Stream {
     pub stride: u32,
 }
 impl Render {
+    pub(super) fn can_sync(&self) -> bool {
+        self.enabled && self.reader.is_some()
+    }
+
     // Readback is a synchronization point. Submit earlier draws before
     // returning pixels to the guest, even if it hasn't presented yet.
     pub(super) fn read_pixels(&mut self, id: u32, area: [u32; 4]) -> Option<Vec<u8>> {

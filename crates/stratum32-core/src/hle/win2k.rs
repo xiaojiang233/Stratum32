@@ -159,6 +159,7 @@ pub(crate) fn argc(n: &str) -> Option<u32> {
         | "SetPriorityClass"
         | "GetExitCodeProcess"
         | "GetExitCodeThread"
+        | "TerminateThread"
         | "GetLogicalDriveStringsA"
         | "GetLogicalDriveStringsW"
         | "GetFileInformationByHandle"

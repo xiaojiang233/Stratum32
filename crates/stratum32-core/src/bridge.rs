@@ -112,6 +112,7 @@ pub(crate) enum Action {
     Raise,
     Unwind,
     Wait,
+    WaitCriticalSection(u32),
     Block {
         handles: Vec<u32>,
         msg_queue: bool,
@@ -332,6 +333,9 @@ impl Machine {
             Action::Return(value) => self.complete_call(call, value),
             // Retry the same thunk with its original arguments once a message matches.
             Action::Wait => self.state = State::Yield(Yield::Message),
+            Action::WaitCriticalSection(ptr) => {
+                self.block_current(call, crate::thread::WaitKind::CriticalSection(ptr));
+            }
             Action::Block {
                 handles,
                 msg_queue,

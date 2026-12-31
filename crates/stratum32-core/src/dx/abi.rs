@@ -5,6 +5,7 @@ pub(super) enum Interface {
     D3d9,
     D3d9Ex,
     Device9Ex,
+    Query9,
     Declaration9,
     VertexShader9,
     PixelShader9,
@@ -39,6 +40,7 @@ impl Interface {
         match self {
             D3d9Ex => "IDirect3D9Ex",
             Device9Ex => "IDirect3DDevice9Ex",
+            Query9 => "IDirect3DQuery9",
             Declaration9 => "IDirect3DVertexDeclaration9",
             VertexShader9 => "IDirect3DVertexShader9",
             PixelShader9 => "IDirect3DPixelShader9",
@@ -71,6 +73,16 @@ impl Interface {
     }
     pub fn methods(self) -> &'static [(&'static str, u32)] {
         match self {
+            Query9 => &[
+                ("QueryInterface", 3),
+                ("AddRef", 1),
+                ("Release", 1),
+                ("GetDevice", 2),
+                ("GetType", 1),
+                ("GetDataSize", 1),
+                ("Issue", 2),
+                ("GetData", 4),
+            ],
             Declaration9 => &[
                 ("QueryInterface", 3),
                 ("AddRef", 1),
@@ -762,9 +774,9 @@ impl Interface {
             Input | InputDevice => "dinput8.dll",
             Sound | Buffer | Notify => "dsound.dll",
             Draw1 | Draw | DdSurface | DdPalette | DdClipper => "ddraw.dll",
-            Declaration9 | VertexShader9 | PixelShader9 | D3d9Ex | Device9Ex | D3d9 | Device9
-            | Texture9 | CubeTexture9 | VolumeTexture9 | Volume9 | Surface9 | Vertices9
-            | Indices9 => "d3d9.dll",
+            Query9 | Declaration9 | VertexShader9 | PixelShader9 | D3d9Ex | Device9Ex | D3d9
+            | Device9 | Texture9 | CubeTexture9 | VolumeTexture9 | Volume9 | Surface9
+            | Vertices9 | Indices9 => "d3d9.dll",
             _ => "d3d8.dll",
         }
     }
@@ -772,6 +784,7 @@ impl Interface {
         Some(match n {
             "IDirect3D9Ex" => D3d9Ex,
             "IDirect3DDevice9Ex" => Device9Ex,
+            "IDirect3DQuery9" => Query9,
             "IDirect3DVertexDeclaration9" => Declaration9,
             "IDirect3DVertexShader9" => VertexShader9,
             "IDirect3DPixelShader9" => PixelShader9,

@@ -297,6 +297,39 @@ fn thread_priority_tracks_real_and_pseudo_handles_independently() {
 }
 
 #[test]
+fn terminate_thread_signals_handles_and_preserves_the_exit_code() {
+    let mut m = machine();
+    let worker = call(&mut m, "CreateThread", &[0, 0, 0x401000, 0, 4, BUF]);
+    assert_ne!(worker, 0);
+    assert_eq!(call(&mut m, "WaitForSingleObject", &[worker, 0]), 258);
+    assert_eq!(call(&mut m, "TerminateThread", &[worker, 77]), 1);
+    assert_eq!(call(&mut m, "WaitForSingleObject", &[worker, 0]), 0);
+    assert_eq!(call(&mut m, "TerminateThread", &[worker, 99]), 1);
+    assert_eq!(call(&mut m, "GetExitCodeThread", &[worker, BUF]), 1);
+    assert_eq!(m.memory.read_u32(BUF).unwrap(), 77);
+    assert!(!m.switch_to_runnable().unwrap());
+    assert_eq!(call(&mut m, "CloseHandle", &[worker]), 1);
+    assert_eq!(call(&mut m, "TerminateThread", &[worker, 0]), 0);
+    assert_eq!(call(&mut m, "GetLastError", &[]), 6);
+}
+
+#[test]
+fn terminate_current_worker_cannot_resume_its_caller() {
+    let mut m = machine();
+    let worker = call(&mut m, "CreateThread", &[0, 0, 0x401000, 0, 0, BUF]);
+    assert!(m.switch_to_runnable().unwrap());
+    for arg in [42, THREAD, 0xdeadbeef] {
+        m.cpu.push(&mut m.memory, arg).unwrap();
+    }
+    m.cpu.eip = m.imports.bind("kernel32.dll", "TerminateThread").unwrap();
+    m.step().unwrap();
+    assert_eq!(m.sched.active_tid, crate::thread::MAIN_TID);
+    assert_eq!(m.cpu.eip, 0x1234);
+    assert_eq!(call(&mut m, "GetExitCodeThread", &[worker, BUF]), 1);
+    assert_eq!(m.memory.read_u32(BUF).unwrap(), 42);
+}
+
+#[test]
 fn suspend_count_controls_scheduling_and_preserves_context() {
     use crate::thread::MAIN_TID;
     let mut m = machine();

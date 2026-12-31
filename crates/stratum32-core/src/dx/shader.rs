@@ -90,7 +90,7 @@ pub(super) fn invoke(m: &mut Machine, kind: Interface, n: &str, a: &[u32]) -> Re
                 return Ok(INVALID);
             }
             m.memory.write_u32(a[2], 0)?;
-            if m.dx.render.shaders.objects.len() >= 256 {
+            if m.dx.render.shaders.objects.len() >= 4096 {
                 return Ok(0x8007000e);
             }
             let Some(shader) = translate(m, a[1], stage) else {

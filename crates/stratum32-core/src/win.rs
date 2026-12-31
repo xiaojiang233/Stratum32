@@ -1,4 +1,4 @@
-//! Single-threaded Win32 process services used by the MS runtime.
+//! Win32 process services used by the MS runtime.
 use crate::{vfs::Handle, Machine, Result};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -244,6 +244,7 @@ pub fn argc(n: &str) -> Option<u32> {
         | "InitializeCriticalSection"
         | "DeleteCriticalSection"
         | "EnterCriticalSection"
+        | "TryEnterCriticalSection"
         | "LeaveCriticalSection"
         | "FreeEnvironmentStringsW"
         | "FreeEnvironmentStringsA"
@@ -579,16 +580,21 @@ pub fn invoke(m: &mut Machine, n: &str, a: &[u32]) -> Result<u32> {
             mem.write_u32(h + 20, a[1])?;
             1
         }
-        "EnterCriticalSection" | "LeaveCriticalSection" => {
+        "TryEnterCriticalSection" => {
+            m.acquire_critical_section(h, m.sched.active_tid, false)? as u32
+        }
+        "LeaveCriticalSection" => {
+            mem.check_write(h, 16)?;
             let depth = mem.read_u32(h + 8)?;
-            let depth = if n.starts_with("Enter") {
-                depth + 1
-            } else {
-                depth.saturating_sub(1)
-            };
-            mem.write_u32(h + 4, depth.wrapping_sub(1))?;
-            mem.write_u32(h + 8, depth)?;
-            mem.write_u32(h + 12, (depth != 0) as u32)?;
+            if depth != 0 && mem.read_u32(h + 12)? == m.sched.active_tid {
+                let count = mem.read_u32(h + 4)?;
+                mem.write_u32(h + 4, count.wrapping_sub(1))?;
+                mem.write_u32(h + 8, depth - 1)?;
+                if depth == 1 {
+                    mem.write_u32(h + 12, 0)?;
+                    m.sched.dirty |= count != 0;
+                }
+            }
             0
         }
         "GetEnvironmentStringsW" | "GetEnvironmentStringsA" | "GetEnvironmentStrings" => {

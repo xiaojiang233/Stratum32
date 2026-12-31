@@ -1152,6 +1152,51 @@ fn enum_windows_includes_owned_windows_and_stops_on_false() {
 }
 
 #[test]
+fn font_enumeration_calls_guest_and_gray_glyphs_have_padded_rows() {
+    let mut m = machine();
+    let dc = gdi(&mut m, "CreateCompatibleDC", &[0]);
+    let proc = call(&mut m, "VirtualAlloc", &[0, 4096, 0x3000, 0x40]);
+    // Return the first byte of lfFaceName plus the guest's lParam.
+    m.memory
+        .write(
+            proc,
+            &[
+                0x8b, 0x44, 0x24, 4, 0x0f, 0xb6, 0x40, 28, 0x03, 0x44, 0x24, 16, 0xc2, 16, 0,
+            ],
+        )
+        .unwrap();
+    m.memory.write_u32(DATA, 12).unwrap();
+    m.memory.write(DATA + 28, b"Test\0").unwrap();
+    assert_eq!(
+        gdi(&mut m, "EnumFontFamiliesExA", &[dc, DATA, proc, 5, 0]),
+        u32::from(b'T') + 5
+    );
+    let font = gdi(&mut m, "CreateFontIndirectA", &[DATA]);
+    gdi(&mut m, "SelectObject", &[dc, font]);
+    m.set_font_renderer(|_, height, _| [0, 128, 255].repeat(height as usize));
+    assert_eq!(gdi(&mut m, "GetCharABCWidthsW", &[dc, 65, 65, MSG]), 1);
+    assert_eq!(m.memory.read_u32(MSG + 4).unwrap(), 3);
+    m.memory.write_u32(PS, 1 << 16).unwrap();
+    m.memory.write_u32(PS + 12, 1 << 16).unwrap();
+    assert_eq!(
+        gdi(&mut m, "GetGlyphOutlineA", &[dc, 65, 6, MSG, 0, 0, PS]),
+        48
+    );
+    assert_eq!(m.memory.read_u32(MSG + 4).unwrap(), 12);
+    m.memory.write_u32(TEXT, 0xaabbccdd).unwrap();
+    assert_eq!(
+        gdi(&mut m, "GetGlyphOutlineA", &[dc, 65, 6, MSG, 47, TEXT, PS]),
+        u32::MAX
+    );
+    assert_eq!(m.memory.read_u32(TEXT).unwrap(), 0xaabbccdd);
+    assert_eq!(
+        gdi(&mut m, "GetGlyphOutlineA", &[dc, 65, 6, MSG, 48, TEXT, PS]),
+        48
+    );
+    assert_eq!(m.memory.bytes(TEXT, 48).unwrap(), [0, 32, 64, 0].repeat(12));
+}
+
+#[test]
 fn font_resource_probes_reject_missing_and_invalid_guest_files() {
     let mut m = machine();
     m.memory.write(DATA, b"C:/test.ttf\0").unwrap();

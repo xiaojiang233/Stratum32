@@ -191,6 +191,36 @@ pub(crate) fn invoke(m: &mut Machine, s: &Symbol, args: &[u32]) -> Result<Action
         {
             Ok(Action::ExitThread(args[0]))
         }
+        "kernel32.dll" if s.name == "TerminateThread" => {
+            let tid = if args[0] == 0xffff_fffe {
+                m.sched.active_tid
+            } else if let Some(&crate::vfs::Handle::Thread(id)) = m.handles.table.get(&args[0]) {
+                id
+            } else {
+                return crate::win::fail(m, 6, 0).map(Action::Return);
+            };
+            if tid == m.sched.active_tid {
+                return Ok(Action::ExitThread(args[1]));
+            }
+            let Some(thread) = m.sched.threads.get(&tid) else {
+                return crate::win::fail(m, 6, 0).map(Action::Return);
+            };
+            if thread.exited.is_none() {
+                m.finish_thread(tid, args[1]);
+            }
+            Ok(Action::Return(1))
+        }
+        "kernel32.dll" if s.name == "EnterCriticalSection" => {
+            let ptr = args[0];
+            if m.acquire_critical_section(ptr, m.sched.active_tid, false)? {
+                Ok(Action::Return(0))
+            } else {
+                // Win2000 LockCount includes each queued waiter exactly once.
+                let count = m.memory.read_u32(ptr + 4)?;
+                m.memory.write_u32(ptr + 4, count.wrapping_add(1))?;
+                Ok(Action::WaitCriticalSection(ptr))
+            }
+        }
         "kernel32.dll" if s.name == "RaiseException" => Ok(Action::Raise),
         "kernel32.dll" if s.name == "RtlUnwind" => Ok(Action::Unwind),
         "kernel32.dll" if s.name == "Sleep" && !m.sched.threads.is_empty() && args[0] > 0 => {
@@ -279,6 +309,14 @@ pub(crate) fn invoke(m: &mut Machine, s: &Symbol, args: &[u32]) -> Result<Action
         "wininet.dll" => wininet::invoke(m, &s.name, args),
         "winmm.dll" if s.name.starts_with("midiOut") => winmm::midi::invoke(m, &s.name, args),
         "winmm.dll" => winmm::invoke(m, &s.name, args).map(Action::Return),
+        "gdi32.dll"
+            if matches!(
+                s.name.as_str(),
+                "EnumFontFamiliesExA" | "EnumFontFamiliesExW"
+            ) =>
+        {
+            gdi32::enum_family(m, &s.name, args)
+        }
         "gdi32.dll" => gdi32::invoke(m, &s.name, args).map(Action::Return),
         "msvcrt.dll" => msvcrt::invoke(m, &s.name, args),
         "comctl32.dll" => shell::comctl_invoke(m, &s.name, args).map(Action::Return),
