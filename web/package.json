@@ -14,6 +14,7 @@
     "test:jit": "node scripts/jit.mjs",
     "bench:jit": "node scripts/jit.mjs --bench",
     "bench:pe": "node scripts/bench-pe.mjs",
+    "bench:hl2": "node scripts/bench-hl2.mjs",
     "bench:th06": "node scripts/bench-th06.mjs",
     "bench:th06:fps": "node scripts/bench-th06-fps.mjs",
     "test:game": "node scripts/game.mjs",

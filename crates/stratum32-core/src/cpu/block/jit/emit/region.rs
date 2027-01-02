@@ -136,17 +136,28 @@ fn edge(i: &mut InstructionSink, nodes: &[Node], from: usize, target: u32, neste
 
 pub(super) fn emit(f: &mut Function, decoder: &BlockInterpreter, root: usize) -> Option<bool> {
     let nodes = collect(decoder, root);
-    // A large, frequently called subroutine can amortize the host
-    // crossing even without a back edge to the entry.
+    // For acyclic routines only count the linear prefix. Mutually exclusive
+    // paths or predicted callees do not amortize the host transition.
     let entry = nodes[0].start();
     let cycle = nodes.iter().any(|n| n.targets().contains(&Some(entry)));
-    if !cycle
-        && (nodes.iter().map(|n| n.ops.len()).sum::<usize>() < 96
+    if !cycle {
+        let mut straight = 0;
+        for node in &nodes {
+            straight += node.ops.len();
+            if !matches!(
+                node.block.ops.get(node.ops.len()).map(|op| op.k),
+                Some(Kind::BlockEnd)
+            ) {
+                break;
+            }
+        }
+        if straight < 96
             || !nodes
                 .iter()
-                .any(|n| matches!(n.ops.last().unwrap().k, Kind::Ret)))
-    {
-        return None;
+                .any(|n| matches!(n.ops.last().unwrap().k, Kind::Ret))
+        {
+            return None;
+        }
     }
     let has_x87 = nodes.iter().any(|n| n.ops.iter().any(x87::supports));
     if has_x87 {

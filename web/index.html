@@ -14,6 +14,20 @@
         <span class="subtitle">Win32 Emulator</span>
         <span class="spacer"></span>
         <span id="engine" class="indicator">Loading WASM</span>
+        <div class="ram">
+          <label for="memory-mib">RAM</label>
+          <select id="memory-mib" aria-describedby="memory-state"
+            title="Guest memory per process. Auto uses 64 MiB for files and 512 MiB for folders.">
+            <option value="">Auto</option>
+            <option value="64">64 MiB</option>
+            <option value="128">128 MiB</option>
+            <option value="256">256 MiB</option>
+            <option value="512">512 MiB</option>
+            <option value="768">768 MiB</option>
+            <option value="1024">1 GiB</option>
+          </select>
+          <small id="memory-state" role="status"></small>
+        </div>
         <label class="toggle" title="Experimental x86 to WebAssembly JIT. Switch off to use the block interpreter.">
           JIT<input type="checkbox" id="jit" role="switch" />
         </label>
@@ -38,13 +52,6 @@
           </button>
           <div id="files" popover>
             <h3>Program settings</h3>
-            <label class="net-label" for="memory-mib">Guest memory · apply with Reset</label>
-            <select id="memory-mib">
-              <option value="">Auto · 64 MiB / folder 512 MiB</option>
-              <option value="64">64 MiB</option><option value="128">128 MiB</option>
-              <option value="256">256 MiB</option><option value="512">512 MiB</option>
-              <option value="768">768 MiB</option><option value="1024">1 GiB</option>
-            </select>
             <label class="net-label" for="launch-args">Launch arguments · apply with Reset</label>
             <div class="launch-row">
               <input id="launch-args" type="text" placeholder="-game valve -windowed" maxlength="2048"
@@ -187,6 +194,7 @@
           选择，然后点击 Run。默认离线。点击文件名，输入一个 HTTPS 站点并按回车，可允许当前程序向该站点发送 GET。勾选 Full network access 后，程序及子进程可向任意 HTTP(S) 站点发送请求，包括局域网地址和文件上传，仍受浏览器限制。只给可信程序授权。清空站点或关闭全访问即可断网。Reset 会应用启动参数和内存设置，并清除授权。自动模式为单文件分配 64 MiB，为目录程序分配 512 MiB。若需提前设置，打开目录前取消 Run after opening a folder EXE。
         </p>
         <p>
+          顶栏 RAM 可设置每个进程的内存容量，点 Reset 或重新加载程序后生效。浏览器会记住已应用的设置。
           顶栏的 JIT 开关可在运行中切换 CPU 后端，保留程序进度。开启后会尝试将热点循环编译为
           WebAssembly，关闭后使用基本块解释器。部分程序开启后可能更慢。
         </p>

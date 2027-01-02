@@ -103,7 +103,7 @@ fn check(i: &mut InstructionSink, width: usize, write: bool, ip: u32, retired: u
         .i32_gt_u()
         .i32_or()
         .if_(Empty);
-    // Only a demand-paged call can populate an empty slot. The host
+    // Only a demand-paged call can populate or widen a slot. The host
     // rejects collisions, crossing operands, and insufficient permissions.
     i.local_get(ADDR)
         .i32_const(width as i32)
@@ -118,7 +118,12 @@ fn check(i: &mut InstructionSink, width: usize, write: bool, ip: u32, retired: u
         .local_set(MISS);
     side_exit(i, ip, retired, exit + 1);
     i.end();
-    i.local_get(ADDR).i32_const(4095).i32_and().local_set(LHS);
+    // A refill can map a tile starting partway through the guest page.
+    i.local_get(ADDR)
+        .local_get(SLOT)
+        .i32_load(field(0))
+        .i32_sub()
+        .local_set(LHS);
     i.end();
 
     if write {

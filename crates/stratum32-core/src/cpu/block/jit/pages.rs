@@ -234,17 +234,29 @@ impl Pages {
         data: &[u8],
         header: &[u32; HEADER],
     ) -> crate::Result<()> {
-        if header[DIRTY] != 0 {
-            let used = header[DEMAND_BYTES] as usize / PAGE as usize;
-            for (&base, bytes) in header[TABLE..]
-                .iter()
-                .take(used)
-                .zip(data.as_chunks::<{ PAGE as usize }>().0)
+        let count = header[DIRTY] as usize;
+        if count > data.len() / PAGE as usize {
+            return Err("invalid JIT dirty count".into());
+        }
+        let mut offset = 0;
+        for pair in header[TABLE..].chunks_exact(2).take(count) {
+            let (base, size) = (pair[0], pair[1]);
+            if !matches!(size, TILE | PAGE)
+                || base & (size - 1) != 0
+                || !mem.page_flags(base).is_some_and(|f| f & (RW | EXEC) == RW)
             {
-                if base & 1 != 0 {
-                    mem.write(base & !1, bytes)?;
-                }
+                return Err("invalid JIT dirty range".into());
             }
+            offset += size as usize;
+        }
+        if offset > data.len() {
+            return Err("invalid JIT dirty size".into());
+        }
+        let mut offset = 0;
+        for pair in header[TABLE..].chunks_exact(2).take(count) {
+            let end = offset + pair[1] as usize;
+            mem.write(pair[0], &data[offset..end])?;
+            offset = end;
         }
         Ok(())
     }

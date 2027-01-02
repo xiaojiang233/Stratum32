@@ -31,7 +31,7 @@ function state(vm) {
   return { regs: [...vm.registers()], steps: vm.steps, exit: vm.exit_code };
 }
 
-function compare(code, budgets, { writable = false, failures = 0, memory = false, links = false, minAccesses = 0, minX87 = 0, minRetired = 0, cooldown = false } = {}) {
+function compare(code, budgets, { writable = false, failures = 0, memory = false, links = false, minAccesses = 0, minX87 = 0, minRetired = 0, maxStaged = Infinity, cooldown = false } = {}) {
   const ref = machine(code, 'interpreter', writable);
   const jit = machine(code, 'jit', writable);
   try {
@@ -47,13 +47,14 @@ function compare(code, budgets, { writable = false, failures = 0, memory = false
       }
       assert.deepEqual(state(jit), state(ref), 'budget ' + n + ' code ' + Buffer.from(code).toString('hex'));
     }
-    const [compiled, retired, errors, accesses, edges] = jit.jit_stats();
+    const [compiled, retired, errors, accesses, edges, , , staged, cooldowns, fp] = jit.jit_stats();
     assert.equal(errors, failures);
-    if (cooldown) assert.ok(jit.jit_stats()[8] > 0, 'expected repeated short exits to cool down');
+    assert.ok(staged <= maxStaged, 'excess JIT staging: ' + staged);
+    if (cooldown) assert.ok(cooldowns > 0, 'expected repeated short exits to cool down');
     assert.ok(retired >= minRetired, 'JIT retired only ' + retired + ' of ' + jit.steps);
     if (!failures) assert.ok(compiled && retired, 'did not execute generated Wasm');
     if (memory) assert.ok(accesses > 0, 'no compiled memory operations');
-    if (minX87) assert.ok(jit.jit_stats()[9] >= minX87, "insufficient compiled x87 instructions");
+    if (minX87) assert.ok(fp >= minX87, "insufficient compiled x87 instructions");
     assert.ok(accesses >= minAccesses, 'only ' + accesses + ' compiled accesses, expected >= ' + minAccesses);
     if (links) assert.ok(edges > 0, 'no direct transfers between distinct Wasm blocks');
     return state(jit);
@@ -460,7 +461,17 @@ function records(stride, body = [0xff, 7, 3, 0x17]) {
       ...le32(stride < 0 ? base : end)], stride < 0 ? 0x73 : 0x72)]);
 }
 
+// XCHG ends each compiled scan. The next scan refills the same pages.
+const burst = (pages, stride) => loop([0x92, 0xbf, ...le32(0x3f10000),
+  ...loop([0xff, 7, 3, 0x17, 0x81, 0xc7, ...le32(stride),
+    0x81, 0xff, ...le32(0x3f10000 + pages * 4096)], 0x72)]);
+const shortScan = burst(12, 1024);
+
 function scanRegression() {
+  compare(burst(4, 256), Array(16).fill(16384), { memory: true, minRetired: 240000 });
+  compare(shortScan, Array(16).fill(16384), {
+    memory: true, cooldown: true, maxStaged: 4 * 1024 * 1024,
+  });
   for (const [stride, body] of [[64], [256], [-256], [1476], [256, mixed]]) {
     const code = records(stride, body);
     const jit = machine(code, 'jit'), ref = machine(code, 'interpreter');
@@ -612,6 +623,18 @@ function callRegions() {
   const acyclic = n => [...loop([0x92, 0xe8, ...le32(2)]), ...Array(n).fill(0x40), 0xc3];
   compare(acyclic(120), [16000, 1, 64, 57], { links: true, minRetired: 960, cooldown: true });
   compare(acyclic(192), [16000, 1, 64, 57], { links: true, minRetired: 9500 });
+  // Mutually exclusive short return paths must not inflate the hot prefix.
+  const fork = [...loop([0x92, 0xe8, ...le32(2)]), 0x43, 0xf6, 0xc3, 1, 0x74, 61,
+    ...Array(60).fill(0x40), 0xc3, ...Array(60).fill(0x48), 0xc3];
+  const ref = machine(fork, 'interpreter'), jit = machine(fork, 'jit');
+  try {
+    for (const vm of [ref, jit]) vm.run_slice(16384);
+    assert.deepEqual(state(jit), state(ref));
+    assert.equal(jit.jit_stats()[0], 0);
+  } finally {
+    ref.free();
+    jit.free();
+  }
   // Direct subroutine uses a frame pointer, PUSH [esp], LEAVE and RET.
   compare([...loop([0xe8, ...le32(2)]), 0x55, 0x89, 0xe5, 0xff, 0x34, 0x24, 0x58, 0xc9, 0xc3],
     cuts, {links:true, memory:true, minRetired:4200});
@@ -707,6 +730,35 @@ function demandPaging() {
   }
 }
 
+// A tile upgrade must preserve writes from the same transaction.
+function demandExpansion() {
+  const original = WebAssembly.Instance;
+  let promotions = 0;
+  try {
+    WebAssembly.Instance = function (module, { env }) {
+      const pages = new Set();
+      const { run } = new original(module, { env: { ...env, refill(addr, width, write) {
+        const ok = env.refill(addr, width, write);
+        if (ok && pages.has(addr >>> 12)) promotions++;
+        if (ok) pages.add(addr >>> 12);
+        return ok;
+      } } }).exports;
+      return { exports: { run(n) { pages.clear(); return run(n); } } };
+    };
+    const body = [
+      0xff, 0x87, ...le32(1024), // inc dword [edi+1024]
+      0x03, 0x17,                // add edx,[edi]
+      0x03, 0x97, ...le32(1024), // add edx,[edi+1024]
+    ];
+    compare(records(256, body), [16384, 17, 1, 32768, 13, 65536], { minAccesses: 10000 });
+    assert.ok(promotions > 0, 'no partial translation promoted in a demand call');
+    const unaligned = [0xff, 0x87, ...le32(510), 0x03, 0x97, ...le32(510)];
+    compare(records(256, unaligned), [32768, 1, 2, 65536], { minAccesses: 10000 });
+  } finally {
+    WebAssembly.Instance = original;
+  }
+}
+
 function repeatedMoves() {
   const src = 0x3fc0000, dst = 0x3fa0000;
   for (const [width, op] of [[1, [0xf3, 0xa4]], [2, [0xf3, 0x66, 0xa5]], [4, [0xf3, 0xa5]]]) {
@@ -763,6 +815,7 @@ function differential() {
   ];
   assert.equal(compare(packed, [1, 190, 3, 2, 2, 2, 1]).regs[0], 0xfcda);
   demandPaging();
+  demandExpansion();
   repeatedMoves();
   regionFaults();
   integerRegions();
@@ -962,6 +1015,7 @@ function bench() {
     ['stride-split', splitStride],
     ['records-256', records(256)],
     ['records-1476', records(1476)],
+    ['short-scan', shortScan],
     ['records-x87', records(256, mixed)],
   ]) {
     let expected;

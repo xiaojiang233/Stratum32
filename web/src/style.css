@@ -409,6 +409,33 @@ canvas {
   min-height: 40px;
   flex: none;
 }
+.ram {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font: 500 12px Inter;
+  color: #bdc7dc;
+  white-space: nowrap;
+}
+#memory-mib {
+  font: 12px var(--mono);
+  color: var(--text);
+  background: var(--panel);
+  border: 1px solid #414b61;
+  border-radius: 6px;
+  padding: 6px;
+  cursor: pointer;
+}
+#memory-state {
+  font-size: 11px;
+  color: var(--dim);
+}
+#memory-mib.pending,
+#memory-mib.pending + #memory-state,
+#reset.pending {
+  color: #ffbd7b;
+  border-color: #bb854a;
+}
 .toggle input {
   appearance: none;
   width: 30px;
@@ -882,6 +909,9 @@ ul {
   height: 42px;
 }
 @media (max-width: 950px) {
+  .top .wrap {
+    gap: 12px;
+  }
   .wrap {
     width: 95%;
   }
@@ -907,6 +937,11 @@ ul {
     padding: 0 15px 16px;
   }
 }
+@media (max-width: 1024px) {
+  .subtitle {
+    display: none;
+  }
+}
 @media (max-width: 760px) {
   .files {
     flex-wrap: wrap;
@@ -926,9 +961,6 @@ ul {
   }
   .wrap {
     width: 92%;
-  }
-  .subtitle {
-    display: none;
   }
   h1 {
     font-size: 22px;
@@ -1000,6 +1032,17 @@ ul {
     font-size: 11px;
   }
 }
+@media (max-width: 640px) {
+  .top .wrap {
+    height: auto;
+    padding: 8px 0 12px;
+    flex-wrap: wrap;
+  }
+  .ram {
+    order: 1;
+    flex-basis: 100%;
+  }
+}
 @media (min-width: 761px) and (max-width: 850px), (max-width: 380px) {
   .controls svg {
     display: none;
@@ -1009,7 +1052,13 @@ ul {
   .top .wrap {
     gap: 6px;
   }
+  .ram {
+    flex-basis: auto;
+    gap: 5px;
+  }
   #engine {
+    order: 2;
+    margin-left: auto;
     font-size: 11px;
     gap: 5px;
   }
@@ -1038,7 +1087,6 @@ ul {
   color: #b7bfd4;
 }
 .net-label { margin-top: 12px; }
-#memory-mib,
 #internet-origin,
 #launch-args {
   display: block;

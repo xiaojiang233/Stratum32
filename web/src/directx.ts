@@ -238,7 +238,7 @@ export class DirectX {
     let program = this.programs.get(key);
     if (!program) {
       program = this.link();
-      if (this.programs.size >= 32) {
+      if (this.programs.size >= 128) {
         const first = this.programs.keys().next().value!;
         gl.deleteProgram(this.programs.get(first)!);
         this.programs.delete(first);

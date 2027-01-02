@@ -79,6 +79,15 @@ standby();
 const el = (id: string) => document.getElementById(id)!;
 const button = (id: string) => el(id) as HTMLButtonElement;
 const trace = el('trace') as HTMLInputElement;
+const ram = el('memory-mib') as HTMLSelectElement;
+const ramKey = 'stratum32:memory-mib';
+try {
+  const saved = localStorage.getItem(ramKey);
+  if (saved && Array.from(ram.options).some(option => option.value === saved)) ram.value = saved;
+} catch {
+  // Storage may be unavailable.
+}
+ram.onchange = updateRam;
 const jit = el('jit') as HTMLInputElement;
 const jitKey = 'stratum32:jit';
 const query = new URLSearchParams(location.search);
@@ -210,6 +219,27 @@ function updateRegisters() {
   const retired = vm.foreground_jit_retired;
   steps.dataset.jitRetired = String(retired);
   steps.title = jit.checked ? fmt.format(retired) + ' foreground steps in JIT since enabling' : '';
+}
+
+function updateRam() {
+  if (!vm) return;
+  const active = vm.memory_size / 1048576;
+  const selected = ram.value ? Number(ram.value) : mountedFolder ? 512 : 64;
+  const pending = selected !== active;
+  el('memory').textContent = active + ' MiB';
+  el('memory-state').textContent = pending ? 'Reset to apply' : active + ' MiB active';
+  ram.classList.toggle('pending', pending);
+  button('reset').classList.toggle('pending', pending);
+  // Persist only after a successful allocation. A failed reset must not
+  // prevent the user from opening the page again with a working size.
+  if (!pending) {
+    try {
+      if (ram.value) localStorage.setItem(ramKey, ram.value);
+      else localStorage.removeItem(ramKey);
+    } catch {
+      // Keep the current selection even if the browser disallows storage.
+    }
+  }
 }
 
 function controls() {
@@ -599,7 +629,7 @@ function openExplorer(resetDir = false) {
 
 function load(file: Resource, mounts: Map<string, Resource>, folder?: MountedFolder, relKey?: string, args = '') {
   const guestRel = relKey ? relKey.replace(/\//g, '\\') : file.name;
-  const mib = (el('memory-mib') as HTMLSelectElement).value;
+  const mib = ram.value;
   const next = new Emulator(file.bytes, 'C:\\' + guestRel, args, !!folder, mib ? Number(mib) : undefined);
   try {
     next.set_gpu_host(gpuHost);
@@ -644,7 +674,7 @@ function load(file: Resource, mounts: Map<string, Resource>, folder?: MountedFol
   log.replaceChildren();
   el('filename').textContent = file.name;
   el('size').textContent = (file.bytes.length / 1024).toFixed(1) + ' KB';
-  el('memory').textContent = vm.memory_size / 1048576 + ' MiB';
+  updateRam();
   renderFiles(file);
   const entry = '0x' + vm.registers()[8].toString(16).toUpperCase().padStart(8, '0');
   message('info', 'Loaded ' + file.name + ' · PE32 · ' + entry);

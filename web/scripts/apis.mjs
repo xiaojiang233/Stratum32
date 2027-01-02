@@ -831,9 +831,8 @@ try {
     }
     for (const mib of [512,1024]) {
       await load('memory'+mib+'.exe',memoryProbe(mib));
-      await page.click('#current');
       await page.selectOption('#memory-mib',String(mib));
-      await page.click('#apply-args');
+      await page.click('#reset');
       await page.waitForFunction(n=>document.querySelector('#memory').textContent===n+' MiB',mib);
       await wait('Ready');
       await page.click('#run');

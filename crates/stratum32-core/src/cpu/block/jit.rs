@@ -41,7 +41,10 @@ extern "C" {
     ) -> std::result::Result<u32, JsValue>;
 }
 
-const HOT: u8 = 32;
+// Once generated code reaches 1 MiB, weight hot edges by their useful
+// decoded prefix. Short call targets should have to run more often.
+const WARMUP: u16 = 32 * super::MAX_BLOCK_OPS as u16;
+const CODE_PRESSURE: usize = 1 << 20;
 pub(super) const COPY_MIN: u32 = 64;
 const MAX_COMPILED: usize = 2048;
 // Conservative cost model in guest instructions. Two copies for checked
@@ -70,7 +73,7 @@ struct Profile {
     short_exits: u8,
     cooldown: u32,
     retry: u32,
-    hits: u8,
+    heat: u16,
     code: Option<JsValue>,
     x87: bool,
     frontier: usize,
@@ -82,7 +85,7 @@ struct Profile {
 impl Profile {
     // Only taken direct back edges and calls contribute to warmup. Already-hot
     // entries can also resume from a slice boundary or checked miss.
-    fn ready(&mut self, budget: u32) -> bool {
+    fn ready(&mut self, budget: u32, pressure: bool) -> bool {
         if self.len == 0 || budget < self.len {
             return false;
         }
@@ -90,11 +93,16 @@ impl Profile {
             self.cooldown = self.cooldown.saturating_sub(self.len);
             return false;
         }
-        if self.hits < HOT - 1 {
-            self.hits += 1;
-            return false;
+        if self.code.is_some() {
+            return true;
         }
-        self.hits == HOT - 1 || self.code.is_some()
+        let work = if pressure {
+            self.len.max(8) as u16
+        } else {
+            super::MAX_BLOCK_OPS as u16
+        };
+        self.heat = (self.heat + work).min(WARMUP);
+        self.heat == WARMUP
     }
 
     fn observe_run(
@@ -108,16 +116,18 @@ impl Profile {
         // Rapid page churn can cost more in copies and host transitions
         // than interpreting the same micro-ops. Retry after a bounded pause.
         let stalled = self.demand || self.pages.observe(line);
-        // A full scratch window with very few instructions per page is
-        // still expensive when filled lazily (e.g. sparse record scans).
-        let minimum = if self.demand && bytes >= 96 * 1024 {
-            SHORT_RUN + bytes as u32 / 160
-        } else if self.demand {
+        // A sparse scan can refill the same partial window on each call.
+        // Keep the low threshold for single-page crossing operands and
+        // retain dense scans staging at most one line per instruction.
+        const MULTI_PAGE: usize = 8 * 1024;
+        let minimum = if !self.demand {
+            SHORT_RUN + bytes as u32 / BYTES_PER_OP
+        } else if bytes < MULTI_PAGE {
             64 + bytes as u32 / 768
         } else {
-            SHORT_RUN + bytes as u32 / BYTES_PER_OP
+            (2 * SHORT_RUN + bytes as u32 / BYTES_PER_OP).min(bytes as u32 / LINE)
         };
-        if !self.demand && line != INVALID && bytes >= 8 * 1024 && retired < minimum {
+        if !self.demand && line != INVALID && bytes >= MULTI_PAGE && retired < minimum {
             self.demand = true;
             self.short_exits = 0;
             return;
@@ -175,6 +185,7 @@ pub struct WasmJit {
     space: Option<Arc<()>>,
     limit: u32,
     compiled: usize,
+    generated_bytes: usize,
     disabled: bool,
     stats: Rc<Cell<JitStats>>,
     data: Vec<u8>,
@@ -236,6 +247,7 @@ impl WasmJit {
         self.profiles.clear();
         self.sampling = Sampling::default();
         self.compiled = 0;
+        self.generated_bytes = 0;
     }
 }
 
@@ -319,7 +331,7 @@ impl CpuBackend for WasmJit {
                 short_exits: 0,
                 cooldown: 0,
                 retry: RETRY_AFTER,
-                hits: 0,
+                heat: 0,
                 code: None,
                 x87: false,
                 frontier: 0,
@@ -329,12 +341,11 @@ impl CpuBackend for WasmJit {
             });
         }
         let p = &mut self.profiles[id];
-        // The decoder increments hits on direct back edges and calls. Arbitrary
+        // Only direct back edges and calls contribute heat. Arbitrary
         // slice starts and memory-miss continuations are not loop headers.
-        if !self.disabled && p.hits >= HOT - 1 && p.ready(budget) {
+        if p.heat == WARMUP && p.len != 0 && budget >= p.len && p.cooldown == 0 {
             let mut stats = self.stats.get();
-            if p.hits < HOT {
-                p.hits = HOT;
+            if p.code.is_none() {
                 let module = (self.compiled < MAX_COMPILED)
                     .then(|| emit::module(&self.decoder, id))
                     .flatten();
@@ -345,6 +356,7 @@ impl CpuBackend for WasmJit {
                             p.x87 = x87;
                             p.frontier = self.decoder.blocks.len();
                             self.compiled += 1;
+                            self.generated_bytes += bytes.len();
                             stats.compiled += 1;
                         }
                         Err(_) => {
@@ -442,7 +454,6 @@ impl CpuBackend for WasmJit {
                         {
                             p.refreshes += 1;
                             p.code = None;
-                            p.hits = HOT - 1;
                             p.short_exits = 0;
                         }
                         self.stats.set(stats);
@@ -455,18 +466,20 @@ impl CpuBackend for WasmJit {
                     _ => {
                         // Host trap: no staged writes or registers committed.
                         p.code = None;
+                        p.len = 0;
                         stats.failures += 1;
                         self.stats.set(stats);
                     }
                 }
             }
         }
+        let pressure = self.generated_bytes >= CODE_PRESSURE;
         let n = self.decoder.execute_blocks(
             cpu,
             mem,
             budget,
             limit,
-            Some(&mut |next: usize, left| !self.disabled && self.profiles[next].ready(left)),
+            Some(&mut |next: usize, left| self.profiles[next].ready(left, pressure)),
         )?;
         self.sampling.record(n.max(1));
         if n != 0 {

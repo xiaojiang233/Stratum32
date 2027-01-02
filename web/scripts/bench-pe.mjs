@@ -16,11 +16,13 @@ assert.ok(process.argv.length === 2 || (process.argv.length === 4 && exe && sour
 console.log(process.version, 'V8', process.versions.v8, process.arch, 'slice', slice);
 
 function measure({ name, pe, args = '', files = [], run, verify }) {
-  const times = { block: [], jit: [] };
+  const times = { interpreter: [], block: [], jit: [] };
   let expected, stats;
-  // Discard one pair for engine warmup. Alternate order to reduce bias.
+  // Discard one round for engine warmup. Rotate the first backend to reduce bias.
   for (let i = 0; i <= rounds; ++i) {
-    for (const backend of i % 2 ? ['jit', 'block'] : ['block', 'jit']) {
+    const order = Object.keys(times);
+    const first = i % order.length;
+    for (const backend of [...order.slice(first), ...order.slice(0, first)]) {
       const vm = new Emulator(pe, 'C:\\' + name, args, false);
       try {
         vm.set_cpu_backend(backend);

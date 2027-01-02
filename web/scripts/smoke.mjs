@@ -29,6 +29,9 @@ try {
   await page.goto(server.resolvedUrls.local[0] + '?demo=hello' + (jit ? '&jit=1' : ''));
   await status('Ready');
   const toggle = page.getByRole('switch', { name: 'JIT', exact: true });
+  const ram = page.getByRole('combobox', { name: 'RAM', exact: true });
+  assert.equal(await ram.inputValue(), '');
+  assert.equal(await text('#memory-state'), '64 MiB active');
   assert.equal(await toggle.isChecked(), jit);
   await page.evaluate(() => document.fonts.ready);
   await capture('ready');
@@ -36,6 +39,10 @@ try {
   await page.click('#step');
   await status('Paused');
   assert.equal(await text('#reg-EIP'), '0x00401001');
+  await ram.selectOption('128');
+  assert.equal(await text('#memory'), '64 MiB');
+  assert.equal(await text('#memory-state'), 'Reset to apply');
+  assert.equal(await page.evaluate(() => localStorage.getItem('stratum32:memory-mib')), null);
   await toggle.click();
   assert.equal(await text('#reg-EIP'), '0x00401001');
   assert.equal(await text('#steps'), '1 step');
@@ -51,6 +58,17 @@ try {
   await page.click('#reset');
   await status('Ready');
   assert.equal(await text('#steps'), '0 steps');
+  assert.equal(await text('#memory'), '128 MiB');
+  assert.equal(await text('#memory-state'), '128 MiB active');
+  await page.reload();
+  await status('Ready');
+  assert.equal(await ram.inputValue(), '128');
+  assert.equal(await text('#memory'), '128 MiB');
+  await ram.selectOption('');
+  await page.click('#reset');
+  await status('Ready');
+  assert.equal(await text('#memory'), '64 MiB');
+  assert.equal(await page.evaluate(() => localStorage.getItem('stratum32:memory-mib')), null);
   await page.uncheck('#trace');
   const exe = await readFile('public/hello.exe');
   await page.evaluate(
@@ -140,6 +158,7 @@ try {
   for (const width of [768, 320, 390]) {
     await page.setViewportSize({ width, height: 844 });
     assert.ok(await toggle.isVisible());
+    assert.ok(await ram.isVisible());
     assert.ok(await page.evaluate(() => document.body.scrollWidth <= innerWidth));
   }
   await page.click('#run');
