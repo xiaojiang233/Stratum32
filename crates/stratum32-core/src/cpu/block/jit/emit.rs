@@ -116,6 +116,7 @@ pub(super) fn prefix(block: &Block) -> &[Op] {
                     | DecR
                     | IncM
                     | DecM
+                    | NegR
                     | NotR
                     | ShiftRI
                     | ShiftRC
@@ -160,20 +161,50 @@ fn write_reg(i: &mut InstructionSink, dst: u32, width: usize) {
     i.local_set(dst);
 }
 
-fn alu(f: &mut Function, op: &Op, reg: u32) {
+// A region never starts a block unless the entire prefix fits the budget.
+// Walk backwards over non-faulting register operations. At any checked
+// memory access, flag consumer, or other potential exit, the preceding
+// flags must be observable. Logic preserves AF and INC/DEC preserve CF.
+fn dead_flags(ops: &[Op]) -> u64 {
+    use Kind::*;
+    const _: () = assert!(super::super::MAX_BLOCK_OPS <= u64::BITS as usize);
+    let mut overwritten = false;
+    let mut dead = 0;
+    for (index, op) in ops.iter().enumerate().rev() {
+        if overwritten
+            && matches!(
+                op.k,
+                AluRR | AluRI | AluRM | AluMR | AluMI | IncR | DecR | IncM | DecM | NegR
+            )
+        {
+            dead |= 1u64 << index;
+        }
+        overwritten = match op.k {
+            NegR => true,
+            AluRR | AluRI => op.sub() <= 2 || overwritten,
+            IncR | DecR | NotR | Nop | MovRR | MovRI | MovsxRR | MovzxRR | Cdq | Lea => overwritten,
+            _ => false,
+        };
+    }
+    dead
+}
+
+fn alu(f: &mut Function, op: &Op, reg: u32, dead: bool) {
     use Kind::*;
     let width = op.w();
     let sign_bit = (width * 8 - 1) as i32;
     let inc_dec = matches!(op.k, IncR | DecR | IncM | DecM);
     let sub = match op.k {
         IncR | IncM => 0,
-        DecR | DecM => 1,
+        DecR | DecM | NegR => 1,
         _ => op.sub(),
     };
     let logic = sub >= 3;
     let mem_dst = matches!(op.k, AluMR | AluMI | IncM | DecM);
     let mut i = f.instructions();
-    if mem_dst {
+    if matches!(op.k, NegR) {
+        i.i32_const(0);
+    } else if mem_dst {
         memory::load(&mut i, width, false);
     } else {
         i.local_get(reg);
@@ -187,7 +218,7 @@ fn alu(f: &mut Function, op: &Op, reg: u32) {
         AluRI | AluMI => {
             i.i32_const(op.imm as i32);
         }
-        AluMR => {
+        AluMR | NegR => {
             i.local_get(reg);
         }
         AluRM => memory::load(&mut i, width, false),
@@ -215,6 +246,9 @@ fn alu(f: &mut Function, op: &Op, reg: u32) {
             i.local_get(RES);
             write_reg(&mut i, reg, width);
         }
+    }
+    if dead {
+        return;
     }
     // Match Cpu::alu, including preserved CF on INC/DEC and AF on logic.
     let clear = OF | SF | ZF | PF | if inc_dec { 0 } else { CF } | if logic { 0 } else { AF };
@@ -283,6 +317,7 @@ fn instruction(
     f: &mut Function,
     op: &Op,
     previous: Option<&Op>,
+    flags_dead: bool,
     ip: u32,
     next_ip: u32,
     retired: u32,
@@ -457,7 +492,9 @@ fn instruction(
                 .i32_xor()
                 .local_set(reg);
         }
-        AluRR | AluRI | AluRM | AluMR | AluMI | IncR | DecR | IncM | DecM => alu(f, op, reg),
+        AluRR | AluRI | AluRM | AluMR | AluMI | IncR | DecR | IncM | DecM | NegR => {
+            alu(f, op, reg, flags_dead)
+        }
         _ if x87::supports(op) => x87::emit(&mut i, op),
         _ => unreachable!(),
     }

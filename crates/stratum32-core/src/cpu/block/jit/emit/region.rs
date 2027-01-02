@@ -178,11 +178,13 @@ pub(super) fn emit(f: &mut Function, decoder: &BlockInterpreter, root: usize) ->
         if k != 0 {
             f.instructions().end();
         }
+        let dead = dead_flags(node.ops);
         for (index, op) in node.ops.iter().enumerate() {
             instruction(
                 f,
                 op,
                 node.ops[..index].last(),
+                dead & (1u64 << index) != 0,
                 node.block.ips[index],
                 node.block.ips[index + 1],
                 index as u32,

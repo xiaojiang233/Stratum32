@@ -561,6 +561,36 @@ function phaseChange() {
   }
 }
 
+function registerFlags() {
+  // NEG has subtraction flags, including CF for nonzero input and OF
+  // for the signed minimum. Preserve the high bits of AX/AL writes.
+  for (const neg of [[0xf6, 0xd8], [0x66, 0xf7, 0xd8], [0xf7, 0xd8]]) {
+    for (const value of [0, 0x12340080, 0x12348000, 0x80000000, 0xffffffff]) {
+      compare([0xb8, ...le32(value), ...loop([...neg, 0x0f, 0x92, 0xc3, 0x0f, 0x90, 0xc1])],
+        [2049, 1, 3, 12, 'step', 9], { minRetired: 1500 });
+    }
+  }
+  // Whole-block budget cuts, AF across AND, CF across INC and a partial
+  // register move between an overwritten ADD and the last CMP.
+  const body = [0x83, 0xc0, 15, 0x88, 0xc3, 0x83, 0xf8, 32, 0x41,
+    0x0f, 0x92, 0xc2, 0x83, 0xe1, 15];
+  compare(loop(body), [4096, 1, 3, 9, 7, 1, 'step', 4], { minRetired: 3000 });
+  // Early exit on an unmapped load must expose the flags from NEG,
+  // even though a flag-overwriting ADD follows it on the success path.
+  const code = [0xbb, ...le32(0x3ffff00), ...loop([0x43, 0xf7, 0xdb, 0xf7, 0xdb,
+    0x8a, 0x03, 0x83, 0xc1, 1])];
+  const ref = machine(code, 'interpreter'), jit = machine(code, 'jit');
+  try {
+    assert.throws(() => { for (let n = 0; n < 2000; n++) ref.step(); }, /out of bounds/);
+    assert.throws(() => jit.run_slice(2000), /out of bounds/);
+    assert.deepEqual(state(jit), state(ref));
+    assert.ok(jit.jit_stats()[1] > 500);
+  } finally {
+    ref.free();
+    jit.free();
+  }
+}
+
 function integerRegions() {
   // Check the result and flags immediately after each count, including CL
   // aliasing the destination, counts wider than a byte and masked zero.
@@ -818,6 +848,7 @@ function differential() {
   demandExpansion();
   repeatedMoves();
   regionFaults();
+  registerFlags();
   integerRegions();
   callRegions();
   phaseChange();
@@ -1005,6 +1036,7 @@ function bench() {
   const iterations = 7, budget = 1_000_000;
   for (const [workload, code] of [
     ['register', loop([0x01, 0xc3, 0x83, 0xc0, 3, 0x31, 0xda, 0x49])],
+    ['flags', loop([0x01, 0xc3, 0x83, 0xc0, 3, 0x81, 0xfb, ...le32(900000)])],
     ['stack', loop([0x40, 0x50, 0x5b, 0x31, 0xda])],
     ['memory', loop([0x40, 0x89, 0x44, 0x24, 0xfc, 0x8b, 0x5c, 0x24, 0xfc, 0x31, 0xda])],
     ['indexed', indexed],
