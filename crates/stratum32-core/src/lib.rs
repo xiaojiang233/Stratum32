@@ -320,27 +320,28 @@ impl Machine {
                 } else {
                     remaining
                 };
-                let ran = match self.backend.run_blocks(
+                let (ran, status) = self.backend.run_counted(
                     &mut self.cpu,
                     &mut self.memory,
                     cap,
                     bridge::THREAD_RETURN,
-                ) {
-                    Ok(n) => n,
-                    Err(err) => {
-                        if bridge::try_raise_hardware(self, &err)? {
-                            continue;
-                        }
-                        return Err(err);
-                    }
-                };
-                self.retire(ran);
+                );
+                // A scalar loop can retire instructions and hit a fault in
+                // one dispatch. Charge its prefix before entering guest SEH.
+                if ran != 0 {
+                    self.retire(ran);
+                }
                 remaining = remaining.saturating_sub(ran);
                 if self.sched.threads.len() > 1 {
                     self.sched.slice_steps += ran as u64;
-                    if self.sched.slice_steps >= thread::PREEMPT_STEPS {
+                    if status.is_ok() && self.sched.slice_steps >= thread::PREEMPT_STEPS {
                         self.sched.slice_steps = 0;
                         self.switch_to_runnable()?;
+                    }
+                }
+                if let Err(err) = status {
+                    if !bridge::try_raise_hardware(self, &err)? {
+                        return Err(err);
                     }
                 }
                 continue;

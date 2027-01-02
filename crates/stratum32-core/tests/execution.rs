@@ -55,6 +55,35 @@ fn patch32(buf: &mut [u8], at: usize, val: u32) {
 }
 
 #[test]
+fn fault_retires_only_the_successful_prefix() {
+    use stratum32_core::cpu::{BlockInterpreter, CachedInterpreter};
+    // mov eax,1 / neg eax / mov ebx,[eax] faults at the third instruction.
+    let mut pe = HELLO.to_vec();
+    pe[0x400..0x409].copy_from_slice(&[0xb8, 1, 0, 0, 0, 0xf7, 0xd8, 0x8b, 0x18]);
+    for budget in [2, 16] {
+        let backends: [Box<dyn CpuBackend>; 3] = [
+            Box::new(Interpreter),
+            Box::<CachedInterpreter>::default(),
+            Box::<BlockInterpreter>::default(),
+        ];
+        for backend in backends {
+            let mut m = Machine::load(&pe, config()).unwrap();
+            m.set_backend(backend);
+            if budget == 2 {
+                assert_eq!(m.run_slice(budget).unwrap(), State::Running);
+            }
+            for _ in 0..2 {
+                assert!(m.run_slice(16).unwrap_err().contains("0x00401007"));
+                assert_eq!(m.steps, 2);
+                assert_eq!(m.cpu.eip, m.entry + 7);
+                assert_eq!(m.cpu.regs[EAX], u32::MAX);
+                assert_eq!(m.cpu.eflags & 0x8d5, 0x95);
+            }
+        }
+    }
+}
+
+#[test]
 fn real_pe_runs_with_and_without_rebase() {
     for base in [0x400000, 0x200000] {
         let mut m = Machine::load(

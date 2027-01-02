@@ -368,7 +368,19 @@ function linkedFault() {
   try {
     const beforeFault = 6 + 128 * 6 + 3;
     ref.run_slice(beforeFault);
-    ref.run_slice(7);
+    ref.run_slice(2);
+    // Fault handling inside one slice must charge the same prefix as
+    // ending the first slice immediately before the fault.
+    for (const name of ['interpreter', 'block', 'jit']) {
+      const unsplit = machine(code, name);
+      try {
+        unsplit.run_slice(beforeFault + 2);
+        assert.deepEqual(state(unsplit), state(ref), name + ' SEH accounting');
+      } finally {
+        unsplit.free();
+      }
+    }
+    ref.run_slice(5);
     jit.run_slice(beforeFault + 7);
     assert.deepEqual(state(jit), state(ref));
     assert.equal(jit.registers()[3], 0x1122);
@@ -575,6 +587,12 @@ function registerFlags() {
   const body = [0x83, 0xc0, 15, 0x88, 0xc3, 0x83, 0xf8, 32, 0x41,
     0x0f, 0x92, 0xc2, 0x83, 0xe1, 15];
   compare(loop(body), [4096, 1, 3, 9, 7, 1, 'step', 4], { minRetired: 3000 });
+  // 0x0f + 1 sets AF. AND must preserve it even if it is the final ALU op.
+  compare(loop([0xb0, 15, 0x04, 1, 0x83, 0xe1, 15]), [4096, 4, 3, 1], { minRetired: 3900 });
+  // NEG sets CF and DEC must preserve it through the branch into ADC.
+  const carry = [0xb8, ...le32(1), 0xb9, ...le32(512), ...loop([0xf7, 0xd8, 0x49], 0x75),
+    0x83, 0xd2, 0];
+  compare(carry, [1538, 1], { minRetired: 1300 });
   // Early exit on an unmapped load must expose the flags from NEG,
   // even though a flag-overwriting ADD follows it on the success path.
   const code = [0xbb, ...le32(0x3ffff00), ...loop([0x43, 0xf7, 0xdb, 0xf7, 0xdb,
@@ -912,7 +930,6 @@ async function independentPagers() {
 }
 
 async function differential() {
-  pagerGuards();
   await independentPagers();
   // Leave a hot counted loop for scalar and packed instructions. Surface the
   // XMM result in EAX so a matching instruction count alone cannot pass.
@@ -1165,5 +1182,7 @@ function bench() {
   }
 }
 
+// Select the refill implementation before compiling any benchmark workload.
+pagerGuards();
 if (process.argv.includes('--bench')) bench();
 else await differential();

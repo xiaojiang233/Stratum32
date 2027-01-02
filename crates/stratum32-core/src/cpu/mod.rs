@@ -60,13 +60,42 @@ pub trait CpuBackend {
         budget: u32,
         thunk_limit: u32,
     ) -> Result<u32> {
-        let mut ran = 0;
-        while ran < budget && cpu.eip < thunk_limit {
-            self.step(cpu, mem)?;
-            ran += 1;
-        }
-        Ok(ran)
+        let (ran, status) = step_loop(self, cpu, mem, budget, thunk_limit);
+        status.map(|()| ran)
     }
+
+    /// Include the completed prefix even when the next instruction faults.
+    /// Block backends already return a nonempty prefix before reporting an
+    /// error. Scalar backends can return both without replaying the fault.
+    fn run_counted(
+        &mut self,
+        cpu: &mut Cpu,
+        mem: &mut Memory,
+        budget: u32,
+        thunk_limit: u32,
+    ) -> (u32, Result<()>) {
+        match self.run_blocks(cpu, mem, budget, thunk_limit) {
+            Ok(n) => (n, Ok(())),
+            Err(e) => (0, Err(e)),
+        }
+    }
+}
+
+fn step_loop(
+    backend: &mut (impl CpuBackend + ?Sized),
+    cpu: &mut Cpu,
+    mem: &mut Memory,
+    budget: u32,
+    thunk_limit: u32,
+) -> (u32, Result<()>) {
+    let mut ran = 0;
+    while ran < budget && cpu.eip < thunk_limit {
+        if let Err(e) = backend.step(cpu, mem) {
+            return (ran, Err(e));
+        }
+        ran += 1;
+    }
+    (ran, Ok(()))
 }
 
 pub struct Interpreter;
@@ -84,6 +113,16 @@ impl Default for CachedInterpreter {
     }
 }
 impl CpuBackend for CachedInterpreter {
+    fn run_counted(
+        &mut self,
+        cpu: &mut Cpu,
+        mem: &mut Memory,
+        budget: u32,
+        thunk_limit: u32,
+    ) -> (u32, Result<()>) {
+        step_loop(self, cpu, mem, budget, thunk_limit)
+    }
+
     fn step(&mut self, cpu: &mut Cpu, mem: &mut Memory) -> Result<()> {
         let ip = cpu.eip;
         let slot = &mut self.0[ip as u16 as usize];
@@ -115,6 +154,16 @@ impl CpuBackend for CachedInterpreter {
 }
 
 impl CpuBackend for Interpreter {
+    fn run_counted(
+        &mut self,
+        cpu: &mut Cpu,
+        mem: &mut Memory,
+        budget: u32,
+        thunk_limit: u32,
+    ) -> (u32, Result<()>) {
+        step_loop(self, cpu, mem, budget, thunk_limit)
+    }
+
     fn step(&mut self, cpu: &mut Cpu, mem: &mut Memory) -> Result<()> {
         let ip = cpu.eip;
         let bytes = mem.fetch(ip).map_err(|e| format!("EIP={ip:#010x}: {e}"))?;
