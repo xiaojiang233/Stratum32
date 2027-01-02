@@ -1,6 +1,7 @@
 //! Opt-in Wasm tier. Compiled regions use isolated, checked page copies.
 //! Return the retired prefix before retrying a potentially faulting instruction.
 mod emit;
+mod pager;
 mod pages;
 
 use super::{BlockInterpreter, Cpu, CpuBackend, Memory, Result};
@@ -11,8 +12,19 @@ use wasm_bindgen::prelude::*;
 
 #[wasm_bindgen(module = "/src/cpu/block/jit/engine.js")]
 extern "C" {
+    #[wasm_bindgen(catch, js_name = installPager)]
+    fn install_pager(
+        bytes: &[u8],
+        source: JsValue,
+        scratch_pages: u32,
+    ) -> std::result::Result<JsValue, JsValue>;
+
     #[wasm_bindgen(catch, js_name = compileBlock)]
-    fn compile(bytes: &[u8], scratch_pages: u32) -> std::result::Result<JsValue, JsValue>;
+    fn compile(
+        bytes: &[u8],
+        scratch_pages: u32,
+        pager: &JsValue,
+    ) -> std::result::Result<JsValue, JsValue>;
 
     #[wasm_bindgen(catch, js_name = runCopy)]
     fn run_copy(
@@ -216,7 +228,12 @@ impl WasmJit {
         let kernel = &mut self.copies[width.trailing_zeros() as usize];
         let mut stats = self.stats.get();
         if kernel.is_none() {
-            *kernel = compile(&emit::copy_module(width), SCRATCH_PAGES).ok();
+            *kernel = compile(
+                &emit::copy_module(width),
+                SCRATCH_PAGES,
+                &JsValue::UNDEFINED,
+            )
+            .ok();
             stats.compiled += u64::from(kernel.is_some());
         }
         if !kernel
@@ -350,7 +367,13 @@ impl CpuBackend for WasmJit {
                     .then(|| emit::module(&self.decoder, id))
                     .flatten();
                 if let Some((bytes, x87)) = module {
-                    match compile(&bytes, SCRATCH_PAGES) {
+                    // One trusted pager per host instance. Engines without
+                    // multiple memories keep the checked JS refill path.
+                    thread_local! {
+                        static PAGER: JsValue = install_pager(&pager::module(), wasm_bindgen::memory(), SCRATCH_PAGES)
+                            .unwrap_or(JsValue::UNDEFINED);
+                    }
+                    match PAGER.with(|pager| compile(&bytes, SCRATCH_PAGES, pager)) {
                         Ok(code) => {
                             p.code = Some(code);
                             p.x87 = x87;

@@ -23,7 +23,7 @@ pub(super) const INVALID: u32 = u32::MAX;
 pub(super) const LINE: u32 = 64;
 // Reserve space for every sparse slot first, then bound promotion and
 // copying even when a loop streams over a large dense allocation.
-const TILE: u32 = 512;
+pub(super) const TILE: u32 = 512;
 const WIDE_LIMIT: usize =
     (SCRATCH_PAGES as usize * 65536 - HEADER * 4 - SLOTS * LINE as usize) / PAGE as usize;
 const _: () = assert!(ENTRY == 4 && SLOTS.is_power_of_two() && WIDE_LIMIT > 0);

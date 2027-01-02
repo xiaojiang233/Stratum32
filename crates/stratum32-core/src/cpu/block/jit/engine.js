@@ -1,13 +1,30 @@
 // Only this scratchpad is visible to generated code. No Rust linear memory,
 // reentrant imports, or guest virtual addresses as host pointers.
 let scratch, state, data;
-export function compileBlock(bytes, scratchPages) {
+let pagerSlots;
+
+// Only the fixed pager module is given the host memory. A feature failure
+// leaves compileBlock using the JS implementation until the next page load.
+export function installPager(bytes, source, scratchPages) {
   scratch ??= new WebAssembly.Memory({ initial: scratchPages, maximum: scratchPages });
   const module = new WebAssembly.Module(bytes);
-  return new WebAssembly.Instance(module, { env: { scratch, refill } }).exports.run;
+  const { exports } = new WebAssembly.Instance(module, { env: { scratch, source } });
+  if (!exports.refill || !exports.begin || !exports.end) return;
+  pagerSlots ??= new Uint32Array(scratch.buffer, scratch.buffer.byteLength - 32 * 4, 32);
+  return { source, pager: exports };
 }
 
-export function runBlock(run, header, pages, budget) {
+export function compileBlock(bytes, scratchPages, bridge) {
+  scratch ??= new WebAssembly.Memory({ initial: scratchPages, maximum: scratchPages });
+  const module = new WebAssembly.Module(bytes);
+  // Each wasm-bindgen instance owns its own Rust memory. Keep the helper
+  // paired with the same run function even when the JS module is shared.
+  const env = { scratch, refill: bridge?.pager.refill ?? refill };
+  const { run } = new WebAssembly.Instance(module, { env }).exports;
+  return { run, bridge };
+}
+
+export function runBlock({ run }, header, pages, budget) {
   // The private memory has fixed size. Reuse views, never contents.
   state ??= new Uint32Array(scratch.buffer, 0, header.length);
   if (data?.length !== pages.length)
@@ -25,7 +42,7 @@ export function runBlock(run, header, pages, budget) {
 // A separate ABI for large, disjoint REP MOVS. Both views were checked by
 // Memory. Only commit once the generated memory.copy has completed in full.
 let copyBytes;
-export function runCopy(run, source, destination, count) {
+export function runCopy({ run }, source, destination, count) {
   copyBytes ??= new Uint8Array(scratch.buffer);
   copyBytes.set(source);
   const bytes = run(count) >>> 0;
@@ -75,36 +92,48 @@ function refill(address, width, write) {
   return 1;
 }
 
-export function runDemand(run, header, output, bytes, permissions, budget) {
+export function runDemand({ run, bridge }, header, output, bytes, permissions, budget) {
+  const pager = bridge?.pager;
   state ??= new Uint32Array(scratch.buffer, 0, header.length);
   pool ??= new Uint8Array(scratch.buffer, header.byteLength);
   state.set(header);
   table = header.length - 256 * 4;
   used = staged = 0;
   dense = false;
-  guest = bytes;
-  flags = permissions;
+  if (pager) {
+    // Use fresh views on each call, including after memory.grow or a
+    // process switch. The page count bounds both the data and the PTEs.
+    if (bytes.buffer !== bridge.source.buffer || permissions.buffer !== bytes.buffer ||
+        bytes.length !== permissions.length * 4096) throw Error('Invalid JIT guest views');
+    pager.begin(bytes.byteOffset, permissions.byteOffset, permissions.length);
+  } else {
+    guest = bytes;
+    flags = permissions;
+  }
+  let count;
   try {
-    const count = run(budget) >>> 0;
-    state[table - 1] = staged;
-    header.set(state.subarray(0, table));
-    if (count && count <= budget && state[11]) {
-      // Pack validated dirty ranges in the now unused translation table.
-      let written = 0, cursor = 0;
-      for (let k = 0; k < used; ++k) {
-        const slot = slots[k];
-        if (!(state[slot + 3] & 1)) continue;
-        const size = state[slot + 1] & ~3, offset = state[slot + 2];
-        header[table + 2 * written] = state[slot];
-        header[table + 2 * written + 1] = size;
-        output.set(pool.subarray(offset, offset + size), cursor);
-        cursor += size;
-        written++;
-      }
-      header[11] = written;
-    }
-    return count;
+    count = run(budget) >>> 0;
   } finally {
+    if (pager) used = pager.end();
     guest = flags = undefined;
   }
+  if (!pager) state[table - 1] = staged;
+  header.set(state.subarray(0, table));
+  if (count && count <= budget && state[11]) {
+    // Pack dirty ranges only after a normal return from generated code.
+    let written = 0, cursor = 0;
+    const indices = pager ? pagerSlots : slots;
+    for (let k = 0; k < used; ++k) {
+      const slot = indices[k];
+      if (!(state[slot + 3] & 1)) continue;
+      const size = state[slot + 1] & ~3, offset = state[slot + 2];
+      header[table + 2 * written] = state[slot];
+      header[table + 2 * written + 1] = size;
+      output.set(pool.subarray(offset, offset + size), cursor);
+      cursor += size;
+      written++;
+    }
+    header[11] = written;
+  }
+  return count;
 }

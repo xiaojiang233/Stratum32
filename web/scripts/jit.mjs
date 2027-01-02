@@ -5,7 +5,7 @@ import { readFileSync } from 'node:fs';
 import { Emulator, initSync } from '../src/pkg/stratum32_wasm.js';
 
 const read = path => readFileSync(new URL(path, import.meta.url));
-initSync({ module: read('../src/pkg/stratum32_wasm_bg.wasm') });
+const core = initSync({ module: read('../src/pkg/stratum32_wasm_bg.wasm') });
 const hello = read('../public/hello.exe');
 const entry = 0x401000;
 
@@ -734,7 +734,7 @@ function demandPaging() {
   // Throw after a store to a page that wasn't staged at entry. Dropping
   // that scratch transaction must not double-increment a record.
   const original = WebAssembly.Instance;
-  let loaded = 0, trapped = false;
+  let loaded = 0, trapped = false, afterTrap;
   try {
     WebAssembly.Instance = function (module, { env }) {
       const { refill } = env;
@@ -748,6 +748,7 @@ function demandPaging() {
         const n = run(budget);
         if (!trapped && loaded > before && n && new Uint32Array(env.scratch.buffer)[11]) {
           trapped = true;
+          afterTrap = refill;
           throw Error('trap after demand refill');
         }
         return n;
@@ -755,6 +756,7 @@ function demandPaging() {
     };
     compare(records(256), [16384, 65536, 65536], { failures: 1 });
     assert.ok(trapped && loaded > 0);
+    assert.equal(afterTrap(0x3f80000, 4, 0), 0, 'refill remained active after a trap');
   } finally {
     WebAssembly.Instance = original;
   }
@@ -833,7 +835,85 @@ function repeatedMoves() {
   }
 }
 
-function differential() {
+// Capture the fixed helper on its first installation. The guest modules
+// must never import the host memory, even on multi-memory engines.
+function pagerGuards() {
+  const original = WebAssembly.Instance;
+  const fallback = process.argv.includes('--js-refill');
+  const supported = WebAssembly.validate(Uint8Array.of(0,97,115,109,1,0,0,0,5,5,2,0,1,0,1));
+  let module, region;
+  try {
+    WebAssembly.Instance = function (compiled, imports) {
+      if (imports.env.source) {
+        module = compiled;
+        if (fallback) throw Error('multi-memory disabled');
+      } else {
+        region = compiled;
+      }
+      return new original(compiled, imports);
+    };
+    compare(loop([0x40]), [1024], { minRetired: 512 });
+  } finally {
+    WebAssembly.Instance = original;
+  }
+  assert.deepEqual(WebAssembly.Module.imports(region).filter(i => i.kind === 'memory').map(i => i.name), ['scratch']);
+  if (!supported) return;
+  assert.ok(module, 'the WASM pager did not compile');
+  if (fallback) return;
+
+  // Replay boundaries in independent memories with no emulator data.
+  const scratch = new WebAssembly.Memory({ initial: 2, maximum: 2 });
+  const source = new WebAssembly.Memory({ initial: 1 });
+  const { begin, end, refill } = new original(module, { env: { scratch, source } }).exports;
+  const data = new Uint8Array(source.buffer);
+  data.set([3, 1, 7, 0], 0);
+  const base = 4096;
+  data.fill(0x5a, base, base + 4096);
+  const snapshot = data.slice();
+  assert.equal(refill(0, 4, 0), 0);
+  begin(base, 0, 4);
+  for (const [addr, width, write] of [
+    [4093, 4, 0], [4095, 2, 1], [0xffffffff, 1, 0], [16384, 1, 0],
+    [0, 0, 0], [0, -1, 1], [0, 9, 0], [4096, 4, 1], [8192, 4, 1], [12288, 4, 0],
+  ]) assert.equal(refill(addr, width, write), 0);
+  assert.equal(refill(4092, 4, 1), 1);
+  assert.equal(refill(4096, 4, 0), 1);
+  assert.equal(refill(8192, 4, 0), 1);
+  assert.equal(end(), 3);
+  assert.equal(refill(0, 4, 0), 0);
+  assert.deepEqual(data, snapshot, 'refill wrote to host memory');
+}
+
+// Separate wasm-bindgen instances share the imported JS module. A second
+// installation must not replace the pager of an existing compiled block.
+async function independentPagers() {
+  const second = await import('../src/pkg/stratum32_wasm.js?second');
+  second.initSync({ module: read('../src/pkg/stratum32_wasm_bg.wasm') });
+  const code = records(256);
+  const pe = Buffer.from(hello);
+  pe.set(code, 0x400);
+  const a = machine(code, 'jit');
+  const b = new second.Emulator(pe, 'C:\\second.exe', '', false);
+  b.set_cpu_backend('jit');
+  try {
+    for (let i = 0; i < 4; ++i) {
+      if (i === 2) core.memory.grow(1);
+      for (const vm of [a, b]) {
+        vm.run_slice(16384);
+        assert.equal(vm.jit_stats()[2], 0);
+        assert.ok(vm.jit_stats()[1] > vm.steps * 0.9);
+      }
+      assert.deepEqual(state(a), state(b));
+    }
+  } finally {
+    a.free();
+    b.free();
+  }
+}
+
+async function differential() {
+  pagerGuards();
+  await independentPagers();
   // Leave a hot counted loop for scalar and packed instructions. Surface the
   // XMM result in EAX so a matching instruction count alone cannot pass.
   const packed = [
@@ -1086,4 +1166,4 @@ function bench() {
 }
 
 if (process.argv.includes('--bench')) bench();
-else differential();
+else await differential();
