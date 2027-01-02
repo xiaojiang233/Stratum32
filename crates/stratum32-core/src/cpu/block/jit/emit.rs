@@ -74,6 +74,7 @@ fn access(op: &Op) -> bool {
             | FstpM32
             | FstpM64
             | FopM32
+            | FopM64
             | FcomM32
             | FcomM64
     )
@@ -109,6 +110,7 @@ pub(super) fn prefix(block: &Block) -> &[Op] {
                     | PopR
                     | AluRR
                     | AluRI
+                    | AluHighI
                     | AluRM
                     | AluMR
                     | AluMI
@@ -174,14 +176,14 @@ fn dead_flags(ops: &[Op]) -> u64 {
         if overwritten
             && matches!(
                 op.k,
-                AluRR | AluRI | AluRM | AluMR | AluMI | IncR | DecR | IncM | DecM | NegR
+                AluRR | AluRI | AluHighI | AluRM | AluMR | AluMI | IncR | DecR | IncM | DecM | NegR
             )
         {
             dead |= 1u64 << index;
         }
         overwritten = match op.k {
             NegR => true,
-            AluRR | AluRI => op.sub() <= 2 || overwritten,
+            AluRR | AluRI | AluHighI => op.sub() <= 2 || overwritten,
             IncR | DecR | NotR | Nop | MovRR | MovRI | MovsxRR | MovzxRR | Cdq | Lea => overwritten,
             _ => false,
         };
@@ -208,6 +210,9 @@ fn alu(f: &mut Function, op: &Op, reg: u32, dead: bool) {
         memory::load(&mut i, width, false);
     } else {
         i.local_get(reg);
+        if matches!(op.k, AluHighI) {
+            i.i32_const(8).i32_shr_u();
+        }
         truncate(&mut i, width);
     }
     i.local_tee(LHS);
@@ -215,7 +220,7 @@ fn alu(f: &mut Function, op: &Op, reg: u32, dead: bool) {
         AluRR => {
             i.local_get(GPR + u32::from(op.b));
         }
-        AluRI | AluMI => {
+        AluRI | AluHighI | AluMI => {
             i.i32_const(op.imm as i32);
         }
         AluMR | NegR => {
@@ -242,6 +247,15 @@ fn alu(f: &mut Function, op: &Op, reg: u32, dead: bool) {
         if mem_dst {
             i.local_get(ADDR).local_get(RES);
             memory::store(&mut i, width);
+        } else if matches!(op.k, AluHighI) {
+            i.local_get(reg)
+                .i32_const(!0xff00)
+                .i32_and()
+                .local_get(RES)
+                .i32_const(8)
+                .i32_shl()
+                .i32_or()
+                .local_set(reg);
         } else {
             i.local_get(RES);
             write_reg(&mut i, reg, width);
@@ -492,7 +506,7 @@ fn instruction(
                 .i32_xor()
                 .local_set(reg);
         }
-        AluRR | AluRI | AluRM | AluMR | AluMI | IncR | DecR | IncM | DecM | NegR => {
+        AluRR | AluRI | AluHighI | AluRM | AluMR | AluMI | IncR | DecR | IncM | DecM | NegR => {
             alu(f, op, reg, flags_dead)
         }
         _ if x87::supports(op) => x87::emit(&mut i, op),

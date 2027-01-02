@@ -33,6 +33,8 @@ pub(super) fn supports(op: &Op) -> bool {
             | FstSt
             | FstpSt
             | FopM32
+            | FopM64
+            | FcomSt
             | FopSt
             | FcomM32
             | FcomM64
@@ -110,8 +112,13 @@ pub(super) fn check(i: &mut InstructionSink, op: &Op, ip: u32, retired: u32, exi
     if !push(op) {
         i.i32_eqz();
     }
-    if matches!(op.k, FldSt | FopSt | Fxch) {
-        index(i, if matches!(op.k, FopSt) { op.b } else { op.r }, SRC);
+    if matches!(op.k, FldSt | FopSt | FcomSt | Fxch) {
+        let source = if matches!(op.k, FopSt | FcomSt) {
+            op.b
+        } else {
+            op.r
+        };
+        index(i, source, SRC);
         mask_at(i, SRC);
         i.local_get(VALID).i32_and().i32_eqz().i32_or();
     }
@@ -148,6 +155,22 @@ fn pop(i: &mut InstructionSink) {
         .i32_shl()
         .i32_or()
         .local_set(STATUS);
+}
+
+fn operand(i: &mut InstructionSink, op: &Op) {
+    match op.k {
+        FopSt | FcomSt => {
+            address(i, SRC);
+            i.f64_load(VALUES);
+        }
+        FopM64 | FcomM64 => {
+            i.local_get(ADDR).f64_load(memory::DATA);
+        }
+        FopM32 | FcomM32 => {
+            i.local_get(ADDR).f32_load(memory::DATA).f64_promote_f32();
+        }
+        _ => unreachable!(),
+    }
 }
 
 pub(super) fn emit(i: &mut InstructionSink, op: &Op) {
@@ -195,23 +218,25 @@ pub(super) fn emit(i: &mut InstructionSink, op: &Op) {
             i.f64_load(VALUES).f64_store(VALUES);
             mark_valid(i, SRC);
         }
-        FopM32 | FopSt => {
+        FopM32 | FopM64 | FopSt => {
             address(i, DST);
-            address(i, DST);
-            i.f64_load(VALUES);
-            if matches!(op.k, FopSt) {
-                address(i, SRC);
-                i.f64_load(VALUES);
+            // Reverse the operands, not the sign of the result: +0 - +0 is +0.
+            if op.sub() == 4 {
+                operand(i, op);
+                address(i, DST);
+                i.f64_load(VALUES).f64_sub();
             } else {
-                i.local_get(ADDR).f32_load(DATA).f64_promote_f32();
+                address(i, DST);
+                i.f64_load(VALUES);
+                operand(i, op);
+                match op.sub() {
+                    0 => i.f64_add(),
+                    1 => i.f64_sub(),
+                    2 => i.f64_mul(),
+                    _ => i.f64_div(),
+                };
             }
-            match op.sub() {
-                0 => i.f64_add(),
-                1 => i.f64_sub(),
-                2 => i.f64_mul(),
-                _ => i.f64_div(),
-            }
-            .f64_store(VALUES);
+            i.f64_store(VALUES);
         }
         Ffree => {
             index(i, op.r, DST);
@@ -246,14 +271,10 @@ pub(super) fn emit(i: &mut InstructionSink, op: &Op) {
                 .i32_and()
                 .local_set(STATUS);
         }
-        FcomM32 | FcomM64 => {
+        FcomM32 | FcomM64 | FcomSt => {
             address(i, DST);
-            i.f64_load(VALUES).local_set(A).local_get(ADDR);
-            if matches!(op.k, FcomM64) {
-                i.f64_load(DATA);
-            } else {
-                i.f32_load(DATA).f64_promote_f32();
-            }
+            i.f64_load(VALUES).local_set(A);
+            operand(i, op);
             i.local_set(B);
             // Compare unordered, equal, below, above in that order.
             i.local_get(STATUS)
@@ -290,9 +311,12 @@ pub(super) fn emit(i: &mut InstructionSink, op: &Op) {
     }
     if matches!(op.k, FstpM32 | FstpM64 | FstpSt)
         || (matches!(op.k, FopSt) && op.s & 1 != 0)
-        || (matches!(op.k, FcomM32 | FcomM64) && op.r != 0)
+        || (matches!(op.k, FcomM32 | FcomM64 | FcomSt) && op.r != 0)
     {
         pop(i);
+        if matches!(op.k, FcomSt) && op.r == 2 {
+            pop(i);
+        }
     }
     i.local_get(COUNT).i32_const(1).i32_add().local_set(COUNT);
 }

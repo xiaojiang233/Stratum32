@@ -428,6 +428,18 @@ function floatingPoint() {
     assert.equal(r.regs[3] & 0x7fff, expected | 0x3800);
   }
 
+  // FCOMPP and FUCOMPP set the status word and pop both entries, even
+  // for unordered inputs. Test the condition through AH immediately.
+  for (const operation of [[0xda, 0xe9], [0xde, 0xd9]]) {
+    for (const [bits, condition] of [[0x7fc00000, 0x4500], [0x3f800000, 0x4000], [0, 0x100]]) {
+      const r = compare([0xbf, ...le32(data), 0xc7, 7, ...le32(bits),
+        ...loop([0xd9, 0xe8, 0xd9, 7, ...operation, 0xdf, 0xe0, 0xf6, 0xc4, 4, 0x0f, 0x95, 0xc3])],
+        [2 + 7 * 1024, 1, 1, 1, 4], { minX87: 3500 });
+      assert.equal(r.regs[0] & 0x7fff, condition);
+      assert.equal(r.regs[3] & 0xff, +(condition === 0x4500));
+    }
+  }
+
   // Each lap rotates TOP. FFREE must clear the tag without popping.
   compare([...prefix, ...loop([
     0xd9, 0xe8, 0xd9, 7, 0xd9, 0xc9, 0xdd, 0xc1, // FLD1, FLD, FXCH, FFREE ST(1)
@@ -570,6 +582,88 @@ function phaseChange() {
   } finally {
     ref.free();
     jit.free();
+  }
+}
+
+// FLD1 / FCOMP [edi] / FNSTSW AX / TEST AH,41h / SETNZ BL.
+const statusTest = [0xbf, ...le32(0x3f10000), 0xc7, 7, ...le32(0x3f800000),
+  ...loop([0xd9, 0xe8, 0xd8, 0x1f, 0xdf, 0xe0, 0xf6, 0xc4, 0x41, 0x0f, 0x95, 0xc3])];
+
+function profileX87() {
+  const data = 0x3f10000;
+  const init = [0xbf, ...le32(data), 0xc7, 7, ...le32(0x40a00000), // 5.0f
+    0xc7, 0x47, 4, ...le32(0), 0xc7, 0x47, 8, ...le32(0x40040000)]; // 2.5
+  // Read both halves of the result back through ordinary guest loads.
+  const save = [0xdd, 0x5f, 16, 0x8b, 0x5f, 16, 0x8b, 0x57, 20, 0xdf, 0xe0];
+  for (const [ops, count, expected] of [
+    // FSUBRP ST(1),ST(0), FSUBR m32, FMUL m64 => (5 - (5 - 1)) * 2.5
+    [[0xd9, 0xe8, 0xd9, 7, 0xde, 0xe1, 0xd8, 0x2f, 0xdc, 0x4f, 4], 5, 2.5],
+    // Non-adjacent destination and exact signed zero after 1 - 1.
+    [[0xd9, 0xe8, 0xd9, 0xee, 0xd9, 0xe8, 0xde, 0xe2, 0xdd, 0xd8], 5, 0],
+    [[0xd9, 7, 0xd9, 0xe8, 0xd8, 0xe9, 0xdd, 0xd9], 4, 4], // FSUBR ST(0),ST(1)
+    [[0xd9, 0xe8, 0xdc, 0x47, 4], 2, 3.5],
+    [[0xd9, 0xe8, 0xdc, 0x67, 4], 2, -1.5],
+    [[0xd9, 0xe8, 0xdc, 0x6f, 4], 2, 1.5],
+    [[0xd9, 0xe8, 0xdc, 0x77, 4], 2, 0.4],
+  ]) {
+    const lap = count + 5;
+    const r = compare([...init, ...loop([...ops, ...save])],
+      [4 + lap * 512, 1, 'step', lap - 2], { minX87: 1500 });
+    const bits = Buffer.alloc(8);
+    bits.writeDoubleLE(expected);
+    assert.equal(r.regs[3], bits.readUInt32LE(0));
+    assert.equal(r.regs[2], bits.readUInt32LE(4));
+    assert.equal(r.regs[0] & 0x3800, 0);
+  }
+
+  // Register FCOM keeps both operands, FCOMP drops ST(0) after comparing.
+  for (const [bits, cc] of [[0x3f800000, 0x4000], [0x40000000, 0x100], [0, 0], [0x7fc00000, 0x4500]]) {
+    const r = compare([0xbf, ...le32(data), 0xc7, 7, ...le32(bits), ...loop([
+      0xd9, 7, 0xd9, 0xe8, 0xd8, 0xd1, 0xdf, 0xe0, 0x89, 0xc3,
+      0xd8, 0xd9, 0xdf, 0xe0, 0xdd, 0xd8,
+    ])], [2 + 9 * 512], { minX87: 2500 });
+    assert.equal(r.regs[3] & 0x7fff, cc | 0x3000);
+    assert.equal(r.regs[0] & 0x7fff, cc | 0x3800);
+  }
+
+  // Re-enter the warmed loop with only four readable bytes for a double,
+  // or with ST(1) missing. Both faults must be reported before the pop.
+  for (const [setup, ops, change, lap, reason] of [
+    [[0xbf, ...le32(data)], [0xdc, 0x0f, 0xdd, 0xd8], [0xbf, ...le32(0x3fffffc)], 5, /out of bounds/],
+    [[0xd9, 0xe8], [0xd8, 0xd9], [0xdd, 0xd8], 4, /empty x87/],
+  ]) {
+    const inner = loop([0xd9, 0xe8, ...ops, 0x49], 0x75);
+    const code = [...setup, ...count64, ...inner, ...change, 0xeb, 256 - inner.length - change.length - 2];
+    const ref = machine(code, 'interpreter'), jit = machine(code, 'jit');
+    try {
+      for (let n = 0; n < 2 + 64 * lap + 3; ++n) ref.step();
+      assert.throws(() => ref.step(), reason);
+      assert.throws(() => jit.run_slice(2048), reason);
+      assert.deepEqual(state(jit), state(ref));
+      assert.ok(jit.jit_stats()[9] > 0);
+      assert.equal(jit.jit_stats()[2], 0);
+    } finally {
+      ref.free();
+      jit.free();
+    }
+  }
+}
+
+function highByteFlags() {
+  const value = compare(statusTest, [2 + 6 * 1024], { minX87: 2500, minRetired: 5700 });
+  assert.equal(value.regs[0] & 0x7fff, 0x4000);
+  assert.equal(value.regs[3] & 0xff, 1);
+  // Encode AH, CH, DH and BH. Check aliases, byte overflow and flags at
+  // full-block boundaries and when a budget ends between the ALU and JMP.
+  for (let r = 0; r < 4; ++r) {
+    for (const [opcode, group] of [[0x80, 0], [0x80, 1], [0x80, 4], [0x80, 5],
+      [0x80, 6], [0x80, 7], [0xf6, 0]]) {
+      const seed = 0x12347fab;
+      const result = compare([0xb8 + r, ...le32(seed),
+        ...loop([opcode, 0xc4 + r + 8 * group, 0x81])],
+        [1025, 2, 1, 1, 3, 'step', 17], { minRetired: 900 });
+      assert.equal(result.regs[r] & ~0xff00, seed & ~0xff00);
+    }
   }
 }
 
@@ -945,6 +1039,8 @@ async function differential() {
   demandExpansion();
   repeatedMoves();
   regionFaults();
+  highByteFlags();
+  profileX87();
   registerFlags();
   integerRegions();
   callRegions();
@@ -1146,6 +1242,7 @@ function bench() {
     ['records-1476', records(1476)],
     ['short-scan', shortScan],
     ['records-x87', records(256, mixed)],
+    ['x87-status', statusTest],
   ]) {
     let expected;
     for (const backend of ['interpreter', 'block', 'jit']) {

@@ -313,6 +313,7 @@ enum Kind {
     Leave,
     AluRR,
     AluRI,
+    AluHighI,
     AluRM,
     AluMR,
     AluMI,
@@ -347,7 +348,9 @@ enum Kind {
     FstSt,
     FstpSt,
     FopM32,
+    FopM64,
     FopSt,
+    FcomSt,
     FcomM32,
     FcomM64,
     Fxch,
@@ -397,6 +400,18 @@ impl Op {
             addr = addr.wrapping_add(fs_base);
         }
         addr
+    }
+    fn x87_operand(&self, cpu: &Cpu, mem: &Memory) -> Result<f64> {
+        match self.k {
+            Kind::FopSt | Kind::FcomSt => cpu.fpu.get(self.b as usize),
+            Kind::FopM64 | Kind::FcomM64 => mem
+                .bytes(self.ea(&cpu.regs, cpu.fs_base), 8)
+                .map(|bytes| f64::from_le_bytes(bytes.try_into().unwrap())),
+            Kind::FopM32 | Kind::FcomM32 => mem
+                .read_u32(self.ea(&cpu.regs, cpu.fs_base))
+                .map(|bits| f32::from_bits(bits) as f64),
+            _ => unreachable!(),
+        }
     }
     #[inline(always)]
     fn w(&self) -> usize {
@@ -1002,7 +1017,27 @@ fn lower_fast(ins: &Instruction, data: &[u8]) -> Option<(Op, bool)> {
                         return Some((make(Kind::AluRR, r0, r1, pack_s(0, w0, sub), 0, 0), false));
                     }
                 } else if k0 == OpKind::Register && is_imm_kind(k1) {
-                    let (r0, w0) = gpr_low(ins.op0_register())?;
+                    // FNSTSW AX followed by TEST AH,imm8 is common in
+                    // x87 comparison loops. Keep the parent GPR index.
+                    let reg = ins.op0_register();
+                    if matches!(
+                        reg,
+                        Register::AH | Register::BH | Register::CH | Register::DH
+                    ) {
+                        let r = reg.full_register32().number() as u8;
+                        return Some((
+                            make(
+                                Kind::AluHighI,
+                                r,
+                                0,
+                                pack_s(0, 1, sub),
+                                0,
+                                ins.immediate8().into(),
+                            ),
+                            false,
+                        ));
+                    }
+                    let (r0, w0) = gpr_low(reg)?;
                     return Some((
                         make(
                             Kind::AluRI,
@@ -1134,29 +1169,46 @@ fn lower_x87(ins: &Instruction) -> Option<(Op, bool)> {
             };
             Some((make(k, pop, b, ms, disp, 0), false))
         }
-        Fadd | Fsub | Fmul | Fdiv if k0 == OpKind::Memory && size == 4 => {
-            let (b, ms, disp) = encode_mem(ins, false)?;
-            let sub = match op {
-                Fadd => 0,
-                Fsub => 1,
-                Fmul => 2,
-                _ => 3,
-            };
-            Some((make(Kind::FopM32, 0, b, pack_s(ms, 4, sub), disp, 0), false))
+        // Like Cpu::float, unordered NaNs set C0/C2/C3. Both stack
+        // operands must be valid before changing TOP or condition codes.
+        Fcompp | Fucompp => Some((make(Kind::FcomSt, 2, 1, 0, 0, 0), false)),
+        Fcom | Fcomp | Fucom | Fucomp if k0 == OpKind::Register => {
+            let src = ins.op_register(ins.op_count() - 1).number() as u8;
+            Some((
+                make(
+                    Kind::FcomSt,
+                    u8::from(matches!(op, Fcomp | Fucomp)),
+                    src,
+                    0,
+                    0,
+                    0,
+                ),
+                false,
+            ))
         }
-        Fadd | Faddp | Fsub | Fsubp | Fmul | Fmulp | Fdiv | Fdivp if k0 == OpKind::Register => {
-            let (sub, pop) = match op {
-                Fadd => (0, 0),
-                Faddp => (0, 1),
-                Fsub => (1, 0),
-                Fsubp => (1, 1),
-                Fmul => (2, 0),
-                Fmulp => (2, 1),
-                Fdiv => (3, 0),
-                _ => (3, 1),
+        Fadd | Faddp | Fsub | Fsubp | Fsubr | Fsubrp | Fmul | Fmulp | Fdiv | Fdivp => {
+            let sub = match op {
+                Fadd | Faddp => 0,
+                Fsub | Fsubp => 1,
+                Fmul | Fmulp => 2,
+                Fdiv | Fdivp => 3,
+                _ => 4, // FSUBR and FSUBRP subtract the destination from the source.
             };
+            if k0 == OpKind::Memory && matches!(size, 4 | 8) {
+                let (b, ms, disp) = encode_mem(ins, false)?;
+                let kind = if size == 8 {
+                    Kind::FopM64
+                } else {
+                    Kind::FopM32
+                };
+                return Some((make(kind, 0, b, ms | (sub << 5), disp, 0), false));
+            }
+            if k0 != OpKind::Register {
+                return None;
+            }
+            let pop = u8::from(matches!(op, Faddp | Fsubp | Fsubrp | Fmulp | Fdivp));
             let dest = ins.op0_register().number() as u8;
-            let src = ins.op_register(ins.op_count().saturating_sub(1)).number() as u8;
+            let src = ins.op_register(ins.op_count() - 1).number() as u8;
             Some((
                 make(Kind::FopSt, dest, src, pack_s(pop, 4, sub), 0, 0),
                 false,
@@ -1507,6 +1559,16 @@ impl BlockInterpreter {
                         }
                         Ok(())
                     }
+                    Kind::AluHighI => {
+                        let reg = &mut cpu.regs[op.r as usize];
+                        let sub = op.sub();
+                        let lhs = (*reg >> 8) & 0xff;
+                        let v = lflags.record_alu(&mut cpu.eflags, sub, 1, lhs, op.imm);
+                        if !matches!(sub, 2 | 6) {
+                            *reg = (*reg & !0xff00) | ((v & 0xff) << 8);
+                        }
+                        Ok(())
+                    }
                     Kind::AluRI => {
                         let w = op.w();
                         let sub = op.sub();
@@ -1747,37 +1809,21 @@ impl BlockInterpreter {
                             cpu.fpu.pop();
                         }
                     }),
-                    Kind::FopM32 => {
-                        let ea = op.ea(&cpu.regs, cpu.fs_base);
-                        cpu.fpu.get(0).and_then(|a| {
-                            mem.read_u32(ea).map(|bits| {
-                                let b = f32::from_bits(bits) as f64;
-                                cpu.fpu.set(
-                                    0,
-                                    match op.sub() {
-                                        0 => a + b,
-                                        1 => a - b,
-                                        2 => a * b,
-                                        _ => a / b,
-                                    },
-                                );
-                            })
-                        })
-                    }
-                    Kind::FopSt => {
+                    Kind::FopM32 | Kind::FopM64 | Kind::FopSt => {
                         let dest = op.r as usize;
                         cpu.fpu.get(dest).and_then(|a| {
-                            cpu.fpu.get(op.b as usize).map(|b| {
+                            op.x87_operand(cpu, mem).map(|b| {
                                 cpu.fpu.set(
                                     dest,
                                     match op.sub() {
                                         0 => a + b,
                                         1 => a - b,
                                         2 => a * b,
-                                        _ => a / b,
+                                        3 => a / b,
+                                        _ => b - a,
                                     },
                                 );
-                                if op.s & 1 != 0 {
+                                if matches!(op.k, Kind::FopSt) && op.s & 1 != 0 {
                                     cpu.fpu.pop();
                                 }
                             })
@@ -1807,32 +1853,23 @@ impl BlockInterpreter {
                             },
                         );
                     }),
-                    Kind::FcomM32 | Kind::FcomM64 => {
-                        let ea = op.ea(&cpu.regs, cpu.fs_base);
-                        cpu.fpu.get(0).and_then(|a| {
-                            let operand = if matches!(op.k, Kind::FcomM64) {
-                                mem.bytes(ea, 8)
-                                    .map(|v| f64::from_le_bytes(v.try_into().unwrap()))
-                            } else {
-                                mem.read_u32(ea).map(|bits| f32::from_bits(bits) as f64)
-                            };
-                            operand.map(|b| {
-                                cpu.fpu.status = (cpu.fpu.status & !0x4700)
-                                    | if a.is_nan() || b.is_nan() {
-                                        0x4500
-                                    } else if a == b {
-                                        0x4000
-                                    } else if a < b {
-                                        0x100
-                                    } else {
-                                        0
-                                    };
-                                if op.r != 0 {
-                                    cpu.fpu.pop();
-                                }
-                            })
+                    Kind::FcomM32 | Kind::FcomM64 | Kind::FcomSt => cpu.fpu.get(0).and_then(|a| {
+                        op.x87_operand(cpu, mem).map(|b| {
+                            cpu.fpu.status = (cpu.fpu.status & !0x4700)
+                                | if a.is_nan() || b.is_nan() {
+                                    0x4500
+                                } else if a == b {
+                                    0x4000
+                                } else if a < b {
+                                    0x100
+                                } else {
+                                    0
+                                };
+                            for _ in 0..op.r {
+                                cpu.fpu.pop();
+                            }
                         })
-                    }
+                    }),
                     Kind::FnstswAx => {
                         cpu.regs[EAX] = (cpu.regs[EAX] & !0xffff) | cpu.fpu.status as u32;
                         Ok(())

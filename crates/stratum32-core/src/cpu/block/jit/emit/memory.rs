@@ -59,7 +59,7 @@ pub(super) fn guard(i: &mut InstructionSink, op: &Op, ip: u32, retired: u32, exi
         _ => {
             address(i, op);
             match op.k {
-                FldM64 | FildM64 | FstpM64 | FcomM64 => 8,
+                FldM64 | FildM64 | FstpM64 | FopM64 | FcomM64 => 8,
                 CmovRM | ImulRM | DivM | FldM32 | FildM32 | FstM32 | FstpM32 | FopM32 | FcomM32 => {
                     4
                 }
