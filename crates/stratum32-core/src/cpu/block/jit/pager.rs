@@ -21,6 +21,7 @@ const BASE: u32 = 0;
 const PTE: u32 = 1;
 const BOUND: u32 = 2;
 const USED: u32 = 3;
+// Last page staged in full, or -2 when the transaction is empty.
 const DENSE: u32 = 4;
 
 pub(super) fn module() -> Vec<u8> {
@@ -74,7 +75,7 @@ pub(super) fn module() -> Vec<u8> {
         .global_set(BOUND)
         .i32_const(0)
         .global_set(USED)
-        .i32_const(0)
+        .i32_const(-2)
         .global_set(DENSE)
         .end();
     let mut end = Function::new([]);
@@ -248,9 +249,7 @@ fn refill() -> Function {
         .i32_const(PAGE as i32)
         .local_set(SIZE)
         .i32_const((PAGE - TILE) as i32)
-        .local_set(COPIED)
-        .i32_const(1)
-        .global_set(DENSE);
+        .local_set(COPIED);
     i.else_();
     i.global_get(USED).i32_const(CAPACITY).i32_ge_u();
     reject(&mut i);
@@ -263,7 +262,15 @@ fn refill() -> Function {
         .i32_add()
         .i32_const(TILE as i32)
         .i32_gt_u()
+        // A dense scan can coexist with unrelated sparse reads. Only
+        // predict a whole page for a direct neighbour in either direction.
+        .local_get(TAG)
         .global_get(DENSE)
+        .i32_sub()
+        .i32_const(1)
+        .i32_add()
+        .i32_const(2)
+        .i32_le_u()
         .i32_or()
         .select()
         .local_tee(SIZE)
@@ -302,6 +309,13 @@ fn refill() -> Function {
         .i32_add()
         .global_set(USED);
     i.end();
+    i.local_get(SIZE)
+        .i32_const(PAGE as i32)
+        .i32_eq()
+        .if_(Empty)
+        .local_get(TAG)
+        .global_set(DENSE)
+        .end();
     i.local_get(SLOT)
         .local_get(START)
         .i32_store(word(0))

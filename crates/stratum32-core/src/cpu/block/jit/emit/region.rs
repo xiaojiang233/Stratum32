@@ -106,7 +106,14 @@ pub(super) fn condition(i: &mut InstructionSink, cc: u8) {
     }
 }
 
-fn edge(i: &mut InstructionSink, nodes: &[Node], from: usize, target: u32, nested: u32) {
+fn edge(
+    i: &mut InstructionSink,
+    nodes: &[Node],
+    from: usize,
+    target: u32,
+    nested: u32,
+    dispatch: bool,
+) {
     let exit = (nodes.len() - from) as u32 + nested;
     i.i32_const(target as i32).local_set(IP);
     let Some(to) = nodes.iter().position(|n| n.start() == target) else {
@@ -125,17 +132,58 @@ fn edge(i: &mut InstructionSink, nodes: &[Node], from: usize, target: u32, neste
         i.local_get(LINKS).i32_const(1).i32_add().local_set(LINKS);
     }
     if to <= from {
-        if nodes.len() > 1 {
+        if dispatch {
             i.i32_const(to as i32).local_set(DISPATCH);
         }
         i.br(exit - 1);
-    } else {
+    } else if nested != 0 || to != from + 1 {
         i.br((to - from - 1) as u32 + nested);
     }
 }
 
-pub(super) fn emit(f: &mut Function, decoder: &BlockInterpreter, root: usize) -> Option<bool> {
-    let nodes = collect(decoder, root);
+// In a large program a loop's cold exit can reach dozens of unrelated
+// blocks. Only keep nodes with a path back to the entry. Keep call graphs
+// intact because RET continuations depend on the guest stack.
+fn trim_exits(nodes: &mut Vec<Node<'_>>) {
+    if nodes.iter().any(|n| n.continuation().is_some()) {
+        return;
+    }
+    let mut keep = 1u64;
+    loop {
+        let previous = keep;
+        for (i, node) in nodes.iter().enumerate().rev() {
+            if keep & (1 << i) == 0
+                && node.targets().into_iter().flatten().any(|ip| {
+                    nodes
+                        .iter()
+                        .enumerate()
+                        .any(|(j, n)| keep & (1 << j) != 0 && n.start() == ip)
+                })
+            {
+                keep |= 1 << i;
+            }
+        }
+        if previous == keep {
+            break;
+        }
+    }
+    nodes.retain(|_| {
+        let retain = keep & 1 != 0;
+        keep >>= 1;
+        retain
+    });
+}
+
+pub(super) fn emit(
+    f: &mut Function,
+    decoder: &BlockInterpreter,
+    root: usize,
+    pressure: bool,
+) -> Option<bool> {
+    let mut nodes = collect(decoder, root);
+    if pressure {
+        trim_exits(&mut nodes);
+    }
     // For acyclic routines only count the linear prefix. Mutually exclusive
     // paths or predicted callees do not amortize the host transition.
     let entry = nodes[0].start();
@@ -164,10 +212,26 @@ pub(super) fn emit(f: &mut Function, decoder: &BlockInterpreter, root: usize) ->
         x87::begin(&mut f.instructions());
     }
     f.instructions().block(Empty).loop_(Empty);
-    if nodes.len() > 1 {
-        for _ in &nodes {
-            f.instructions().block(Empty);
-        }
+    // A reducible loop with no internal back edges needs no dispatch
+    // table. All back edges go directly to the outer Wasm loop. Returns
+    // can also reach a non-root continuation, so keep dispatch for them.
+    let dispatch = nodes.len() > 1
+        && nodes.iter().enumerate().any(|(k, n)| {
+            matches!(n.ops.last().unwrap().k, Kind::Ret)
+                || n.targets().into_iter().flatten().any(|target| {
+                    nodes
+                        .iter()
+                        .take(k + 1)
+                        .skip(1)
+                        .any(|prev| prev.start() == target)
+                })
+        });
+    for _ in nodes.iter().skip(1) {
+        f.instructions().block(Empty);
+    }
+    if dispatch {
+        f.instructions().block(Empty);
+
         let count = nodes.len() as u32;
         f.instructions()
             .local_get(DISPATCH)
@@ -205,7 +269,7 @@ pub(super) fn emit(f: &mut Function, decoder: &BlockInterpreter, root: usize) ->
                 for target in nodes.iter().filter_map(Node::continuation) {
                     if nodes.iter().any(|n| n.start() == target) {
                         i.local_get(IP).i32_const(target as i32).i32_eq().if_(Empty);
-                        edge(&mut i, &nodes, k, target, 1);
+                        edge(&mut i, &nodes, k, target, 1, dispatch);
                         i.end();
                     }
                 }
@@ -216,7 +280,7 @@ pub(super) fn emit(f: &mut Function, decoder: &BlockInterpreter, root: usize) ->
                 for target in node.block.indirect_targets {
                     if nodes.iter().any(|n| n.start() == target) {
                         i.local_get(IP).i32_const(target as i32).i32_eq().if_(Empty);
-                        edge(&mut i, &nodes, k, target, 1);
+                        edge(&mut i, &nodes, k, target, 1, dispatch);
                         i.end();
                     }
                 }
@@ -249,11 +313,11 @@ pub(super) fn emit(f: &mut Function, decoder: &BlockInterpreter, root: usize) ->
                 condition(&mut i, last.r);
             }
             i.if_(Empty);
-            edge(&mut i, &nodes, k, primary, 1);
+            edge(&mut i, &nodes, k, primary, 1, dispatch);
             i.end();
-            edge(&mut i, &nodes, k, fall, 0);
+            edge(&mut i, &nodes, k, fall, 0, dispatch);
         } else {
-            edge(&mut i, &nodes, k, primary, 0);
+            edge(&mut i, &nodes, k, primary, 0, dispatch);
         }
     }
     f.instructions().end().end();

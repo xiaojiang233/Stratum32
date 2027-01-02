@@ -8,7 +8,7 @@ use iced_x86::{ConditionCode, Decoder, DecoderOptions, Instruction, Mnemonic, Op
 
 const MAX_BLOCK_OPS: usize = 64;
 const MAX_BLOCKS: usize = 65_536;
-const TABLE_LEN: usize = 2 * MAX_BLOCKS; // power of 2, <= 50% load factor
+const TABLE_LEN: usize = 2 * MAX_BLOCKS; // power of 2, at most 75% occupied
 const UNLINKED: u32 = u32::MAX;
 const NO_REG: u8 = 8;
 
@@ -490,16 +490,17 @@ struct Block {
 
 #[cfg(target_arch = "wasm32")]
 impl Block {
-    fn record_target(&mut self, dest: u32) {
-        if !self.indirect_targets.contains(&dest) {
-            self.indirect_targets.rotate_right(1);
-            self.indirect_targets[0] = dest;
+    fn record_target(targets: &mut [u32; 3], dest: u32) {
+        if !targets.contains(&dest) {
+            targets.rotate_right(1);
+            targets[0] = dest;
         }
     }
 }
 
 pub struct BlockInterpreter {
     blocks: Vec<Block>,
+    block_limit: usize,
     table: Vec<(u32, u32)>, // (ip, block_id) or (_, UNLINKED)
     fallbacks: Vec<FallbackEntry>,
     code_gen: u64,
@@ -510,6 +511,7 @@ impl Default for BlockInterpreter {
     fn default() -> Self {
         Self {
             blocks: Vec::new(),
+            block_limit: MAX_BLOCKS,
             table: vec![(0, UNLINKED); TABLE_LEN],
             fallbacks: Vec::new(),
             code_gen: 0,
@@ -1257,7 +1259,7 @@ impl BlockInterpreter {
 
     fn compile(&mut self, mem: &Memory, start_ip: u32, thunk_limit: u32) -> Result<(usize, bool)> {
         let mut did_reset = false;
-        if self.blocks.len() >= MAX_BLOCKS {
+        if self.blocks.len() >= self.block_limit {
             self.reset_cache(mem.code_gen());
             did_reset = true;
         }
@@ -1378,7 +1380,14 @@ impl CpuBackend for BlockInterpreter {
         if budget == 0 || cpu.eip >= thunk_limit {
             return Ok(0);
         }
-        let n = self.execute_blocks(cpu, mem, budget, thunk_limit, None)?;
+        let n = self.execute_blocks(
+            cpu,
+            mem,
+            budget,
+            thunk_limit,
+            None,
+            None::<fn(usize, u32, &Block) -> bool>,
+        )?;
         if n != 0 {
             return Ok(n);
         }
@@ -1389,15 +1398,16 @@ impl CpuBackend for BlockInterpreter {
 
 impl BlockInterpreter {
     // The JIT may follow cached interpreter links until a hot successor,
-    // but must return before decoding new blocks, resetting the cache or
+    // but must return before resetting the cache or
     // retrying a fault. Share a single checked micro-op loop across both tiers.
-    fn execute_blocks(
+    fn execute_blocks<F: FnMut(usize, u32, &Block) -> bool>(
         &mut self,
         cpu: &mut Cpu,
         mem: &mut Memory,
         budget: u32,
         thunk_limit: u32,
-        mut stop_before: Option<&mut dyn FnMut(usize, u32) -> bool>,
+        entry: Option<(usize, bool)>,
+        mut stop_before: Option<F>,
     ) -> Result<u32> {
         if budget == 0 {
             return Ok(0);
@@ -1407,14 +1417,21 @@ impl BlockInterpreter {
         }
         let mut ran = 0u32;
         let mut lflags = LazyFlags::empty();
-        let (mut cur, _) = self.get_or_compile(mem, cpu.eip, thunk_limit)?;
+        // A JIT miss already looked up this block in the current generation.
+        let (mut cur, eager_tiering) = match entry {
+            Some(pair) => pair,
+            None => (self.get_or_compile(mem, cpu.eip, thunk_limit)?.0, false),
+        };
         let mut gen = self.code_gen;
         'outer: while ran < budget {
             // Profile loop headers and call destinations, not arbitrary
             // fall-throughs, returns, or suffixes after a side exit.
             let mut candidate = false;
             let max_ops = (budget - ran) as usize;
-            let ops_len = self.blocks[cur].ops.len();
+            // Borrow the decoded stream once. Only control transfers, faults
+            // and invalidation need IPs. Ordinary ops do not touch the IP array.
+            let block = &mut self.blocks[cur];
+            let ops_len = block.ops.len();
             let count = max_ops.min(ops_len);
             let mut next_cur: Option<usize> = None;
             let mut link_taken = false;
@@ -1422,10 +1439,7 @@ impl BlockInterpreter {
             let mut finished_early = count < ops_len;
             let mut stop_outer = false;
 
-            for idx in 0..count {
-                let op = self.blocks[cur].ops[idx];
-                let ip = self.blocks[cur].ips[idx];
-                let next_ip = self.blocks[cur].ips[idx + 1];
+            for (idx, &op) in block.ops[..count].iter().enumerate() {
                 let mut wrote_mem = false;
                 let res: Result<()> = match op.k {
                     Kind::Nop => Ok(()),
@@ -1878,7 +1892,7 @@ impl BlockInterpreter {
                         wrote_mem = true;
                         lflags.flush(&mut cpu.eflags);
                         let fb = &self.fallbacks[op.imm as usize];
-                        cpu.eip = ip;
+                        cpu.eip = block.ips[idx];
                         let r = match fb.policy {
                             Rollback::Step => break 'outer,
                             Rollback::Float => {
@@ -1904,9 +1918,9 @@ impl BlockInterpreter {
                         r
                     }
                     Kind::JmpRel => {
-                        candidate = op.disp <= ip;
+                        candidate = op.disp <= block.ips[idx];
                         cpu.eip = op.disp;
-                        let link = self.blocks[cur].taken_link;
+                        let link = block.taken_link;
                         if link != UNLINKED {
                             next_cur = Some(link as usize);
                         } else {
@@ -1924,7 +1938,7 @@ impl BlockInterpreter {
                             cpu.eip = dest;
                             #[cfg(target_arch = "wasm32")]
                             {
-                                self.blocks[cur].record_target(dest);
+                                Block::record_target(&mut block.indirect_targets, dest);
                             }
                         })
                     }
@@ -1939,17 +1953,17 @@ impl BlockInterpreter {
                                 && (op.r == 0 || lflags.zf(cpu.eflags) == (op.r == 1))
                         };
                         if take {
-                            candidate = op.disp <= ip;
+                            candidate = op.disp <= block.ips[idx];
                             cpu.eip = op.disp;
-                            let link = self.blocks[cur].taken_link;
+                            let link = block.taken_link;
                             if link != UNLINKED {
                                 next_cur = Some(link as usize);
                             } else {
                                 link_taken = true;
                             }
                         } else {
-                            cpu.eip = next_ip;
-                            let link = self.blocks[cur].fall_link;
+                            cpu.eip = block.ips[idx + 1];
+                            let link = block.fall_link;
                             if link != UNLINKED {
                                 next_cur = Some(link as usize);
                             } else {
@@ -1959,13 +1973,13 @@ impl BlockInterpreter {
                         Ok(())
                     }
                     Kind::CallRel => {
-                        candidate = true;
+                        candidate = eager_tiering;
                         wrote_mem = true;
                         let sp = cpu.regs[ESP].wrapping_sub(4);
-                        mem.write_u32(sp, next_ip).map(|()| {
+                        mem.write_u32(sp, block.ips[idx + 1]).map(|()| {
                             cpu.regs[ESP] = sp;
                             cpu.eip = op.disp;
-                            let link = self.blocks[cur].taken_link;
+                            let link = block.taken_link;
                             if link != UNLINKED {
                                 next_cur = Some(link as usize);
                             } else {
@@ -1974,7 +1988,7 @@ impl BlockInterpreter {
                         })
                     }
                     Kind::CallInd => {
-                        candidate = true;
+                        candidate = eager_tiering;
                         wrote_mem = true;
                         let dest_res = if op.r < 8 {
                             Ok(cpu.regs[op.r as usize])
@@ -1984,12 +1998,12 @@ impl BlockInterpreter {
                         };
                         dest_res.and_then(|dest| {
                             let sp = cpu.regs[ESP].wrapping_sub(4);
-                            mem.write_u32(sp, next_ip).map(|()| {
+                            mem.write_u32(sp, block.ips[idx + 1]).map(|()| {
                                 cpu.regs[ESP] = sp;
                                 cpu.eip = dest;
                                 #[cfg(target_arch = "wasm32")]
                                 {
-                                    self.blocks[cur].record_target(dest);
+                                    Block::record_target(&mut block.indirect_targets, dest);
                                 }
                             })
                         })
@@ -2000,7 +2014,7 @@ impl BlockInterpreter {
                     }),
                     Kind::BlockEnd => {
                         cpu.eip = op.disp;
-                        let link = self.blocks[cur].fall_link;
+                        let link = block.fall_link;
                         if link != UNLINKED {
                             next_cur = Some(link as usize);
                         } else {
@@ -2015,18 +2029,18 @@ impl BlockInterpreter {
                         let ecx = cpu.regs[ECX];
                         #[cfg(target_arch = "wasm32")]
                         if ran != 0
-                            && stop_before.is_some()
+                            && eager_tiering
                             && matches!(op.k, Kind::RepMovs)
                             && ecx.min(budget - ran) >= jit::COPY_MIN
                             && cpu.eflags & DF == 0
                         {
                             // Stop at the first iteration, with preceding effects visible.
-                            cpu.eip = ip;
+                            cpu.eip = block.ips[idx];
                             lflags.flush(&mut cpu.eflags);
                             return Ok(ran);
                         }
                         if ecx == 0 {
-                            cpu.eip = next_ip;
+                            cpu.eip = block.ips[idx + 1];
                             ran += 1;
                             Ok(())
                         } else if cpu.eflags & DF == 0 {
@@ -2045,25 +2059,39 @@ impl BlockInterpreter {
                                     cpu.regs[EDI] = cpu.regs[EDI].wrapping_add(bytes as u32);
                                     cpu.regs[ECX] -= chunk;
                                     ran += chunk;
-                                    cpu.eip = if cpu.regs[ECX] == 0 { next_ip } else { ip };
+                                    cpu.eip = if cpu.regs[ECX] == 0 {
+                                        block.ips[idx + 1]
+                                    } else {
+                                        block.ips[idx]
+                                    };
                                     Ok(())
                                 } else {
-                                    let data = mem.fetch(ip)?;
-                                    let ins =
-                                        Decoder::with_ip(32, data, ip as u64, DecoderOptions::NONE)
-                                            .decode();
+                                    let data = mem.fetch(block.ips[idx])?;
+                                    let ins = Decoder::with_ip(
+                                        32,
+                                        data,
+                                        block.ips[idx] as u64,
+                                        DecoderOptions::NONE,
+                                    )
+                                    .decode();
                                     lflags.flush(&mut cpu.eflags);
-                                    cpu.eip = ip;
+                                    cpu.eip = block.ips[idx];
                                     cpu.execute(mem, &ins).inspect(|()| ran += 1)
                                 }
                             })
                         } else {
-                            let ins = mem.fetch(ip).map(|data| {
-                                Decoder::with_ip(32, data, ip as u64, DecoderOptions::NONE).decode()
+                            let ins = mem.fetch(block.ips[idx]).map(|data| {
+                                Decoder::with_ip(
+                                    32,
+                                    data,
+                                    block.ips[idx] as u64,
+                                    DecoderOptions::NONE,
+                                )
+                                .decode()
                             });
                             ins.and_then(|ins| {
                                 lflags.flush(&mut cpu.eflags);
-                                cpu.eip = ip;
+                                cpu.eip = block.ips[idx];
                                 cpu.execute(mem, &ins).inspect(|()| ran += 1)
                             })
                         }
@@ -2074,7 +2102,7 @@ impl BlockInterpreter {
                     // Account for the committed prefix before retrying the
                     // faulting instruction on the precise single-step path.
                     lflags.flush(&mut cpu.eflags);
-                    cpu.eip = ip;
+                    cpu.eip = block.ips[idx];
                     return Ok(ran);
                 }
 
@@ -2097,7 +2125,7 @@ impl BlockInterpreter {
                             | Kind::RepMovs
                             | Kind::RepStos
                     ) {
-                        cpu.eip = next_ip;
+                        cpu.eip = block.ips[idx + 1];
                     }
                     lflags.flush(&mut cpu.eflags);
                     if stop_before.is_some() {
@@ -2134,11 +2162,19 @@ impl BlockInterpreter {
             } else {
                 let target_ip = cpu.eip;
                 let (target_id, did_reset) = if stop_before.is_some() {
-                    // Only previously dispatched blocks have a JIT profile.
-                    let Some(id) = self.lookup(target_ip) else {
+                    // Link a cold successor immediately without a round trip
+                    // through Machine. Only the outer dispatcher may evict
+                    // the generation and recycle IDs.
+                    if let Some(id) = self.lookup(target_ip) {
+                        (id, false)
+                    } else if entry.is_some() && self.blocks.len() < self.block_limit {
+                        match self.compile(mem, target_ip, thunk_limit) {
+                            Ok(found) => found,
+                            Err(_) => break,
+                        }
+                    } else {
                         break;
-                    };
-                    (id, false)
+                    }
                 } else {
                     match self.get_or_compile(mem, target_ip, thunk_limit) {
                         Ok(found) => found,
@@ -2157,7 +2193,7 @@ impl BlockInterpreter {
             if candidate
                 && stop_before
                     .as_mut()
-                    .is_some_and(|hook| hook(cur, budget - ran))
+                    .is_some_and(|hook| hook(cur, budget - ran, &self.blocks[cur]))
             {
                 break;
             }
@@ -2243,7 +2279,14 @@ mod tests {
             Interpreter.step(&mut expected, &mut mem).unwrap();
             let mut decoder = BlockInterpreter::default();
             let n = decoder
-                .execute_blocks(&mut cpu, &mut mem, 2, PAGE, Some(&mut |_, _| false))
+                .execute_blocks(
+                    &mut cpu,
+                    &mut mem,
+                    2,
+                    PAGE,
+                    None,
+                    Some(|_, _, _: &Block| false),
+                )
                 .unwrap();
             assert_eq!(n, 1);
             assert_eq!(cpu.snapshot(), expected.snapshot());
@@ -2264,7 +2307,14 @@ mod tests {
         let mut decoder = BlockInterpreter::default();
         assert_eq!(
             decoder
-                .execute_blocks(&mut cpu, &mut mem, 2, PAGE, Some(&mut |_, _| false))
+                .execute_blocks(
+                    &mut cpu,
+                    &mut mem,
+                    2,
+                    PAGE,
+                    None,
+                    Some(|_, _, _: &Block| false)
+                )
                 .unwrap(),
             1
         );

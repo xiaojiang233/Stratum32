@@ -524,7 +524,11 @@ fn side_exit(i: &mut InstructionSink, ip: u32, retired: u32, exit: u32) {
         .br(exit + 1);
 }
 
-pub(super) fn module(decoder: &BlockInterpreter, root: usize) -> Option<(Vec<u8>, bool)> {
+pub(super) fn module(
+    decoder: &BlockInterpreter,
+    root: usize,
+    pressure: bool,
+) -> Option<(Vec<u8>, bool)> {
     let mut f = Function::new([
         (x87::LAST_I32, I32),
         (2, wasm_encoder::ValType::F64),
@@ -533,7 +537,7 @@ pub(super) fn module(decoder: &BlockInterpreter, root: usize) -> Option<(Vec<u8>
     for r in GPR..=LINKS {
         f.instructions().i32_const(0).i32_load(slot(r)).local_set(r);
     }
-    let x87 = region::emit(&mut f, decoder, root)?;
+    let x87 = region::emit(&mut f, decoder, root, pressure)?;
     let mut i = f.instructions();
     for r in GPR..=LINKS {
         i.i32_const(0).local_get(r).i32_store(slot(r));

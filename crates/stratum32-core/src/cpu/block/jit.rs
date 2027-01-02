@@ -53,9 +53,10 @@ extern "C" {
     ) -> std::result::Result<u32, JsValue>;
 }
 
-// Once generated code reaches 1 MiB, weight hot edges by their useful
-// decoded prefix. Short call targets should have to run more often.
-const WARMUP: u16 = 32 * super::MAX_BLOCK_OPS as u16;
+// Small programs warm up in 32 visits. For larger working sets, count
+// the useful prefix at loop headers and stop tiering up call targets.
+const WARMUP: u16 = 60 * 1024;
+const LARGE_WORKING_SET: usize = 1024;
 const CODE_PRESSURE: usize = 1 << 20;
 pub(super) const COPY_MIN: u32 = 64;
 const MAX_COMPILED: usize = 2048;
@@ -80,12 +81,19 @@ pub struct JitStats {
     pub x87_ops: u64,
 }
 
+// Most decoded blocks never become hot. Keep their counters compact and
+// allocate translation history only when entering generated code.
+#[derive(Default)]
+struct Entry {
+    heat: u16,
+    len: Option<u8>,
+    hot: Option<Box<Profile>>,
+}
+
 struct Profile {
-    len: u32,
     short_exits: u8,
     cooldown: u32,
     retry: u32,
-    heat: u16,
     code: Option<JsValue>,
     x87: bool,
     frontier: usize,
@@ -94,35 +102,39 @@ struct Profile {
     pages: Pages,
 }
 
-impl Profile {
-    // Only taken direct back edges and calls contribute to warmup. Already-hot
-    // entries can also resume from a slice boundary or checked miss.
-    fn ready(&mut self, budget: u32, pressure: bool) -> bool {
-        if self.len == 0 || budget < self.len {
+impl Entry {
+    fn ready(&mut self, block: &super::Block, budget: u32, pressure: bool) -> bool {
+        let len = *self
+            .len
+            .get_or_insert_with(|| emit::prefix(block).len() as u8);
+        if len == 0 || budget < u32::from(len) {
             return false;
         }
-        if self.cooldown != 0 {
-            self.cooldown = self.cooldown.saturating_sub(self.len);
-            return false;
-        }
-        if self.code.is_some() {
+        if let Some(p) = self.hot.as_mut() {
+            if p.cooldown != 0 {
+                p.cooldown = p.cooldown.saturating_sub(u32::from(len));
+                return false;
+            }
             return true;
         }
         let work = if pressure {
-            self.len.max(8) as u16
+            u16::from(len.max(8))
         } else {
-            super::MAX_BLOCK_OPS as u16
+            WARMUP / 32
         };
         self.heat = (self.heat + work).min(WARMUP);
         self.heat == WARMUP
     }
+}
 
+impl Profile {
     fn observe_run(
         &mut self,
         line: u32,
         retired: u32,
         budget: u32,
         bytes: usize,
+        pressure: bool,
         stats: &mut JitStats,
     ) {
         // Rapid page churn can cost more in copies and host transitions
@@ -132,7 +144,11 @@ impl Profile {
         // Keep the low threshold for single-page crossing operands and
         // retain dense scans staging at most one line per instruction.
         const MULTI_PAGE: usize = 8 * 1024;
-        let minimum = if !self.demand {
+        // In a large address space we compete with already-linked decoded
+        // blocks. Demand calls must cover both the host crossing and copies.
+        let minimum = if pressure {
+            1024 + bytes as u32 / 32
+        } else if !self.demand {
             SHORT_RUN + bytes as u32 / BYTES_PER_OP
         } else if bytes < MULTI_PAGE {
             64 + bytes as u32 / 768
@@ -150,7 +166,7 @@ impl Profile {
             && budget - retired >= super::MAX_BLOCK_OPS as u32
         {
             self.short_exits += 1;
-            if self.short_exits == SHORT_LIMIT {
+            if self.short_exits >= if pressure { 4 } else { SHORT_LIMIT } {
                 stats.cooldowns += 1;
                 self.cooldown = self.retry;
                 self.retry = (self.retry * 4).min(16 * RETRY_AFTER);
@@ -193,7 +209,7 @@ pub struct WasmJit {
     decoder: BlockInterpreter,
     sampling: Sampling,
     // Indexed by BlockInterpreter block ID. Discard together on any reset.
-    profiles: Vec<Profile>,
+    profiles: Vec<Entry>,
     space: Option<Arc<()>>,
     limit: u32,
     compiled: usize,
@@ -300,6 +316,9 @@ impl CpuBackend for WasmJit {
         budget: u32,
         limit: u32,
     ) -> Result<u32> {
+        // A full flush also drops all generated regions and links. Use
+        // another quarter of the existing table before evicting them.
+        self.decoder.block_limit = super::TABLE_LEN * 3 / 4;
         let ip = cpu.eip;
         if budget == 0 || ip >= limit {
             return Ok(0);
@@ -338,33 +357,41 @@ impl CpuBackend for WasmJit {
         if reset {
             self.clear_profiles();
         }
-        if let Some(n) = self.copy(cpu, mem, budget, id) {
-            return Ok(n);
+        let pressure =
+            self.generated_bytes >= CODE_PRESSURE || self.decoder.blocks.len() >= LARGE_WORKING_SET;
+        // Large working sets use Memory's checked bulk copy in the
+        // linked loop. Avoid staging a second copy and crossing JS twice.
+        if !pressure {
+            if let Some(n) = self.copy(cpu, mem, budget, id) {
+                return Ok(n);
+            }
         }
-        while self.profiles.len() < self.decoder.blocks.len() {
-            let ops = emit::prefix(&self.decoder.blocks[self.profiles.len()]);
-            self.profiles.push(Profile {
-                len: ops.len() as u32,
-                short_exits: 0,
-                cooldown: 0,
-                retry: RETRY_AFTER,
-                heat: 0,
-                code: None,
-                x87: false,
-                frontier: 0,
-                refreshes: 0,
-                demand: false,
-                pages: Pages::default(),
+        if self.profiles.len() < self.decoder.blocks.len() {
+            self.profiles
+                .resize_with(self.decoder.blocks.len(), Entry::default);
+        }
+        let entry = &mut self.profiles[id];
+        if entry.heat == WARMUP
+            && entry.len.is_some_and(|n| n != 0 && budget >= u32::from(n))
+            && entry.hot.as_ref().is_none_or(|p| p.cooldown == 0)
+        {
+            let p = entry.hot.get_or_insert_with(|| {
+                Box::new(Profile {
+                    short_exits: 0,
+                    cooldown: 0,
+                    retry: RETRY_AFTER,
+                    code: None,
+                    x87: false,
+                    frontier: 0,
+                    refreshes: 0,
+                    demand: false,
+                    pages: Pages::default(),
+                })
             });
-        }
-        let p = &mut self.profiles[id];
-        // Only direct back edges and calls contribute heat. Arbitrary
-        // slice starts and memory-miss continuations are not loop headers.
-        if p.heat == WARMUP && p.len != 0 && budget >= p.len && p.cooldown == 0 {
             let mut stats = self.stats.get();
             if p.code.is_none() {
                 let module = (self.compiled < MAX_COMPILED)
-                    .then(|| emit::module(&self.decoder, id))
+                    .then(|| emit::module(&self.decoder, id, pressure))
                     .flatten();
                 if let Some((bytes, x87)) = module {
                     // One trusted pager per host instance. Engines without
@@ -375,6 +402,9 @@ impl CpuBackend for WasmJit {
                     }
                     match PAGER.with(|pager| compile(&bytes, SCRATCH_PAGES, pager)) {
                         Ok(code) => {
+                            // Start with a checked, empty translation table for
+                            // large working sets. Avoid one exit per new line.
+                            p.demand |= pressure;
                             p.code = Some(code);
                             p.x87 = x87;
                             p.frontier = self.decoder.blocks.len();
@@ -389,7 +419,7 @@ impl CpuBackend for WasmJit {
                     }
                     self.stats.set(stats);
                 } else {
-                    p.len = 0;
+                    entry.len = Some(0);
                 }
             }
             if let Some(code) = &p.code {
@@ -460,6 +490,7 @@ impl CpuBackend for WasmJit {
                             n,
                             budget,
                             if direct { bytes / 2 } else { bytes },
+                            pressure,
                             &mut stats,
                         );
                         // A cold side of a loop may have been undecoded at
@@ -489,20 +520,25 @@ impl CpuBackend for WasmJit {
                     _ => {
                         // Host trap: no staged writes or registers committed.
                         p.code = None;
-                        p.len = 0;
+                        entry.len = Some(0);
                         stats.failures += 1;
                         self.stats.set(stats);
                     }
                 }
             }
         }
-        let pressure = self.generated_bytes >= CODE_PRESSURE;
         let n = self.decoder.execute_blocks(
             cpu,
             mem,
             budget,
             limit,
-            Some(&mut |next: usize, left| self.profiles[next].ready(left, pressure)),
+            Some((id, !pressure)),
+            Some(|next: usize, left: u32, block: &super::Block| {
+                if next >= self.profiles.len() {
+                    self.profiles.resize_with(next + 1, Entry::default);
+                }
+                self.profiles[next].ready(block, left, pressure)
+            }),
         )?;
         self.sampling.record(n.max(1));
         if n != 0 {

@@ -993,6 +993,17 @@ function pagerGuards() {
   assert.equal(refill(8192, 4, 0), 1);
   assert.equal(end(), 3);
   assert.equal(refill(0, 4, 0), 0);
+  // Expanding page 0 must not turn a sparse read from page 2 into a
+  // full-page copy. The next adjacent page still benefits from prediction.
+  const words = new Uint32Array(scratch.buffer);
+  words.fill(0);
+  begin(base, 0, 4);
+  assert.equal(refill(0, 4, 0), 1);
+  assert.equal(refill(512, 4, 0), 1);
+  assert.equal(refill(8192, 4, 0), 1);
+  assert.equal(refill(4096, 4, 0), 1);
+  assert.equal(end(), 3);
+  assert.equal(words[35], 4096 + 512 + 4096);
   assert.deepEqual(data, snapshot, 'refill wrote to host memory');
 }
 
@@ -1023,7 +1034,40 @@ async function independentPagers() {
   }
 }
 
+function largeWorkingSet(blocks = 8192) {
+  // Build distinct jump targets before entering a linked memory loop.
+  // Keep code generation outside the hot loop and make it RX via the IAT.
+  const base = 0x3f10000;
+  const program = [0xbf, ...le32(base), 0xb8, ...le32(0xeb), 0xb9, ...le32(blocks),
+    0x66, 0xf3, 0xab, 0xc6, 7, 0xc3, // REP STOSW (JMP +0), RET
+    0x6a, 0, 0x54, 0x6a, 0x20, 0x68, ...le32(2 * blocks + 4096), 0x68, ...le32(base),
+    0xff, 0x15, 0x64, 0x20, 0x40, 0, 0xb8, ...le32(base), 0xff, 0xd0,
+    // Split a checked bulk copy across slices, then consume the last word.
+    0xbe, ...le32(base), 0xbf, ...le32(0x3fa0000), 0xb9, ...le32(512),
+    0xf3, 0xa5, 0x8b, 0x47, 0xfc,
+    ...linked];
+  const ref = machine(program, 'interpreter', false, true);
+  const jit = machine(program, 'jit', false, true);
+  try {
+    for (const budget of [2 * blocks + 128, 3, 1, 49024, 65536, 7, 16384]) {
+      ref.run_slice(budget);
+      jit.run_slice(budget);
+      assert.deepEqual(state(jit), state(ref));
+    }
+    const [, retired, failures, , links, calls, misses, staged] = jit.jit_stats();
+    assert.equal(misses, 0);
+    assert.equal(staged, calls * 512);
+    assert.equal(failures, 0);
+    assert.ok(retired > 80000 && links > 10000 && calls < 20, [retired, links, calls]);
+  } finally {
+    ref.free();
+    jit.free();
+  }
+}
+
 async function differential() {
+  largeWorkingSet();
+  largeWorkingSet(98304 + 8192); // Flush the table mid-chain and reuse block IDs.
   await independentPagers();
   // Leave a hot counted loop for scalar and packed instructions. Surface the
   // XMM result in EAX so a matching instruction count alone cannot pass.

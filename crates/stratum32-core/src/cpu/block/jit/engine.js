@@ -76,10 +76,11 @@ function refill(address, width, write) {
     state[index] = base;
     state[index + 1] = 4096 | (rw ? 3 : 1);
     state[index + 2] = offset;
-    dense = true;
+    dense = page;
   } else {
     if ((used + 1) * 4096 > pool.length) return 0;
-    const size = dense || (address & 511) + width > 512 ? 4096 : 512;
+    const size = Math.abs(page - dense) === 1 || (address & 511) + width > 512 ? 4096 : 512;
+    if (size === 4096) dense = page;
     const start = address & -size;
     const offset = used * 4096 + (start - base);
     pool.set(guest.subarray(start, start + size), offset);
@@ -99,7 +100,7 @@ export function runDemand({ run, bridge }, header, output, bytes, permissions, b
   state.set(header);
   table = header.length - 256 * 4;
   used = staged = 0;
-  dense = false;
+  dense = -2;
   if (pager) {
     // Use fresh views on each call, including after memory.grow or a
     // process switch. The page count bounds both the data and the PTEs.
