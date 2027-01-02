@@ -225,10 +225,22 @@ try {
   await page.waitForFunction(() => document.pointerLockElement === document.querySelector('canvas'));
   const cursor = page.locator('#locked-cursor');
   await cursor.waitFor({ state: 'visible' });
-  const start = await cursor.boundingBox();
-  await canvas.dispatchEvent('mousemove', { movementX: 26, movementY: -14 });
-  const moved = await cursor.boundingBox();
-  assert.deepEqual([moved.x - start.x, moved.y - start.y], [26, -14]);
+  // Chromium can recenter the pointer after lock acquisition, leaving the
+  // guest cursor clamped at an edge. Start inside the canvas and measure
+  // both positions in one task so a native mousemove cannot interleave.
+  const delta = await canvas.evaluate(c => {
+    const pointer = document.querySelector('#locked-cursor');
+    const move = (movementX, movementY) => {
+      c.dispatchEvent(new MouseEvent('mousemove', { movementX, movementY, bubbles: true }));
+      return pointer.getBoundingClientRect();
+    };
+    const area = c.getBoundingClientRect(), initial = pointer.getBoundingClientRect();
+    const start = move(Math.round(area.x + area.width / 2 - initial.x),
+      Math.round(area.y + area.height / 2 - initial.y));
+    const moved = move(26, -14);
+    return [moved.x - start.x, moved.y - start.y];
+  });
+  assert.deepEqual(delta, [26, -14]);
   await page.keyboard.press('Escape');
   await page.waitForFunction(() => !document.pointerLockElement);
   await cursor.waitFor({ state: 'hidden' });
